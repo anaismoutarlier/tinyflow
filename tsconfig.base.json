@@ -1,0 +1,25 @@
+{
+	"compilerOptions": {
+		"target": "ES2020",
+		"useDefineForClassFields": true,
+		"lib": ["ES2020", "DOM", "DOM.Iterable"],
+		"module": "ESNext",
+		"skipLibCheck": true,
+		"moduleResolution": "bundler",
+		"allowImportingTsExtensions": true,
+		"resolveJsonModule": true,
+		"strict": true,
+		"noEmit": true,
+		"esModuleInterop": true,
+		"forceConsistentCasingInFileNames": true,
+		"declaration": true,
+		"declarationMap": true,
+		"sourceMap": true,
+		"paths": {
+			"@tinyflow/schemas": ["./packages/schemas/src/index.ts"],
+			"@tinyflow/engine": ["./packages/engine/src/index.ts"],
+			"@tinyflow/nodes": ["./packages/nodes/src/index.ts"],
+			"@tinyflow/database": ["./packages/database/src/index.ts"]
+		}
+	}
+}
