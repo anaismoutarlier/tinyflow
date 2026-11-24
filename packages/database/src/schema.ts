@@ -6,6 +6,16 @@ export interface User {
   created_at: Date;
 }
 
+export interface Session {
+  id: string;
+  owner_id: string;
+  user_id: string;
+  token_hash: string;
+  created_at: Date;
+  expires_at: Date;
+  last_seen_at: Date | null;
+}
+
 export interface Workflow {
   id: string;
   owner_id: string;
@@ -91,6 +101,7 @@ export interface Credential {
 
 export type DatabaseSchema = {
   users: User;
+  sessions: Session;
   workflows: Workflow;
   workflow_drafts: WorkflowDraft;
   workflow_versions: WorkflowVersion;

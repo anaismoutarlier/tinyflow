@@ -16,6 +16,7 @@
 		"declarationMap": true,
 		"sourceMap": true,
 		"paths": {
+			"@tinyflow/auth": ["./packages/auth/src/index.ts"],
 			"@tinyflow/schemas": ["./packages/schemas/src/index.ts"],
 			"@tinyflow/engine": ["./packages/engine/src/index.ts"],
 			"@tinyflow/nodes": ["./packages/nodes/src/index.ts"],

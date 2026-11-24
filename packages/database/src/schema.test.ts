@@ -1,13 +1,15 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { Pool } from 'pg';
+import { runMigrations } from './migrator.js';
 
-describe('Database Schema', () => {
+// Integration test: needs a real PostgreSQL. Skipped unless TEST_DATABASE_URL
+// points at a disposable test database.
+describe.skipIf(!process.env.TEST_DATABASE_URL)('Database Schema', () => {
   let pool: Pool;
 
   beforeAll(async () => {
-    // Use test database; adjust connection string as needed
-    const connectionString = process.env.TEST_DATABASE_URL || 'postgresql://postgres:postgres@localhost:5432/tinyflow_test';
-    pool = new Pool({ connectionString });
+    pool = new Pool({ connectionString: process.env.TEST_DATABASE_URL });
+    await runMigrations(pool);
   });
 
   afterAll(async () => {
@@ -27,6 +29,8 @@ describe('Database Schema', () => {
       'credentials',
       'jobs',
       'runs',
+      'schema_migrations',
+      'sessions',
       'step_attempts',
       'step_executions',
       'trigger_deliveries',

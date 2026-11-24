@@ -3,6 +3,7 @@
   "version": "0.0.1",
   "description": "Educational workflow automation engine with durable execution",
   "private": true,
+  "packageManager": "pnpm@12.23.0",
   "scripts": {
     "build": "pnpm -r build",
     "test": "pnpm -r test",

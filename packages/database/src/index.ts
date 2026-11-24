@@ -1,9 +1,9 @@
-import { readFileSync } from 'fs';
-import { join } from 'path';
 import { Pool, Client } from 'pg';
+import { runMigrations } from './migrator.js';
 
-export type { DatabaseSchema, User, Workflow, WorkflowVersion, Run, StepExecution, StepAttempt, Job } from './schema.js';
+export type { DatabaseSchema, User, Session, Workflow, StepAttempt } from './schema.js';
 export { DatabaseClient, type Job, type StepExecution, type Run, type WorkflowVersion } from './queries.js';
+export { runMigrations, listMigrationFiles, defaultMigrationsDir, type MigrationResult } from './migrator.js';
 
 export class Database {
   private pool: Pool;
@@ -13,15 +13,12 @@ export class Database {
   }
 
   async migrate(): Promise<void> {
-    const client = await this.pool.connect();
-    try {
-      const migrationPath = join(import.meta.url.replace('file://', ''), '../../migrations/001_initial.sql');
-      const sql = readFileSync(migrationPath, 'utf-8');
-      await client.query(sql);
-      console.log('✓ Migrations applied successfully');
-    } finally {
-      client.release();
-    }
+    const { applied } = await runMigrations(this.pool);
+    console.log(
+      applied.length === 0
+        ? '✓ Database is up to date'
+        : `✓ Applied migrations: ${applied.join(', ')}`
+    );
   }
 
   async query(text: string, params?: unknown[]): Promise<any> {

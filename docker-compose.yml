@@ -1,0 +1,63 @@
+# TinyFlow self-hosted stack.
+#
+# First run:
+#   cp .env.example .env            # set POSTGRES_PASSWORD and TINYFLOW_ADMIN_*
+#   docker compose up -d postgres
+#   docker compose run --rm setup   # migrates + creates the superadmin (idempotent)
+#   docker compose up -d api worker
+#
+# The setup service is behind a profile so plain `docker compose up` never
+# starts it; it only runs when invoked explicitly.
+
+x-database-url: &database-url postgresql://${POSTGRES_USER:-tinyflow}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-tinyflow}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-tinyflow}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-tinyflow}
+    volumes:
+      - tinyflow-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-tinyflow} -d ${POSTGRES_DB:-tinyflow}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  setup:
+    build: .
+    profiles: ["setup"]
+    command: pnpm --filter @tinyflow/cli run setup --non-interactive
+    environment:
+      DATABASE_URL: *database-url
+      TINYFLOW_ADMIN_USERNAME: ${TINYFLOW_ADMIN_USERNAME:?set TINYFLOW_ADMIN_USERNAME in .env}
+      TINYFLOW_ADMIN_PASSWORD: ${TINYFLOW_ADMIN_PASSWORD:?set TINYFLOW_ADMIN_PASSWORD in .env}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    build: .
+    command: pnpm --filter @tinyflow/api dev
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      DATABASE_URL: *database-url
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  worker:
+    build: .
+    command: pnpm --filter @tinyflow/worker dev
+    environment:
+      DATABASE_URL: *database-url
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  tinyflow-pgdata:

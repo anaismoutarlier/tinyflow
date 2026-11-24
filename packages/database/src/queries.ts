@@ -1,4 +1,4 @@
-import { Pool, Client, QueryResult } from 'pg';
+import { Pool, Client, QueryResult, QueryResultRow } from 'pg';
 
 export interface Job {
   id: string;
@@ -46,7 +46,7 @@ export interface WorkflowVersion {
 export class DatabaseClient {
   constructor(private pool: Pool) {}
 
-  async query<T = QueryResult>(text: string, params?: unknown[]): Promise<QueryResult<T>> {
+  async query<T extends QueryResultRow = QueryResultRow>(text: string, params?: unknown[]): Promise<QueryResult<T>> {
     return this.pool.query<T>(text, params);
   }
 

@@ -1,4 +1,5 @@
 import { Pool } from 'pg';
+import { pathToFileURL } from 'node:url';
 import { DatabaseClient, StepExecution, Run, WorkflowVersion } from '@tinyflow/database';
 import { NodeRegistry, NodeExecutor, GraphPlanner } from '@tinyflow/engine';
 import {
@@ -172,8 +173,12 @@ export class WorkflowWorker {
 }
 
 // CLI entry point
-if (import.meta.url === `file://${process.argv[1]}`) {
-  const connectionString = process.env.DATABASE_URL || 'postgresql://postgres:postgres@localhost:5432/tinyflow';
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const connectionString = process.env.DATABASE_URL;
+  if (!connectionString) {
+    console.error('DATABASE_URL is not set. Copy .env.example to .env or run the setup wizard first.');
+    process.exit(1);
+  }
   const worker = new WorkflowWorker(connectionString);
 
   process.on('SIGTERM', async () => {

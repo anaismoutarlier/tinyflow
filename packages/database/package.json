@@ -9,7 +9,7 @@
   "scripts": {
     "build": "tsc",
     "test": "vitest",
-    "migrate": "node src/migrate.js"
+    "migrate": "tsx src/migrate.ts"
   },
   "dependencies": {
     "@tinyflow/schemas": "workspace:*",
@@ -18,6 +18,7 @@
   "devDependencies": {
     "typescript": "^5.3.3",
     "vitest": "^1.0.0",
-    "@types/pg": "^8.11.0"
+    "@types/pg": "^8.11.0",
+    "tsx": "^4.6.2"
   }
 }

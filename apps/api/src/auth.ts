@@ -1,0 +1,102 @@
+import { Router, Request, Response, NextFunction, RequestHandler } from 'express';
+import type { Pool } from 'pg';
+import { verifyPassword, DUMMY_PASSWORD_HASH } from '@tinyflow/auth';
+
+export const SESSION_COOKIE = 'tinyflow_session';
+
+/**
+ * The subset of @tinyflow/auth's SessionStore the API depends on,
+ * kept narrow so tests can inject an in-memory fake.
+ */
+export interface SessionLike {
+  create(userId: string): Promise<{ token: string; expiresAt: Date }>;
+  validate(token: string): Promise<string | null>;
+  destroy(token: string): Promise<void>;
+}
+
+export interface AuthenticatedRequest extends Request {
+  userId: string;
+}
+
+export interface CookieOptions {
+  secureCookies?: boolean;
+}
+
+function baseCookieOptions(secure: boolean) {
+  return { httpOnly: true, sameSite: 'lax' as const, secure, path: '/' };
+}
+
+export function requireAuth(sessions: SessionLike): RequestHandler {
+  return async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const token = req.cookies?.[SESSION_COOKIE] as string | undefined;
+      const userId = token ? await sessions.validate(token) : null;
+      if (!userId) {
+        res.status(401).json({ error: 'Authentication required' });
+        return;
+      }
+      (req as AuthenticatedRequest).userId = userId;
+      next();
+    } catch (error) {
+      next(error);
+    }
+  };
+}
+
+export function createAuthRouter(
+  db: Pool,
+  sessions: SessionLike,
+  options: CookieOptions = {}
+): Router {
+  const router = Router();
+  const secure = options.secureCookies ?? false;
+
+  router.post('/auth/login', async (req, res, next) => {
+    try {
+      const { username, password } = (req.body ?? {}) as Record<string, unknown>;
+      if (typeof username !== 'string' || typeof password !== 'string') {
+        res.status(400).json({ error: 'username and password are required' });
+        return;
+      }
+
+      const result = await db.query<{ id: string; password_hash: string }>(
+        'SELECT id, password_hash FROM users WHERE username = $1',
+        [username]
+      );
+      const user = result.rows[0];
+
+      // Always run a bcrypt compare so unknown usernames take as long as
+      // wrong passwords, then answer both with the same generic 401.
+      const valid = await verifyPassword(password, user?.password_hash ?? DUMMY_PASSWORD_HASH);
+      if (!user || !valid) {
+        res.status(401).json({ error: 'Invalid credentials' });
+        return;
+      }
+
+      const { token, expiresAt } = await sessions.create(user.id);
+      res.cookie(SESSION_COOKIE, token, { ...baseCookieOptions(secure), expires: expiresAt });
+      res.json({ userId: user.id });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post('/auth/logout', async (req, res, next) => {
+    try {
+      const token = req.cookies?.[SESSION_COOKIE] as string | undefined;
+      if (token) {
+        await sessions.destroy(token);
+      }
+      res.clearCookie(SESSION_COOKIE, baseCookieOptions(secure));
+      res.json({ ok: true });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get('/auth/me', requireAuth(sessions), (req, res) => {
+    res.json({ userId: (req as AuthenticatedRequest).userId });
+  });
+
+  return router;
+}

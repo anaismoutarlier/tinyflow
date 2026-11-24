@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS workflows (
   updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE INDEX idx_workflows_owner_id ON workflows(owner_id);
+CREATE INDEX IF NOT EXISTS idx_workflows_owner_id ON workflows(owner_id);
 
 CREATE TABLE IF NOT EXISTS workflow_drafts (
   workflow_id UUID PRIMARY KEY REFERENCES workflows(id) ON DELETE CASCADE,
@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS workflow_versions (
   UNIQUE(workflow_id, version)
 );
 
-CREATE INDEX idx_workflow_versions_workflow_id ON workflow_versions(workflow_id);
+CREATE INDEX IF NOT EXISTS idx_workflow_versions_workflow_id ON workflow_versions(workflow_id);
 
 CREATE TABLE IF NOT EXISTS runs (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -47,8 +47,8 @@ CREATE TABLE IF NOT EXISTS runs (
   cancellation_requested_at TIMESTAMP WITH TIME ZONE
 );
 
-CREATE INDEX idx_runs_workflow_version_id ON runs(workflow_version_id);
-CREATE INDEX idx_runs_status ON runs(status);
+CREATE INDEX IF NOT EXISTS idx_runs_workflow_version_id ON runs(workflow_version_id);
+CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status);
 
 CREATE TABLE IF NOT EXISTS step_executions (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -61,8 +61,8 @@ CREATE TABLE IF NOT EXISTS step_executions (
   updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE INDEX idx_step_executions_run_id ON step_executions(run_id);
-CREATE INDEX idx_step_executions_run_node ON step_executions(run_id, node_id);
+CREATE INDEX IF NOT EXISTS idx_step_executions_run_id ON step_executions(run_id);
+CREATE INDEX IF NOT EXISTS idx_step_executions_run_node ON step_executions(run_id, node_id);
 
 CREATE TABLE IF NOT EXISTS step_attempts (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -76,8 +76,8 @@ CREATE TABLE IF NOT EXISTS step_attempts (
   created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE INDEX idx_step_attempts_step_execution_id ON step_attempts(step_execution_id);
-CREATE INDEX idx_step_attempts_status ON step_attempts(status);
+CREATE INDEX IF NOT EXISTS idx_step_attempts_step_execution_id ON step_attempts(step_execution_id);
+CREATE INDEX IF NOT EXISTS idx_step_attempts_status ON step_attempts(status);
 
 CREATE TABLE IF NOT EXISTS jobs (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -89,8 +89,8 @@ CREATE TABLE IF NOT EXISTS jobs (
   created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE INDEX idx_jobs_available_lease ON jobs(available_at, lease_expires_at);
-CREATE INDEX idx_jobs_claimed_by ON jobs(claimed_by);
+CREATE INDEX IF NOT EXISTS idx_jobs_available_lease ON jobs(available_at, lease_expires_at);
+CREATE INDEX IF NOT EXISTS idx_jobs_claimed_by ON jobs(claimed_by);
 
 CREATE TABLE IF NOT EXISTS trigger_deliveries (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -102,7 +102,7 @@ CREATE TABLE IF NOT EXISTS trigger_deliveries (
   UNIQUE(workflow_id, source, delivery_id)
 );
 
-CREATE INDEX idx_trigger_deliveries_workflow ON trigger_deliveries(workflow_id);
+CREATE INDEX IF NOT EXISTS idx_trigger_deliveries_workflow ON trigger_deliveries(workflow_id);
 
 CREATE TABLE IF NOT EXISTS credentials (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -112,4 +112,4 @@ CREATE TABLE IF NOT EXISTS credentials (
   created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE INDEX idx_credentials_owner ON credentials(owner_id);
+CREATE INDEX IF NOT EXISTS idx_credentials_owner ON credentials(owner_id);
