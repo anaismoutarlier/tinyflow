@@ -232,7 +232,7 @@ Validate all payloads and authorize workflow access on the server. Webhook URLs 
 | --------------------- | -------------------------------- | --------------------------------------- |
 | Frontend              | React / Next.js, TypeScript      | Strong UI ecosystem                     |
 | Canvas                | React Flow / `@xyflow/react`     | Node graph editing                      |
-| API                   | NestJS or Fastify                | Typed backend, structured modules       |
+| API                   | Express or Fastify               | Typed backend, structured modules       |
 | Worker                | Node.js TypeScript process       | Shared node contracts                   |
 | Persistence           | PostgreSQL                       | Durable run state, transactions, leases |
 | Queue                 | PostgreSQL job table initially   | Avoid extra infrastructure for MVP      |

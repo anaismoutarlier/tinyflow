@@ -2,17 +2,17 @@
 
 **Status:** Preliminary architecture proposal  
 **Architecture:** Modular monolith, separate API and worker processes, PostgreSQL-backed durable execution  
-**Primary stack:** Next.js, React Flow, NestJS, TypeScript, PostgreSQL
+**Primary stack:** Next.js, React Flow, ExpressJS, TypeScript, PostgreSQL
 
 ## 1. Architectural overview
 
-Build TinyFlow as a modular monolith deployed as two independently running backend processes: a NestJS API server and a workflow worker. A Next.js application provides the visual editor and execution inspector. PostgreSQL is the authoritative store for workflow definitions, execution state, and queued jobs.
+Build TinyFlow as a modular monolith deployed as two independently running backend processes: an ExpressJS API server and a workflow worker. A Next.js application provides the visual editor and execution inspector. PostgreSQL is the authoritative store for workflow definitions, execution state, and queued jobs.
 
 **Core principle:** PostgreSQL owns execution state. Workers perform work, but never become the sole source of truth about what happened.
 
 ```mermaid
 flowchart TD
-    UI[Next.js + React Flow\nCanvas, configuration, run inspector] --> API[NestJS API\nWorkflow management, triggers, run queries]
+    UI[Next.js + React Flow\nCanvas, configuration, run inspector] --> API[ExpressJS API\nWorkflow management, triggers, run queries]
     API <--> DB[(PostgreSQL\nDefinitions, runs, steps, jobs)]
     WORKER[Worker process\nScheduling, node executors, retries] <--> DB
     WORKER --> EXT[External APIs / webhooks / notifications]
@@ -22,17 +22,17 @@ The browser communicates with the API, never directly with the database. Workers
 
 ## 2. Technology choices
 
-| Component | Technology | Rationale |
-| --- | --- | --- |
-| Frontend | Next.js, TypeScript | Workflow editor and dashboards |
-| Canvas | `@xyflow/react` | Drag-and-drop graph editing |
-| Backend | NestJS | Clear module boundaries and dependency injection |
-| Engine | Standalone TypeScript package | Reusable execution semantics |
-| Worker | Separate Node.js process | Durable background execution, horizontal scaling |
-| Database and queue | PostgreSQL | Transactions, row locking, durable jobs |
-| Validation | Zod | Runtime validation for node configuration and graph data |
-| Testing | Vitest, Playwright, Testcontainers | Unit, UI, and database integration testing |
-| Deployment | Render | Web services, background worker, managed PostgreSQL |
+| Component          | Technology                         | Rationale                                                |
+| ------------------ | ---------------------------------- | -------------------------------------------------------- |
+| Frontend           | Next.js, TypeScript                | Workflow editor and dashboards                           |
+| Canvas             | `@xyflow/react`                    | Drag-and-drop graph editing                              |
+| Backend            | ExpressJS                          | Clear module boundaries and dependency injection         |
+| Engine             | Standalone TypeScript package      | Reusable execution semantics                             |
+| Worker             | Separate Node.js process           | Durable background execution, horizontal scaling         |
+| Database and queue | PostgreSQL                         | Transactions, row locking, durable jobs                  |
+| Validation         | Zod                                | Runtime validation for node configuration and graph data |
+| Testing            | Vitest, Playwright, Testcontainers | Unit, UI, and database integration testing               |
+| Deployment         | Render                             | Web services, background worker, managed PostgreSQL      |
 
 Avoid Redis, RabbitMQ, and Kafka initially. PostgreSQL is sufficient for the first version's queue, scheduling, and retries.
 
@@ -42,7 +42,7 @@ Avoid Redis, RabbitMQ, and Kafka initially. PostgreSQL is sufficient for the fir
 tinyflow/
 ├── apps/
 │   ├── web/                  # Next.js + React Flow
-│   ├── api/                  # NestJS HTTP server
+│   ├── api/                  # ExpressJS HTTP server
 │   └── worker/               # Background execution process
 ├── packages/
 │   ├── engine/               # Graph traversal and execution semantics
@@ -67,24 +67,24 @@ A workflow is a directed acyclic graph (DAG) with typed nodes and named input/ou
 
 ```ts
 interface WorkflowDefinition {
-  schemaVersion: 1;
-  id: string;
-  version: number;
-  nodes: WorkflowNode[];
-  edges: WorkflowEdge[];
+	schemaVersion: 1;
+	id: string;
+	version: number;
+	nodes: WorkflowNode[];
+	edges: WorkflowEdge[];
 }
 
 interface WorkflowNode {
-  id: string;
-  kind: string;
-  config: Record<string, unknown>;
-  position: { x: number; y: number };
+	id: string;
+	kind: string;
+	config: Record<string, unknown>;
+	position: { x: number; y: number };
 }
 
 interface WorkflowEdge {
-  id: string;
-  from: { nodeId: string; port: string };
-  to: { nodeId: string; port: string };
+	id: string;
+	from: { nodeId: string; port: string };
+	to: { nodeId: string; port: string };
 }
 ```
 
@@ -125,26 +125,22 @@ Execution sequence:
 
 ```ts
 interface NodeExecutionContext {
-  runId: string;
-  nodeId: string;
-  attempt: number;
-  idempotencyKey: string;
-  signal: AbortSignal;
+	runId: string;
+	nodeId: string;
+	attempt: number;
+	idempotencyKey: string;
+	signal: AbortSignal;
 }
 
 type NodeResult =
-  | { type: "success"; output: unknown; selectedPort: string }
-  | { type: "skipped"; reason: string }
-  | { type: "wait"; resumeAt: Date };
+	| { type: "success"; output: unknown; selectedPort: string }
+	| { type: "skipped"; reason: string }
+	| { type: "wait"; resumeAt: Date };
 
 interface NodeDefinition<TConfig> {
-  kind: string;
-  configSchema: z.ZodType<TConfig>;
-  execute(
-    config: TConfig,
-    input: unknown,
-    context: NodeExecutionContext
-  ): Promise<NodeResult>;
+	kind: string;
+	configSchema: z.ZodType<TConfig>;
+	execute(config: TConfig, input: unknown, context: NodeExecutionContext): Promise<NodeResult>;
 }
 ```
 
@@ -164,17 +160,17 @@ registry.register(endNode);
 
 ## 7. PostgreSQL data model
 
-| Table | Responsibility |
-| --- | --- |
-| `workflows` | Workflow identity, ownership, metadata |
-| `workflow_drafts` | Mutable editable definition |
-| `workflow_versions` | Immutable published definitions |
-| `runs` | Overall execution status |
-| `step_executions` | One logical execution per node |
-| `step_attempts` | Individual attempts, errors, timing |
-| `jobs` | Durable queue, availability, lease ownership |
-| `trigger_deliveries` | Incoming event deduplication |
-| `credentials` | Encrypted external-service credentials |
+| Table                | Responsibility                               |
+| -------------------- | -------------------------------------------- |
+| `workflows`          | Workflow identity, ownership, metadata       |
+| `workflow_drafts`    | Mutable editable definition                  |
+| `workflow_versions`  | Immutable published definitions              |
+| `runs`               | Overall execution status                     |
+| `step_executions`    | One logical execution per node               |
+| `step_attempts`      | Individual attempts, errors, timing          |
+| `jobs`               | Durable queue, availability, lease ownership |
+| `trigger_deliveries` | Incoming event deduplication                 |
+| `credentials`        | Encrypted external-service credentials       |
 
 Separate `step_executions` from `step_attempts`: one HTTP step might need three attempts before succeeding, while the UI still shows one logical step with a three-attempt history.
 
@@ -182,7 +178,7 @@ Separate `step_executions` from `step_attempts`: one HTTP step might need three 
 
 ```text
 QUEUED -> RUNNING <-> WAITING
-              | 
+              |
               +----> SUCCEEDED
               +----> FAILED
               +----> CANCELED
@@ -227,12 +223,12 @@ Fencing does **not** prevent duplicate external side effects; idempotency is a s
 
 ```ts
 interface RetryPolicy {
-  maxAttempts: number;
-  initialDelayMs: number;
-  multiplier: number;
-  maxDelayMs: number;
-  jitter: "none" | "full";
-  retryOn: string[];
+	maxAttempts: number;
+	initialDelayMs: number;
+	multiplier: number;
+	maxDelayMs: number;
+	jitter: "none" | "full";
+	retryOn: string[];
 }
 ```
 
@@ -291,14 +287,14 @@ Start with polling for run progress. Consider Server-Sent Events later. Browsers
 
 ## 12. Security boundaries
 
-| Risk | Mitigation |
-| --- | --- |
-| SSRF from HTTP nodes | Network egress restrictions, URL validation, deny internal/metadata endpoints |
-| Leaked secrets in run logs | Encrypted credentials, structured redaction |
-| Unauthenticated webhooks | Unguessable tokens, optional signatures and replay protection |
-| Unbounded execution | Timeouts, concurrency and payload caps |
-| Malicious expressions | Restricted grammar, no `eval` |
-| Arbitrary code execution | No Code node in v1 |
+| Risk                       | Mitigation                                                                    |
+| -------------------------- | ----------------------------------------------------------------------------- |
+| SSRF from HTTP nodes       | Network egress restrictions, URL validation, deny internal/metadata endpoints |
+| Leaked secrets in run logs | Encrypted credentials, structured redaction                                   |
+| Unauthenticated webhooks   | Unguessable tokens, optional signatures and replay protection                 |
+| Unbounded execution        | Timeouts, concurrency and payload caps                                        |
+| Malicious expressions      | Restricted grammar, no `eval`                                                 |
+| Arbitrary code execution   | No Code node in v1                                                            |
 
 For a public demo, do not allow anonymous users to send arbitrary outbound HTTP requests. Use mocked endpoints or a strict allowlist.
 
@@ -306,7 +302,7 @@ For a public demo, do not allow anonymous users to send arbitrary outbound HTTP 
 
 ```mermaid
 flowchart TD
-    WEB[Next.js Web Service] --> API[NestJS API Service]
+    WEB[Next.js Web Service] --> API[ExpressJS API Service]
     API <--> PG[(Managed PostgreSQL)]
     WORKER[Background Worker] <--> PG
 ```
@@ -318,26 +314,31 @@ For scheduled workflows, workers can discover due schedules and create runs tran
 ## 14. Implementation roadmap
 
 ### Phase 1 — In-memory execution engine
+
 - Workflow validation and node registry.
 - Map Fields, If / Else, Log, and End nodes.
 - In-memory graph execution and deterministic tests.
 
 ### Phase 2 — Durable execution
+
 - PostgreSQL schema and migrations.
 - Runs, steps, attempts, and jobs.
 - Worker claiming, leases, fencing, restart recovery.
 
 ### Phase 3 — Real actions and reliability
+
 - HTTP Request, retries, delays, idempotency.
 - Webhook trigger and attempt history.
 - Fault-injection tests for crash scenarios.
 
 ### Phase 4 — Visual editor and debugging
+
 - React Flow editor and node configuration.
 - Workflow publishing and run history.
 - Step-level traces and error inspection.
 
 ### Phase 5 — Scheduling and operations
+
 - Cron triggers and credentials.
 - Metrics, graceful shutdown, deployment.
 - Documentation and architectural decision records.
