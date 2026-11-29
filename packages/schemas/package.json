@@ -7,10 +7,12 @@
   },
   "files": ["src", "dist"],
   "scripts": {
-    "build": "tsc",
-    "test": "vitest"
+    "build": "tsc -b",
+    "test": "vitest run",
+    "test:watch": "vitest"
   },
   "dependencies": {
+    "@tinyflow/expressions": "workspace:*",
     "zod": "^3.22.4"
   },
   "devDependencies": {

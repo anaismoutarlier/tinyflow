@@ -1,4 +1,21 @@
-export { GraphValidator, validateWorkflow } from './graph.js';
+export { GraphValidator, validateWorkflow, type ValidationError } from './graph.js';
 export { NodeRegistry, globalRegistry } from './registry.js';
 export { NodeExecutor } from './executor.js';
-export { GraphPlanner } from './planner.js';
+export { GraphPlanner, type StepPlan } from './planner.js';
+export { classifyError, formatConfigIssues, type ErrorClassification } from './errors.js';
+export {
+  LIMITS,
+  REDACTED,
+  bound,
+  findJsonProblem,
+  isSecretKey,
+  jsonByteLength,
+  redact,
+  redactText,
+  sanitizeErrorMessage,
+  sanitizeForLog,
+  sanitizeLogMessage,
+  stripControlChars,
+  toJsonSafe,
+  type BoundOptions
+} from './sanitize.js';

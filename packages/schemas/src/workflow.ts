@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { ExpressionScope, PathReference } from "@tinyflow/expressions";
 
 // Node kinds
 export const NodeKindSchema = z.enum([
@@ -16,9 +17,22 @@ export const NodeKindSchema = z.enum([
 
 export type NodeKind = z.infer<typeof NodeKindSchema>;
 
+// Names that would collide with the prototype chain when used as nodes.<name>.
+const RESERVED_NODE_NAMES = new Set(["__proto__", "prototype", "constructor"]);
+
+// Optional, identifier-shaped handle for a node. Expressions refer to a node's
+// output as nodes.<name>.output; a node without a name cannot be referenced.
+// Uniqueness within a workflow is checked by the graph validator.
+export const NodeNameSchema = z
+	.string()
+	.max(64)
+	.regex(/^[A-Za-z_][A-Za-z0-9_]*$/, "Node name must start with a letter or underscore and contain only letters, digits, and underscores")
+	.refine((name) => !RESERVED_NODE_NAMES.has(name), "Node name is reserved");
+
 // Workflow node definition
 export const WorkflowNodeSchema = z.object({
 	id: z.string().uuid(),
+	name: NodeNameSchema.optional(),
 	kind: NodeKindSchema,
 	config: z.record(z.unknown()),
 	position: z.object({
@@ -75,23 +89,50 @@ export const RetryPolicySchema = z.object({
 
 export type RetryPolicy = z.infer<typeof RetryPolicySchema>;
 
+// Structured log record emitted by nodes (the log node today)
+export const LogLevelSchema = z.enum(["debug", "info", "warn", "error"]);
+export type LogLevel = z.infer<typeof LogLevelSchema>;
+
+export interface NodeLogRecord {
+	level: LogLevel;
+	message: string;
+	data: unknown;
+	runId: string;
+	nodeId: string;
+	attempt: number;
+}
+
+// Where node log records go. Injected so nodes never write to the console
+// themselves: the worker decides the sink, and tests can capture records.
+export interface NodeLogger {
+	log(record: NodeLogRecord): void;
+}
+
 // Node execution context
 export interface NodeExecutionContext {
 	runId: string;
 	nodeId: string;
+	// 1 for the first execution of this step, +1 for every later one (retry or crash recovery)
 	attempt: number;
+	// Stable across attempts of the same step: a side-effecting node hands it to
+	// the remote system so that a retried call can be recognized as a duplicate.
 	idempotencyKey: string;
 	signal: AbortSignal;
+	// Data that {{ expressions }} in this node's config can read
+	scope: ExpressionScope;
+	logger: NodeLogger;
 }
 
-// Node result types
+// Node result types.
+// selectedPort names the output port the run continues on; null is only valid
+// for a node that declares no output ports (end).
 export type NodeResult =
-	| { type: "success"; output: unknown; selectedPort: string }
+	| { type: "success"; output: unknown; selectedPort: string | null }
 	| { type: "skipped"; reason: string }
 	| { type: "wait"; resumeAt: Date };
 
 export const NodeResultSchema = z.union([
-	z.object({ type: z.literal("success"), output: z.any(), selectedPort: z.string() }),
+	z.object({ type: z.literal("success"), output: z.any(), selectedPort: z.string().nullable() }),
 	z.object({ type: z.literal("skipped"), reason: z.string() }),
 	z.object({ type: z.literal("wait"), resumeAt: z.date() }),
 ]) as z.ZodType<NodeResult>;
@@ -99,10 +140,14 @@ export const NodeResultSchema = z.union([
 // Node definition interface
 export interface NodeDefinition<TConfig = unknown> {
 	kind: NodeKind;
-	configSchema: z.ZodType<TConfig>;
+	// Input type is unknown so schemas may apply defaults and transforms
+	configSchema: z.ZodType<TConfig, z.ZodTypeDef, unknown>;
 	ports: {
 		inputs: string[];
 		outputs: string[];
 	};
+	// Paths the node's {{ expressions }} read, for static validation
+	// (a nodes.<name> reference must point at an upstream node). Omit if the config has no templates.
+	references?(config: TConfig): PathReference[];
 	execute(config: TConfig, input: unknown, context: NodeExecutionContext): Promise<NodeResult>;
 }

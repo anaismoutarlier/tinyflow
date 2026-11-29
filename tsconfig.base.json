@@ -20,7 +20,9 @@
 			"@tinyflow/schemas": ["./packages/schemas/src/index.ts"],
 			"@tinyflow/engine": ["./packages/engine/src/index.ts"],
 			"@tinyflow/nodes": ["./packages/nodes/src/index.ts"],
-			"@tinyflow/database": ["./packages/database/src/index.ts"]
+			"@tinyflow/database": ["./packages/database/src/index.ts"],
+			"@tinyflow/database/testing": ["./packages/database/src/testing.ts"],
+			"@tinyflow/expressions": ["./packages/expressions/src/index.ts"]
 		}
 	}
 }

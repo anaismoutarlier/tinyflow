@@ -1,101 +1,79 @@
-import { describe, it, expect } from 'vitest';
-import { NodeRegistry } from '@tinyflow/engine';
-import {
-  manualTriggerNode,
-  endNode,
-  logNode,
-  setNode,
-  ifElseNode
-} from './index.js';
+import { describe, it, expect } from "vitest";
+import { NodeRegistry, validateWorkflow } from "@tinyflow/engine";
+import type { WorkflowDefinition } from "@tinyflow/schemas";
+import { builtinNodes, endNode, ifElseNode, logNode, manualTriggerNode, registerBuiltinNodes, setNode } from "./index.js";
 
-describe('Node Implementations', () => {
-  const registry = new NodeRegistry();
-  registry.register(manualTriggerNode);
-  registry.register(endNode);
-  registry.register(logNode);
-  registry.register(setNode);
-  registry.register(ifElseNode);
+describe("built-in nodes", () => {
+	it("exports the five Phase 1 nodes", () => {
+		expect(builtinNodes).toEqual([manualTriggerNode, setNode, ifElseNode, logNode, endNode]);
+		expect(builtinNodes.map((node) => node.kind)).toEqual(["manualTrigger", "set", "ifElse", "log", "end"]);
+	});
 
-  const mockContext = {
-    runId: 'run-1',
-    nodeId: 'node-1',
-    attempt: 1,
-    idempotencyKey: 'key-1',
-    signal: new AbortController().signal
-  };
+	it("registers all of them", () => {
+		const registry = registerBuiltinNodes(new NodeRegistry());
+		for (const node of builtinNodes) {
+			expect(registry.get(node.kind)).toBe(node);
+		}
+	});
 
-  it('manual trigger should pass through input', async () => {
-    const result = await manualTriggerNode.execute({}, { foo: 'bar' }, mockContext);
-    expect(result.type).toBe('success');
-    expect(result.output).toEqual({ foo: 'bar' });
-    expect(result.selectedPort).toBe('default');
-  });
+	it.each(builtinNodes.map((node) => [node.kind, node] as const))("%s rejects unknown config keys", (_kind, node) => {
+		const minimal: Record<string, unknown> = { set: { fields: [] }, ifElse: { condition: true } };
+		const config = minimal[node.kind] ?? {};
 
-  it('end node should pass through input', async () => {
-    const result = await endNode.execute({}, { status: 'completed' }, mockContext);
-    expect(result.type).toBe('success');
-    expect(result.output).toEqual({ status: 'completed' });
-  });
+		expect(node.configSchema.safeParse(config).success).toBe(true);
+		expect(node.configSchema.safeParse({ ...(config as object), unexpected: 1 }).success).toBe(false);
+	});
 
-  it('log node should pass through input unchanged', async () => {
-    const result = await logNode.execute({ message: 'test log' }, { data: 'value' }, mockContext);
-    expect(result.type).toBe('success');
-    expect(result.output).toEqual({ data: 'value' });
-  });
+	it.each(builtinNodes.map((node) => [node.kind, node] as const))("%s rejects a config that is not an object", (_kind, node) => {
+		for (const config of [null, undefined, "text", 5, []]) {
+			expect(node.configSchema.safeParse(config).success).toBe(false);
+		}
+	});
+});
 
-  it('set node should add fields to object', async () => {
-    const result = await setNode.execute(
-      {
-        fields: [
-          { name: 'newField', value: 'newValue' },
-          { name: 'number', value: 42 }
-        ]
-      },
-      { existing: 'value' },
-      mockContext
-    );
+describe("built-in nodes in a workflow", () => {
+	const registry = registerBuiltinNodes(new NodeRegistry());
 
-    expect(result.type).toBe('success');
-    expect(result.output).toEqual({
-      existing: 'value',
-      newField: 'newValue',
-      number: 42
-    });
-  });
+	const id = (n: number): string => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+	const position = { x: 0, y: 0 };
 
-  it('ifElse should select true branch when condition is true', async () => {
-    const result = await ifElseNode.execute({ condition: true }, { data: 'test' }, mockContext);
-    expect(result.type).toBe('success');
-    expect(result.selectedPort).toBe('true');
-  });
+	const definition: WorkflowDefinition = {
+		schemaVersion: 1,
+		id: id(100),
+		version: 1,
+		nodes: [
+			{ id: id(1), name: "start", kind: "manualTrigger", config: { defaultPayload: { total: 0 } }, position },
+			{ id: id(2), name: "shape", kind: "set", config: { fields: [{ name: "order.total", value: "{{ trigger.total }}" }] }, position },
+			{ id: id(3), kind: "ifElse", config: { condition: "{{ nodes.shape.output.order.total > 100 }}" }, position },
+			{ id: id(4), kind: "log", config: { message: "large order {{ input.order.total }}", level: "warn" }, position },
+			{ id: id(5), kind: "end", config: { output: { total: "{{ nodes.shape.output.order.total }}", size: "large" } }, position },
+			{ id: id(6), kind: "end", config: {}, position },
+		],
+		edges: [
+			{ id: id(11), from: { nodeId: id(1), port: "default" }, to: { nodeId: id(2), port: "default" } },
+			{ id: id(12), from: { nodeId: id(2), port: "default" }, to: { nodeId: id(3), port: "default" } },
+			{ id: id(13), from: { nodeId: id(3), port: "true" }, to: { nodeId: id(4), port: "default" } },
+			{ id: id(14), from: { nodeId: id(4), port: "default" }, to: { nodeId: id(5), port: "default" } },
+			{ id: id(15), from: { nodeId: id(3), port: "false" }, to: { nodeId: id(6), port: "default" } },
+		],
+	};
 
-  it('ifElse should select false branch when condition is false', async () => {
-    const result = await ifElseNode.execute({ condition: false }, { data: 'test' }, mockContext);
-    expect(result.type).toBe('success');
-    expect(result.selectedPort).toBe('false');
-  });
+	it("passes validation when configs, ports, and references are right", () => {
+		expect(validateWorkflow(definition, registry)).toEqual({ valid: true, errors: [] });
+	});
 
-  it('ifElse should parse string conditions', async () => {
-    const trueResult = await ifElseNode.execute({ condition: 'true' }, {}, mockContext);
-    expect(trueResult.selectedPort).toBe('true');
+	it("fails validation for a bad expression, a bad port, and a reference to a node that is not upstream", () => {
+		const broken: WorkflowDefinition = {
+			...definition,
+			nodes: definition.nodes.map((node) => {
+				if (node.id === id(3)) return { ...node, config: { condition: "input.total > 100" } };
+				if (node.id === id(6)) return { ...node, config: { output: "{{ nodes.start.output.total }} {{ nodes.missing.output }}" } };
+				return node;
+			}),
+			edges: definition.edges.map((edge) => (edge.id === id(13) ? { ...edge, from: { nodeId: id(3), port: "default" } } : edge)),
+		};
 
-    const falseResult = await ifElseNode.execute({ condition: 'false' }, {}, mockContext);
-    expect(falseResult.selectedPort).toBe('false');
-  });
-
-  it('node registry should contain all registered nodes', () => {
-    expect(registry.has('manualTrigger')).toBe(true);
-    expect(registry.has('end')).toBe(true);
-    expect(registry.has('log')).toBe(true);
-    expect(registry.has('set')).toBe(true);
-    expect(registry.has('ifElse')).toBe(true);
-  });
-
-  it('node registry should return port metadata', () => {
-    const setMeta = registry.getMetadata('set');
-    expect(setMeta).toEqual({ inputs: ['default'], outputs: ['default'] });
-
-    const ifElseMeta = registry.getMetadata('ifElse');
-    expect(ifElseMeta).toEqual({ inputs: ['default'], outputs: ['true', 'false'] });
-  });
+		const codes = validateWorkflow(broken, registry).errors.map((error) => `${error.code}:${error.nodeId}`);
+		expect(codes.sort()).toEqual([`INVALID_NODE_CONFIG:${id(3)}`, `INVALID_REFERENCE:${id(6)}`, `INVALID_SOURCE_PORT:${id(3)}`].sort());
+	});
 });

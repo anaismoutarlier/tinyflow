@@ -1,10 +1,10 @@
-# Phase 1 — Node Hardening: Review, Design Proposal, Open Decisions
+# Phase 1 — Node Hardening: Review, Design, Decisions
 
-**Status:** PROPOSAL — nothing here is implemented. Every item under [Decisions](#decisions-pending-approval) needs sign-off before coding starts.
+**Status:** APPROVED and IMPLEMENTED. Decisions D1–D12 were approved as recommended on 2026-11-28 and the design below is built and tested. Sections 1–3 are kept as written at proposal time (section 1 describes the code _before_ this work). [Section 4](#4-implementation-notes) lists where the implementation goes beyond or differs from the proposal — those are the points to look at in the Phase 1 review.
 
-**Date:** 2026-11-28 · **Scope:** the five nodes in `packages/nodes/src/index.ts` (`manualTrigger`, `set`, `ifElse`, `log`, `end`) plus the engine pieces they depend on.
+**Date:** 2026-11-28 · **Scope:** the five nodes in `packages/nodes/src/` (`manualTrigger`, `set`, `ifElse`, `log`, `end`) plus the engine pieces they depend on.
 
-The task checklist lives in [PHASE_1_TODO.md](PHASE_1_TODO.md). This document holds the reasoning.
+The task checklist lives in [PHASE_1_TODO.md](PHASE_1_TODO.md); the resulting state of the code is in [PHASE_1_CHECKPOINT.md](PHASE_1_CHECKPOINT.md). This document holds the reasoning.
 
 ---
 
@@ -101,9 +101,9 @@ root       := "input" | "trigger" | "nodes"
 
 ---
 
-## Decisions pending approval
+## Decisions
 
-Recommendation first in each row. Reply with the numbers you want changed; unmentioned rows are taken as approved.
+**Approved 2026-11-28:** all twelve, as recommended (the "Recommended" column is what was built).
 
 | #   | Decision                              | Recommended                                                                                                                                               | Alternative                                                                                              |
 | --- | ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
@@ -120,11 +120,11 @@ Recommendation first in each row. Reply with the numbers you want changed; unmen
 | D11 | Package layout                        | One file per node plus a test file each (`set.ts`, `set.test.ts`, …); `index.ts` only re-exports.                                                         | Keep the single `index.ts`.                                                                              |
 | D12 | Code style                            | Follow the tabs + double-quote style `index.ts` was just reformatted to, and commit a `.prettierrc` that encodes it.                                      | Keep the 2-space / single-quote style used by the rest of the code.                                      |
 
-Numeric limits I would start with unless told otherwise: node output 256 KB, log entry 16 KB, logged string 1 000 chars, depth 8, expression 1 000 chars, `set` 100 fields, persisted error 1 000 chars.
+Numeric limits as built: node output 256 KB, log entry 16 KB, logged string 1 000 chars, log depth 8, expression 1 000 chars, path depth 32, `set` 100 fields, `log` 100 fields, persisted error 1 000 chars. They live in `LIMITS` (`packages/engine/src/sanitize.ts`) and next to the code they bound.
 
 ---
 
-## 3. Work order (after approval)
+## 3. Work order
 
 Tests first at every step, per the project's TDD rule.
 
@@ -135,4 +135,54 @@ Tests first at every step, per the project's TDD rule.
 5. **Proof** — multi-step, branching, and crash-recovery integration tests (`TEST_DATABASE_URL`).
 6. **Docs** — rewrite PHASE_1_CHECKPOINT.md to match reality; refresh the handoff.
 
-Then pause for the Phase 1 review.
+Then pause for the Phase 1 review. All six steps are done.
+
+---
+
+## 4. Implementation notes
+
+Choices made while building that the proposal did not spell out. None changes an approved decision, but each is a judgment call and can be reversed.
+
+### Expressions
+
+- **No `.length`, no functions, no arithmetic** — exactly the D1 grammar. `input.items.length` is a missing-reference error, not the array length.
+- **`__proto__`, `prototype`, `constructor` cannot be addressed**: they are rejected as path segments in expressions, as `set` target segments, and as node names. In addition, a trigger payload or node output that contains an own key named `__proto__` is rejected outright as not safely storable.
+
+### Nodes
+
+- **`set`, `mode: "replace"`**: the input is not used at all, so any input (including an array or a primitive) is accepted. In `merge` mode, arrays and primitives are a `NodeInputError` as decided in D7.
+- **`set` targets are object properties only.** An array index in a target (`items[0].name`) is a config error; build the array as a value instead. Exact duplicates are a config error, and so is a field that would overwrite an earlier one (`a.b` followed by `a`). The reverse order (`a`, then `a.b`) is allowed: the later field writes into the earlier one.
+- **`set` values are resolved against the node's original input**, not against fields written earlier in the same node.
+- **`ifElse` string conditions are exact**: `true`, `false`, or one `{{ … }}`. `" true "`, `"TRUE"`, and `"{{ a }} and {{ b }}"` are config errors. A constant such as `{{ 1 }}` is rejected at config time because it can never be a boolean.
+- **`log`, missing field**: a path listed in `fields` that does not exist in the input is logged as `"[missing]"`. The step does not fail — a log node should not be able to break a run over an absent optional field. A missing reference in `message` _does_ fail the step (D4).
+- **`log`, redaction in `message`**: an expression is rendered as `[REDACTED]` when any segment of its path looks secret (`{{ input.user.password }}`, `{{ nodes.apiKey.output }}`). Key-based redaction of the `data` object would not catch a secret interpolated into the message text.
+- **`end`** returns `selectedPort: null`; the executor accepts `null` only from a node that declares no output ports.
+
+### Engine
+
+- **Planner API replaced.** `findEligibleSteps`, `findSkippedBranches`, and `isRunTerminal` are gone. `planNext(definition, nodeId, selectedPort)` returns `{ next, skipped }` for one finished step; whether the run is finished is decided in SQL inside `completeStep`, under the run lock.
+- **`findJsonProblem`** (returns a description or `null`) replaced the proposed `assertJsonSafe`; callers choose the error type.
+- **Zod is a dev dependency** of `engine` and `apps/worker` (test fixtures only). The engine's own code handles validation issues structurally and does not import zod.
+
+### Database (migration `003_step_durability.sql`)
+
+- Adds `step_attempts.error_code`.
+- Adds three **unique indexes**: one step per `(run_id, node_id)`, one job per step, one attempt per `(step, attempt_no)`. The first is what makes "schedule the next step" idempotent (`ON CONFLICT DO NOTHING`). It replaces the non-unique `idx_step_executions_run_node`, which is dropped.
+- **Fencing checks the token only, not the clock.** A worker whose lease has expired but whose job nobody else has claimed may still commit; that is safe (it is still the only writer) and avoids throwing away finished work.
+- **Crashed attempts count toward the attempt limit.** When a job is claimed while an attempt is still marked running, that attempt is closed as `ATTEMPT_ABANDONED`. A step that kills its worker three times fails with `MAX_ATTEMPTS_EXCEEDED` on the fourth claim without being executed again.
+- **Settling a failed run:** steps that never ran become `skipped`; steps that ran without succeeding (waiting for a retry, or abandoned) become `failed_terminal`. A step that is executing on another worker at that moment keeps its own result when it finishes, but schedules nothing.
+- `loadStepContext` loads the outputs of **all** succeeded steps of the run; the worker narrows them to the node's ancestors. Fine for small runs, worth revisiting when runs get large.
+
+### Worker
+
+- **The idempotency key is `runId:nodeId`, without the attempt number.** The old handoff suggested including the attempt; that would defeat the purpose (a retry must look like the same request). This matches `system-design.md`: "a stable idempotency key for each logical step".
+- **`trigger` in expressions is the trigger node's _output_** (payload after `defaultPayload` and validation), not the raw `runs.trigger_payload_json`.
+- **Lease expiry aborts `context.signal`.** There is no heartbeat / lease renewal in Phase 1, so a node must finish within `leaseSeconds` (30). See non-guarantees in the checkpoint.
+- **`wait` results** fail the step with `WAIT_UNSUPPORTED` (terminal) until the delay node arrives in Phase 2. A `skipped` result marks the step and everything downstream of it skipped.
+- **The worker no longer owns the database pool.** `WorkflowWorker` takes a `store`; `main.ts` creates the pool and closes it after `worker.stop()`.
+
+### Tooling and style
+
+- `.prettierrc` encodes D12 (tabs, double quotes). `printWidth: 140` is a guess from the reformatted file. **Prettier itself is not installed**, so nothing enforces it; new and rewritten files follow it by hand, files that were only edited keep their 2-space / single-quote style (`graph.ts`, `registry.ts`, `schema.ts`, database `index.ts`, the migrator).
+- A root `tsconfig.json` with project references makes `pnpm typecheck` (`tsc -b`) cover every package; build output goes to each package's `dist/` (git-ignored).
+- Four `*.tsbuildinfo` files were committed before `.gitignore` covered them and are still tracked: `git rm --cached apps/cli/tsconfig.tsbuildinfo packages/{auth,database,schemas}/tsconfig.tsbuildinfo`.

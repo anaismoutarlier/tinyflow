@@ -1,6 +1,9 @@
 import { describe, it, expect } from 'vitest';
+import { z } from 'zod';
+import { collectReferences } from '@tinyflow/expressions';
+import { NodeDefinition, NodeKind, WorkflowDefinition, WorkflowNode, WorkflowEdge } from '@tinyflow/schemas';
 import { GraphValidator, validateWorkflow } from './graph.js';
-import { WorkflowDefinition, WorkflowNode, WorkflowEdge } from '@tinyflow/schemas';
+import { NodeRegistry } from './registry.js';
 
 describe('GraphValidator', () => {
   const validator = new GraphValidator();
@@ -176,7 +179,40 @@ describe('GraphValidator', () => {
     expect(sorted.indexOf('trigger') < sorted.indexOf('node2')).toBe(true);
   });
 
+  const createPortEdge = (id: string, fromId: string, port: string, toId: string): WorkflowEdge => ({
+    id,
+    from: { nodeId: fromId, port },
+    to: { nodeId: toId, port: 'default' }
+  });
+
   it('should validate a branching workflow (If/Else)', () => {
+    const definition: WorkflowDefinition = {
+      schemaVersion: 1,
+      id: 'wf-1',
+      version: 1,
+      nodes: [
+        createNode('trigger', 'manualTrigger'),
+        createNode('branch', 'ifElse'),
+        createNode('true_path', 'log'),
+        createNode('false_path', 'log'),
+        createNode('true_end', 'end'),
+        createNode('false_end', 'end')
+      ],
+      edges: [
+        createEdge('e1', 'trigger', 'branch'),
+        createPortEdge('e2', 'branch', 'true', 'true_path'),
+        createPortEdge('e3', 'branch', 'false', 'false_path'),
+        createEdge('e4', 'true_path', 'true_end'),
+        createEdge('e5', 'false_path', 'false_end')
+      ]
+    };
+
+    const result = validator.validate(definition);
+    expect(result.errors).toEqual([]);
+    expect(result.valid).toBe(true);
+  });
+
+  it('should reject branches that join again (more than one incoming edge)', () => {
     const definition: WorkflowDefinition = {
       schemaVersion: 1,
       id: 'wf-1',
@@ -190,14 +226,308 @@ describe('GraphValidator', () => {
       ],
       edges: [
         createEdge('e1', 'trigger', 'branch'),
-        createEdge('e2', 'branch', 'true_path'),
-        createEdge('e3', 'branch', 'false_path'),
+        createPortEdge('e2', 'branch', 'true', 'true_path'),
+        createPortEdge('e3', 'branch', 'false', 'false_path'),
         createEdge('e4', 'true_path', 'end'),
         createEdge('e5', 'false_path', 'end')
       ]
     };
 
     const result = validator.validate(definition);
+    expect(result.valid).toBe(false);
+    expect(result.errors).toEqual([
+      expect.objectContaining({ code: 'MULTIPLE_INCOMING_EDGES', nodeId: 'end', edgeId: 'e5' })
+    ]);
+  });
+
+  it('should allow one node to fan out to several', () => {
+    const definition: WorkflowDefinition = {
+      schemaVersion: 1,
+      id: 'wf-1',
+      version: 1,
+      nodes: [
+        createNode('trigger', 'manualTrigger'),
+        createNode('a', 'end'),
+        createNode('b', 'end')
+      ],
+      edges: [
+        createEdge('e1', 'trigger', 'a'),
+        createEdge('e2', 'trigger', 'b')
+      ]
+    };
+
+    expect(validator.validate(definition).valid).toBe(true);
+  });
+
+  it('should reject duplicate node ids', () => {
+    const definition: WorkflowDefinition = {
+      schemaVersion: 1,
+      id: 'wf-1',
+      version: 1,
+      nodes: [
+        createNode('trigger', 'manualTrigger'),
+        createNode('end', 'end'),
+        createNode('end', 'log')
+      ],
+      edges: [
+        createEdge('e1', 'trigger', 'end')
+      ]
+    };
+
+    const result = validator.validate(definition);
+    expect(result.valid).toBe(false);
+    expect(result.errors).toContainEqual(expect.objectContaining({ code: 'DUPLICATE_NODE_ID', nodeId: 'end' }));
+  });
+
+  it('should reject duplicate edge ids', () => {
+    const definition: WorkflowDefinition = {
+      schemaVersion: 1,
+      id: 'wf-1',
+      version: 1,
+      nodes: [
+        createNode('trigger', 'manualTrigger'),
+        createNode('a', 'log'),
+        createNode('end', 'end')
+      ],
+      edges: [
+        createEdge('e1', 'trigger', 'a'),
+        createEdge('e1', 'a', 'end')
+      ]
+    };
+
+    const result = validator.validate(definition);
+    expect(result.valid).toBe(false);
+    expect(result.errors).toContainEqual(expect.objectContaining({ code: 'DUPLICATE_EDGE_ID', edgeId: 'e1' }));
+  });
+
+  it('should reject two nodes with the same name', () => {
+    const definition: WorkflowDefinition = {
+      schemaVersion: 1,
+      id: 'wf-1',
+      version: 1,
+      nodes: [
+        { ...createNode('trigger', 'manualTrigger'), name: 'start' },
+        { ...createNode('a', 'log'), name: 'start' },
+        createNode('end', 'end')
+      ],
+      edges: [
+        createEdge('e1', 'trigger', 'a'),
+        createEdge('e2', 'a', 'end')
+      ]
+    };
+
+    const result = validator.validate(definition);
+    expect(result.valid).toBe(false);
+    expect(result.errors).toContainEqual(expect.objectContaining({ code: 'DUPLICATE_NODE_NAME', nodeId: 'a' }));
+  });
+
+  it('should not report unnamed nodes as duplicates', () => {
+    const definition: WorkflowDefinition = {
+      schemaVersion: 1,
+      id: 'wf-1',
+      version: 1,
+      nodes: [
+        createNode('trigger', 'manualTrigger'),
+        createNode('a', 'log'),
+        createNode('end', 'end')
+      ],
+      edges: [
+        createEdge('e1', 'trigger', 'a'),
+        createEdge('e2', 'a', 'end')
+      ]
+    };
+
+    expect(validateWorkflow(definition).valid).toBe(true);
+  });
+});
+
+describe('GraphValidator with a node registry', () => {
+  const validator = new GraphValidator();
+
+  // Stand-ins for the real nodes: @tinyflow/nodes depends on the engine, not the other way round.
+  const TemplateConfig = z.object({ value: z.string().optional() }).strict();
+  const templated = (kind: NodeKind, inputs: string[], outputs: string[]): NodeDefinition<z.infer<typeof TemplateConfig>> => ({
+    kind,
+    configSchema: TemplateConfig,
+    ports: { inputs, outputs },
+    references: (config) => collectReferences(config.value),
+    execute: async (_config, input) => ({ type: 'success', output: input, selectedPort: outputs[0] ?? null })
+  });
+
+  const registry = new NodeRegistry();
+  registry.register(templated('manualTrigger', [], ['default']));
+  registry.register(templated('set', ['default'], ['default']));
+  registry.register(templated('ifElse', ['default'], ['true', 'false']));
+  registry.register(templated('end', ['default'], []));
+
+  const node = (id: string, kind: NodeKind, extra: Partial<WorkflowNode> = {}): WorkflowNode => ({
+    id,
+    kind,
+    config: {},
+    position: { x: 0, y: 0 },
+    ...extra
+  });
+
+  const edge = (id: string, fromId: string, toId: string, fromPort = 'default', toPort = 'default'): WorkflowEdge => ({
+    id,
+    from: { nodeId: fromId, port: fromPort },
+    to: { nodeId: toId, port: toPort }
+  });
+
+  const workflow = (nodes: WorkflowNode[], edges: WorkflowEdge[]): WorkflowDefinition => ({
+    schemaVersion: 1,
+    id: 'wf-1',
+    version: 1,
+    nodes,
+    edges
+  });
+
+  it('should accept a workflow whose kinds, configs, ports, and references are all valid', () => {
+    const definition = workflow(
+      [
+        node('trigger', 'manualTrigger', { name: 'start' }),
+        node('shape', 'set', { name: 'shape', config: { value: '{{ nodes.start.output.id }}' } }),
+        node('branch', 'ifElse', { config: { value: '{{ nodes.shape.output.ok == true && trigger.force != true }}' } }),
+        node('yes', 'end', { config: { value: 'done by {{ nodes.start.output.user }} / {{ input.id }}' } }),
+        node('no', 'end')
+      ],
+      [
+        edge('e1', 'trigger', 'shape'),
+        edge('e2', 'shape', 'branch'),
+        edge('e3', 'branch', 'yes', 'true'),
+        edge('e4', 'branch', 'no', 'false')
+      ]
+    );
+
+    const result = validator.validate(definition, registry);
+    expect(result.errors).toEqual([]);
     expect(result.valid).toBe(true);
+  });
+
+  it('should reject a node kind that has no implementation', () => {
+    const definition = workflow(
+      [node('trigger', 'manualTrigger'), node('call', 'httpRequest'), node('end', 'end')],
+      [edge('e1', 'trigger', 'call'), edge('e2', 'call', 'end')]
+    );
+
+    const result = validator.validate(definition, registry);
+    expect(result.valid).toBe(false);
+    // Ports of an unknown kind cannot be checked, so there must be no follow-up noise.
+    expect(result.errors).toEqual([expect.objectContaining({ code: 'UNKNOWN_NODE_KIND', nodeId: 'call' })]);
+  });
+
+  it('should reject a node whose config does not match its schema', () => {
+    const definition = workflow(
+      [node('trigger', 'manualTrigger'), node('end', 'end', { config: { valeu: 'typo' } })],
+      [edge('e1', 'trigger', 'end')]
+    );
+
+    const result = validator.validate(definition, registry);
+    expect(result.valid).toBe(false);
+    expect(result.errors).toEqual([expect.objectContaining({ code: 'INVALID_NODE_CONFIG', nodeId: 'end' })]);
+    expect(result.errors[0].message).toContain('valeu');
+  });
+
+  it('should reject a config whose template cannot be parsed', () => {
+    const definition = workflow(
+      [node('trigger', 'manualTrigger'), node('end', 'end', { config: { value: '{{ input. }}' } })],
+      [edge('e1', 'trigger', 'end')]
+    );
+
+    const result = validator.validate(definition, registry);
+    expect(result.errors).toEqual([expect.objectContaining({ code: 'INVALID_NODE_CONFIG', nodeId: 'end' })]);
+  });
+
+  it('should reject an edge that leaves a port the source node does not have', () => {
+    const definition = workflow(
+      [node('trigger', 'manualTrigger'), node('branch', 'ifElse'), node('end', 'end')],
+      [edge('e1', 'trigger', 'branch'), edge('e2', 'branch', 'end', 'default')]
+    );
+
+    const result = validator.validate(definition, registry);
+    expect(result.valid).toBe(false);
+    expect(result.errors).toEqual([expect.objectContaining({ code: 'INVALID_SOURCE_PORT', edgeId: 'e2', nodeId: 'branch' })]);
+    expect(result.errors[0].message).toContain('true, false');
+  });
+
+  it('should reject an edge that leaves a node without outputs', () => {
+    const definition = workflow(
+      [node('trigger', 'manualTrigger'), node('end', 'end'), node('after', 'end')],
+      [edge('e1', 'trigger', 'end'), edge('e2', 'end', 'after')]
+    );
+
+    const result = validator.validate(definition, registry);
+    expect(result.errors).toContainEqual(expect.objectContaining({ code: 'INVALID_SOURCE_PORT', edgeId: 'e2' }));
+  });
+
+  it('should reject an edge that enters a port the target node does not have', () => {
+    const definition = workflow(
+      [node('trigger', 'manualTrigger'), node('end', 'end')],
+      [edge('e1', 'trigger', 'end', 'default', 'other')]
+    );
+
+    const result = validator.validate(definition, registry);
+    expect(result.valid).toBe(false);
+    expect(result.errors).toEqual([expect.objectContaining({ code: 'INVALID_TARGET_PORT', edgeId: 'e1', nodeId: 'end' })]);
+  });
+
+  it('should reject a reference to a node name that does not exist', () => {
+    const definition = workflow(
+      [node('trigger', 'manualTrigger'), node('end', 'end', { config: { value: '{{ nodes.ghost.output.x }}' } })],
+      [edge('e1', 'trigger', 'end')]
+    );
+
+    const result = validator.validate(definition, registry);
+    expect(result.valid).toBe(false);
+    expect(result.errors).toEqual([expect.objectContaining({ code: 'INVALID_REFERENCE', nodeId: 'end' })]);
+    expect(result.errors[0].message).toContain('nodes.ghost');
+  });
+
+  it('should reject a reference to a node that is not upstream', () => {
+    const definition = workflow(
+      [
+        node('trigger', 'manualTrigger'),
+        node('branch', 'ifElse'),
+        node('left', 'end', { name: 'left' }),
+        node('right', 'end', { config: { value: '{{ nodes.left.output.x }}' } })
+      ],
+      [edge('e1', 'trigger', 'branch'), edge('e2', 'branch', 'left', 'true'), edge('e3', 'branch', 'right', 'false')]
+    );
+
+    const result = validator.validate(definition, registry);
+    expect(result.valid).toBe(false);
+    expect(result.errors).toEqual([expect.objectContaining({ code: 'INVALID_REFERENCE', nodeId: 'right' })]);
+    expect(result.errors[0].message).toMatch(/upstream/);
+  });
+
+  it('should reject a node that references its own output', () => {
+    const definition = workflow(
+      [node('trigger', 'manualTrigger'), node('end', 'end', { name: 'me', config: { value: '{{ nodes.me.output }}' } })],
+      [edge('e1', 'trigger', 'end')]
+    );
+
+    const result = validator.validate(definition, registry);
+    expect(result.errors).toEqual([expect.objectContaining({ code: 'INVALID_REFERENCE', nodeId: 'end' })]);
+  });
+
+  it('should reject a reference to a later node', () => {
+    const definition = workflow(
+      [
+        node('trigger', 'manualTrigger'),
+        node('early', 'set', { config: { value: '{{ nodes.late.output }}' } }),
+        node('late', 'end', { name: 'late' })
+      ],
+      [edge('e1', 'trigger', 'early'), edge('e2', 'early', 'late')]
+    );
+
+    const result = validator.validate(definition, registry);
+    expect(result.errors).toEqual([expect.objectContaining({ code: 'INVALID_REFERENCE', nodeId: 'early' })]);
+  });
+
+  it('should be reachable through validateWorkflow', () => {
+    const definition = workflow([node('trigger', 'manualTrigger'), node('call', 'httpRequest')], [edge('e1', 'trigger', 'call')]);
+
+    expect(validateWorkflow(definition).valid).toBe(true);
+    expect(validateWorkflow(definition, registry).valid).toBe(false);
   });
 });

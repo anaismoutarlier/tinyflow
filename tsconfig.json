@@ -1,0 +1,14 @@
+{
+	"files": [],
+	"references": [
+		{ "path": "packages/expressions" },
+		{ "path": "packages/schemas" },
+		{ "path": "packages/auth" },
+		{ "path": "packages/database" },
+		{ "path": "packages/engine" },
+		{ "path": "packages/nodes" },
+		{ "path": "apps/api" },
+		{ "path": "apps/cli" },
+		{ "path": "apps/worker" }
+	]
+}

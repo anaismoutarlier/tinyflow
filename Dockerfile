@@ -16,6 +16,7 @@ COPY apps/worker/package.json apps/worker/
 COPY packages/auth/package.json packages/auth/
 COPY packages/database/package.json packages/database/
 COPY packages/engine/package.json packages/engine/
+COPY packages/expressions/package.json packages/expressions/
 COPY packages/nodes/package.json packages/nodes/
 COPY packages/schemas/package.json packages/schemas/
 RUN pnpm install --frozen-lockfile

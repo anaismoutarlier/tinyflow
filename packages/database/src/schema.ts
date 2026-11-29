@@ -42,7 +42,7 @@ export interface Run {
   id: string;
   workflow_version_id: string;
   status: 'queued' | 'running' | 'waiting' | 'succeeded' | 'failed' | 'canceled';
-  trigger_payload_json: Record<string, unknown> | null;
+  trigger_payload_json: unknown;
   created_at: Date;
   started_at: Date | null;
   finished_at: Date | null;
@@ -66,6 +66,7 @@ export interface StepAttempt {
   attempt_no: number;
   status: 'pending' | 'running' | 'succeeded' | 'failed_retryable' | 'failed_terminal';
   error: string | null;
+  error_code: string | null;
   started_at: Date | null;
   finished_at: Date | null;
   lease_token: number;

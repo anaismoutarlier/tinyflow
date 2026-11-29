@@ -110,4 +110,32 @@ describe('Workflow Schemas', () => {
     const result = WorkflowNodeSchema.safeParse(node);
     expect(result.success).toBe(true);
   });
+
+  describe('node name (referenced by expressions as nodes.<name>.output)', () => {
+    const base = {
+      id: '550e8400-e29b-41d4-a716-446655440001',
+      kind: 'set' as const,
+      config: {},
+      position: { x: 0, y: 0 }
+    };
+
+    it('is optional', () => {
+      expect(WorkflowNodeSchema.safeParse(base).success).toBe(true);
+    });
+
+    it.each(['fetchCustomer', '_private', 'step_2', 'A'])('accepts the identifier %s', (name) => {
+      expect(WorkflowNodeSchema.safeParse({ ...base, name }).success).toBe(true);
+    });
+
+    it.each(['', '2fast', 'has space', 'dash-ed', 'dot.ted', '__proto__', 'constructor', 'prototype', 'x'.repeat(65)])(
+      'rejects the name %j',
+      (name) => {
+        expect(WorkflowNodeSchema.safeParse({ ...base, name }).success).toBe(false);
+      }
+    );
+
+    it('rejects a non-string name', () => {
+      expect(WorkflowNodeSchema.safeParse({ ...base, name: 5 }).success).toBe(false);
+    });
+  });
 });

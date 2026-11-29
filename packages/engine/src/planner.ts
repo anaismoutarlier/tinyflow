@@ -1,185 +1,86 @@
-import { WorkflowDefinition, WorkflowEdge } from '@tinyflow/schemas';
+import type { WorkflowDefinition } from "@tinyflow/schemas";
 
-export interface StepToExecute {
-  nodeId: string;
-  prerequisites: string[];  // Node IDs that must complete first
+export interface StepPlan {
+	/** Nodes to run next: the target of every edge that leaves the selected port. */
+	next: string[];
+	/** Nodes that can no longer run: everything downstream of the ports that were not selected. */
+	skipped: string[];
 }
 
 /**
- * Graph planner determines which steps are eligible to execute next,
- * based on completed steps and branching decisions.
+ * Decides what happens in the graph after a step finishes.
+ *
+ * Pure graph logic with no run state: the planner is asked once per finished
+ * step, and the caller persists its answer in the same transaction as the
+ * step result. That is only correct because a valid workflow gives every node
+ * at most one incoming edge (decision D10) — a node is then enabled or ruled
+ * out by exactly one upstream step, so no "have all prerequisites finished?"
+ * bookkeeping is needed. Joins would need that bookkeeping and are rejected
+ * by the validator.
  */
 export class GraphPlanner {
-  /**
-   * Find all steps eligible for execution given the current run state.
-   * A step is eligible if:
-   * - All its prerequisite nodes have executed
-   * - It hasn't been executed yet
-   * - Its branch was selected (not skipped)
-   */
-  findEligibleSteps(
-    definition: WorkflowDefinition,
-    executedNodeIds: Set<string>,
-    skippedNodeIds: Set<string>
-  ): StepToExecute[] {
-    const adjacencyList = this.buildAdjacencyList(definition.edges);
-    const incomingEdges = this.buildIncomingEdges(definition.edges);
-    const eligible: StepToExecute[] = [];
+	/**
+	 * `selectedPort` is the port the finished node continued on. Pass null when
+	 * it continued on none (the node was skipped or has no outputs); every
+	 * downstream node is then skipped.
+	 */
+	planNext(definition: WorkflowDefinition, nodeId: string, selectedPort: string | null): StepPlan {
+		const next = new Set<string>();
+		const unselected = new Set<string>();
 
-    for (const node of definition.nodes) {
-      // Skip already executed or skipped nodes
-      if (executedNodeIds.has(node.id) || skippedNodeIds.has(node.id)) {
-        continue;
-      }
+		for (const edge of definition.edges) {
+			if (edge.from.nodeId !== nodeId) continue;
+			if (selectedPort !== null && edge.from.port === selectedPort) {
+				next.add(edge.to.nodeId);
+			} else {
+				unselected.add(edge.to.nodeId);
+			}
+		}
 
-      // Find all incoming edges
-      const incoming = incomingEdges.get(node.id) || [];
+		// Cannot overlap in a valid workflow. Checked anyway so that the answer
+		// never says "run this" and "skip this" about the same node.
+		const stillRunning = new Set(next);
+		for (const id of next) {
+			for (const descendant of this.descendants(definition, id)) stillRunning.add(descendant);
+		}
 
-      // Check if all prerequisites are met
-      const prerequisites: string[] = [];
-      let allPrereqsExecuted = true;
+		const skipped = new Set<string>();
+		for (const id of unselected) {
+			skipped.add(id);
+			for (const descendant of this.descendants(definition, id)) skipped.add(descendant);
+		}
+		for (const id of stillRunning) skipped.delete(id);
+		skipped.delete(nodeId);
 
-      for (const edge of incoming) {
-        const sourceNodeId = edge.from.nodeId;
-        prerequisites.push(sourceNodeId);
+		return { next: [...next], skipped: [...skipped] };
+	}
 
-        if (!executedNodeIds.has(sourceNodeId)) {
-          allPrereqsExecuted = false;
-          break;
-        }
-      }
+	/** Every node from which `nodeId` can be reached, excluding `nodeId` itself. */
+	ancestors(definition: WorkflowDefinition, nodeId: string): Set<string> {
+		return walk(nodeId, (id) => definition.edges.filter((edge) => edge.to.nodeId === id).map((edge) => edge.from.nodeId));
+	}
 
-      if (allPrereqsExecuted && incoming.length > 0) {
-        eligible.push({ nodeId: node.id, prerequisites });
-      }
-    }
+	/** Every node that can be reached from `nodeId`, excluding `nodeId` itself. */
+	descendants(definition: WorkflowDefinition, nodeId: string): Set<string> {
+		return walk(nodeId, (id) => definition.edges.filter((edge) => edge.from.nodeId === id).map((edge) => edge.to.nodeId));
+	}
+}
 
-    return eligible;
-  }
+// Iterative so that a long chain cannot overflow the stack; the visited set makes it terminate on cycles.
+function walk(startId: string, neighbors: (nodeId: string) => string[]): Set<string> {
+	const visited = new Set<string>();
+	const pending = [startId];
 
-  /**
-   * Find which branches to skip after a branching node executes.
-   * For If/Else, if 'true' branch is selected, mark all nodes only on 'false' as skipped.
-   */
-  findSkippedBranches(
-    definition: WorkflowDefinition,
-    executedNodeIds: Set<string>,
-    selectedOutputs: Map<string, string>  // nodeId -> selectedPort
-  ): Set<string> {
-    const skipped = new Set<string>();
-    const adjacencyList = this.buildAdjacencyList(definition.edges);
+	while (pending.length > 0) {
+		const current = pending.pop() as string;
+		for (const neighbor of neighbors(current)) {
+			if (!visited.has(neighbor)) {
+				visited.add(neighbor);
+				pending.push(neighbor);
+			}
+		}
+	}
 
-    for (const [nodeId, selectedPort] of selectedOutputs.entries()) {
-      // Find all outgoing edges from this node
-      const outgoing = adjacencyList.get(nodeId) || [];
-
-      for (const edge of outgoing) {
-        // If this output was not selected, all descendants are skipped
-        if (edge.from.port !== selectedPort) {
-          this.markBranchSkipped(edge.to.nodeId, definition, executedNodeIds, skipped);
-        }
-      }
-    }
-
-    return skipped;
-  }
-
-  private markBranchSkipped(
-    startNodeId: string,
-    definition: WorkflowDefinition,
-    executedNodeIds: Set<string>,
-    skipped: Set<string>
-  ): void {
-    if (skipped.has(startNodeId) || executedNodeIds.has(startNodeId)) {
-      return;  // Already processed or executed
-    }
-
-    skipped.add(startNodeId);
-    const adjacencyList = this.buildAdjacencyList(definition.edges);
-
-    // Recursively skip all descendants
-    for (const edge of adjacencyList.get(startNodeId) || []) {
-      this.markBranchSkipped(edge.to.nodeId, definition, executedNodeIds, skipped);
-    }
-  }
-
-  /**
-   * Check if a run should terminate (all terminal paths completed).
-   */
-  isRunTerminal(
-    definition: WorkflowDefinition,
-    executedNodeIds: Set<string>,
-    skippedNodeIds: Set<string>
-  ): boolean {
-    for (const node of definition.nodes) {
-      if (node.kind === 'end') {
-        // If we find an 'end' node that is not executed or skipped, run is not terminal
-        if (!executedNodeIds.has(node.id) && !skippedNodeIds.has(node.id)) {
-          // Check if it's reachable from trigger
-          const isReachable = this.isReachable(node.id, definition);
-          if (isReachable) {
-            return false;
-          }
-        }
-      }
-    }
-    return true;
-  }
-
-  private isReachable(targetNodeId: string, definition: WorkflowDefinition): boolean {
-    const incomingEdges = this.buildIncomingEdges(definition.edges);
-    const visited = new Set<string>();
-
-    const dfs = (nodeId: string): boolean => {
-      if (visited.has(nodeId)) return false;
-      visited.add(nodeId);
-
-      if (nodeId === targetNodeId) return true;
-
-      for (const edge of incomingEdges.get(nodeId) || []) {
-        if (dfs(edge.from.nodeId)) return true;
-      }
-
-      return false;
-    };
-
-    // Check from trigger
-    const trigger = definition.nodes.find(n =>
-      n.kind === 'manualTrigger' ||
-      n.kind === 'webhookTrigger' ||
-      n.kind === 'scheduleTrigger'
-    );
-
-    return trigger ? dfs(trigger.id) : false;
-  }
-
-  private buildAdjacencyList(edges: WorkflowEdge[]): Map<string, WorkflowEdge[]> {
-    const adjacencyList = new Map<string, WorkflowEdge[]>();
-
-    for (const edge of edges) {
-      const existing = adjacencyList.get(edge.from.nodeId);
-      if (!existing) {
-        adjacencyList.set(edge.from.nodeId, [edge]);
-      } else {
-        existing.push(edge);
-      }
-    }
-
-    return adjacencyList;
-  }
-
-  private buildIncomingEdges(edges: WorkflowEdge[]): Map<string, WorkflowEdge[]> {
-    const incomingEdges = new Map<string, WorkflowEdge[]>();
-
-    for (const edge of edges) {
-      const existing = incomingEdges.get(edge.to.nodeId);
-      if (!existing) {
-        incomingEdges.set(edge.to.nodeId, [edge]);
-      } else {
-        existing.push(edge);
-      }
-    }
-
-    return incomingEdges;
-  }
+	visited.delete(startId);
+	return visited;
 }

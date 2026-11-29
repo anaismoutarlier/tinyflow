@@ -2,7 +2,19 @@ import { Pool, Client } from 'pg';
 import { runMigrations } from './migrator.js';
 
 export type { DatabaseSchema, User, Session, Workflow, StepAttempt } from './schema.js';
-export { DatabaseClient, type Job, type StepExecution, type Run, type WorkflowVersion } from './queries.js';
+export {
+  DatabaseClient,
+  FencingError,
+  type Job,
+  type StepExecution,
+  type Run,
+  type WorkflowVersion,
+  type Lease,
+  type CreateRunParams,
+  type CompleteStepParams,
+  type FailStepParams,
+  type StepContext
+} from './queries.js';
 export { runMigrations, listMigrationFiles, defaultMigrationsDir, type MigrationResult } from './migrator.js';
 
 export class Database {

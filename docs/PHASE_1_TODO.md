@@ -1,169 +1,117 @@
 # Phase 1 Completion — TODO Quick Reference
 
-> **Updated 2026-11-28:** scope now includes hardening the five existing nodes (Part B) and the prerequisites found while reviewing them (Part 0). Design, rationale, and the decisions awaiting approval are in [PHASE_1_NODE_HARDENING.md](PHASE_1_NODE_HARDENING.md). **No implementation starts until those decisions are approved.**
+> **Updated 2026-11-28:** every item below is implemented and tested. Decisions D1–D12 were approved the same day. Design and rationale: [PHASE_1_NODE_HARDENING.md](PHASE_1_NODE_HARDENING.md) (section 4 lists the judgment calls made while building). State of the code: [PHASE_1_CHECKPOINT.md](PHASE_1_CHECKPOINT.md). **Phase 1 is waiting for review; nothing has been committed.**
 
 ## Part 0 — Prerequisites Found During Review
 
-- [ ] `pnpm test` must exit: test scripts run `vitest` in watch mode → use `vitest run`
-- [ ] `tsc` must pass: `packages/engine` and `packages/nodes` fail with TS6059 (no project references), so nothing is typechecked today
-- [ ] Worker must narrow the `NodeResult` union before reading `result.output` (`skipped` / `wait` are unhandled)
-- [ ] `GraphPlanner`: the `plan()` / `downstream()` methods assumed by the handoff do not exist; add a tested "next steps for this completed node + selected port" API
-- [ ] `GraphPlanner.isRunTerminal`: `isReachable` walks incoming edges from the trigger and never finds anything → always reports terminal
-- [ ] `GraphPlanner.findSkippedBranches`: skips nodes that are also reachable from the selected branch (see decision D10)
-- [ ] `DatabaseClient.completeStep`: create downstream `step_executions` rows (with input), record skipped steps, transition the run (`running` → `succeeded`), take the real `attempt_no`
-- [ ] `DatabaseClient.failStep`: real `attempt_no`; truncate/sanitize the error to fit `VARCHAR(1000)`; enforce an attempt cap
-- [ ] `DatabaseClient.createRun`: invalid SQL (`INSERT … VALUES … WHERE`), hard-coded `node_id = 'trigger'`
-- [ ] Worker: load the expression scope (trigger payload + outputs of succeeded steps) and pass it to nodes
+- [x] `pnpm test` must exit: test scripts now run `vitest run`
+- [x] `tsc` must pass: project references in every package plus a root `tsconfig.json`; `pnpm typecheck` covers the repo
+- [x] Worker narrows the `NodeResult` union (`skipped` → step and everything downstream skipped; `wait` → terminal `WAIT_UNSUPPORTED`)
+- [x] `GraphPlanner.planNext(definition, nodeId, selectedPort)` → `{ next, skipped }`, with tests; replaces `findEligibleSteps`
+- [x] `GraphPlanner.isRunTerminal` removed: run completion is decided in SQL inside `completeStep`, under the run lock
+- [x] `GraphPlanner.findSkippedBranches` removed: `planNext` computes the skipped set; joins are rejected by the validator (D10)
+- [x] `DatabaseClient.completeStep`: creates downstream `step_executions` (with input) and their jobs, records skipped steps, moves the run to `succeeded`, takes the real `attempt_no`
+- [x] `DatabaseClient.failStep`: real `attempt_no`; error truncated to 1 000 chars (and sanitized by the worker before it gets there); attempt cap enforced by the worker
+- [x] `DatabaseClient.createRun`: rewritten; takes the trigger node id and payload
+- [x] Worker loads the expression scope (trigger output + outputs of upstream steps) and passes it to nodes
 
-## Part A — The 3 Engine TODOs (In Execution Order)
+## Part A — The 3 Engine TODOs
 
-### 1️⃣ Downstream Job Creation
-```
-Location: apps/worker/src/main.ts:124
-Current:  const downstreamJobs: Array<{ step_execution_id: string }> = [];
-          // TODO: Use graph planner to find downstream nodes and create jobs
+- [x] **Downstream job creation** — `apps/worker/src/worker.ts` (`toOutcome`) asks `GraphPlanner.planNext`; `DatabaseClient.completeStep` creates the steps and jobs in the same transaction as the result. Tests: `worker.test.ts`, `worker.integration.test.ts` ("runs a multi-step workflow to the end").
+- [x] **Actual attempt count** — `DatabaseClient.beginAttempt` inserts the attempt row and returns its number (previous max + 1, so attempts abandoned by crashed workers count). Tests: `queries.test.ts`, `worker.integration.test.ts` ("retries a step…").
+- [x] **Error classification** — `classifyError` in `packages/engine/src/errors.ts` (D9): typed errors and `ZodError` are terminal, anything else is retried up to 3 attempts, 5 s apart. Tests: `errors.test.ts`, `worker.test.ts` ("failures").
 
-What:     Query the workflow graph, find next nodes after current step, create jobs for them
-Why:      Without this, runs never progress past the trigger; all workflows freeze after 1 step
-Effort:   ~1–2h (logic + tests for single-step, linear, branching cases)
-Test:     Multi-step workflow end-to-end: trigger → set → log → end (should complete all steps)
-```
+## The Integration Tests (Prove Durability)
 
-### 2️⃣ Actual Attempt Count
-```
-Location: apps/worker/src/main.ts:103
-Current:  attempt: 1,  // TODO: get actual attempt count
-          idempotencyKey: `${step.run_id}-${step.node_id}-1`,
+All in `apps/worker/src/worker.integration.test.ts`; they need `TEST_DATABASE_URL` and are skipped without it.
 
-What:     Query step_attempts table: SELECT COUNT(*) + 1 FROM step_attempts WHERE ...
-Why:      First attempt vs retries need to be distinguishable (nodes might behave differently)
-Effort:   ~30 min (simple DB query + increment)
-Test:     After failStep + retry, next attempt is 2 (not 1)
-```
+- [x] Multi-step workflow with data flowing through expressions (trigger → set → log → end)
+- [x] Branching: the selected branch runs, every node of the other one is `skipped`
+- [x] Terminal failure fails the run and schedules nothing downstream
+- [x] Retry, then success; the idempotency key is the same on both attempts
+- [x] Attempt cap: three failed attempts, then the run fails
+- [x] **Crash recovery:** worker A hangs mid-step, its lease expires, worker B finishes the run, A's late commit is refused (`FencingError`); one step per node, attempt 1 `ATTEMPT_ABANDONED`, attempt 2 `succeeded`
+- [x] A step that takes its worker down three times is not handed out a fourth time (`MAX_ATTEMPTS_EXCEEDED`)
+- [x] Four workers, twelve runs: every step executed exactly once
+- [x] Graceful stop: the step in flight is committed, the next one stays queued
 
-### 3️⃣ Error Classification
-```
-Location: apps/worker/src/main.ts:140
-Current:  const isRetryable = true;  // TODO: implement error classification
-          const retryAt = isRetryable ? new Date(Date.now() + 5000) : undefined;
-
-What:     Distinguish retryable errors (timeout, 5xx, DB conn) from terminal (validation, 4xx, missing node)
-Why:      Some errors should retry; others are unrecoverable and should fail fast
-Effort:   ~1h (type matching + unit tests for error types)
-Test:     Retryable error (simulated timeout) → failStep called with retryAt
-          Terminal error (missing node) → failStep called with retryAt=undefined
-```
-
----
-
-## The 1 Integration Test (Proves Durability)
-
-### 🔄 Crash Recovery Test
-```
-Location: New file, e.g., apps/worker/src/crash-recovery.test.ts
-What:     Simulate a worker crashing mid-step, verify lease expiry + re-claim works
-Why:      Proves fencing + leases prevent duplicate execution (core TinyFlow guarantee)
-Effort:   ~2h (DB setup, mock clock or real timing, assertions)
-Test:     1. Claim job, start step, block at step completion (simulate crash)
-          2. Wait for lease expiry (or mock timer advance)
-          3. New worker claims same job, executes it
-          4. Verify exactly 1 step execution, no duplicates
-```
+`packages/database/src/queries.test.ts` covers the same guarantees one level down (claiming under concurrency, fencing, atomic transitions, uniqueness).
 
 ---
 
 ## Part B — Node Hardening (`packages/nodes`)
 
-Each item gets a failing test first. Behavior details: [PHASE_1_NODE_HARDENING.md §2.3](PHASE_1_NODE_HARDENING.md#23-per-node-target-behavior). Items marked _(Dn)_ depend on that decision.
+Behavior details: [PHASE_1_NODE_HARDENING.md §2.3](PHASE_1_NODE_HARDENING.md#23-per-node-target-behavior). Every item has tests in the file named after the node.
 
 ### Shared foundations
 
-- [ ] Typed errors: `NodeConfigError`, `NodeInputError`, `ExpressionError` (terminal) _(D9)_
-- [ ] Expressions module: tokenizer, parser, evaluator, `renderTemplate`, `resolveDeep`, `collectReferences` _(D1, D2, D4)_
-- [ ] Path safety: own properties only; reject `__proto__` / `prototype` / `constructor`; length and depth caps
-- [ ] Optional unique `name` on `WorkflowNode` for `nodes.<name>` references _(D3)_
-- [ ] `assertJsonSafe` + size cap, applied by the executor to every node output
-- [ ] Redaction and bounding helpers (logs and persisted errors only)
-- [ ] Executor rejects a `selectedPort` the node does not declare
-- [ ] All config schemas `.strict()`
-- [ ] Static validation: templates parse; `nodes.<name>` references point at an ancestor
+- [x] Typed errors: `TinyFlowError`, `NodeConfigError`, `NodeInputError`, `NodeOutputError` (`packages/schemas/src/errors.ts`), `ExpressionError` (`packages/expressions`) — all terminal _(D9)_
+- [x] Expressions module: tokenizer, parser, evaluator, `renderTemplate`, `resolveDeep`, `collectReferences` _(D1, D2, D4)_
+- [x] Path safety: own properties only; `__proto__` / `prototype` / `constructor` rejected; length and depth caps
+- [x] Optional unique `name` on `WorkflowNode` for `nodes.<name>` references _(D3)_
+- [x] JSON-safety and size check (`findJsonProblem`), applied by the executor to every node output
+- [x] Redaction and bounding helpers (logs and persisted errors only) — `packages/engine/src/sanitize.ts`
+- [x] Executor rejects a `selectedPort` the node does not declare
+- [x] All config schemas `.strict()`
+- [x] Static validation in `GraphValidator`: node configs parse (`INVALID_NODE_CONFIG`), `nodes.<name>` references point at an ancestor (`INVALID_REFERENCE`), at most one incoming edge per node (`MULTIPLE_INCOMING_EDGES`, D10)
 
 ### `manualTrigger`
 
-- [ ] Config `defaultPayload` (optional JSON) _(D8)_
-- [ ] Missing payload → `defaultPayload` → `{}`; never `undefined`
-- [ ] Payload JSON-safe and within the size cap
+- [x] Config `defaultPayload` (optional JSON) _(D8)_
+- [x] Missing payload → `defaultPayload` → `{}`; never `undefined`
+- [x] Payload JSON-safe and within the size cap
 
 ### `set`
 
-- [ ] `value` required; templates inside it resolved against the scope
-- [ ] `name` validated at config time: non-empty, no duplicates, no forbidden segments
-- [ ] Dotted target paths with intermediate-object creation; error when writing through a non-object _(D7)_
-- [ ] Input: `null`/`undefined` → `{}`; arrays and primitives → `NodeInputError` _(D7)_
-- [ ] `mode: "merge" | "replace"` _(D7)_
-- [ ] Field-count and output-size limits
+- [x] `value` required; templates inside it resolved against the scope
+- [x] `name` validated at config time: non-empty, no duplicates, no forbidden segments
+- [x] Dotted target paths with intermediate-object creation; error when writing through a non-object _(D7)_
+- [x] Input: `null`/`undefined` → `{}`; arrays and primitives → `NodeInputError` _(D7)_
+- [x] `mode: "merge" | "replace"` _(D7)_
+- [x] Field-count and output-size limits
 
 ### `ifElse`
 
-- [ ] Condition is a boolean, `"true"` / `"false"`, or a single `{{ expr }}` template; anything else rejected at config validation
-- [ ] Evaluate comparisons and `&&` / `||` / `!` against the scope _(D1)_
-- [ ] Non-boolean result, missing reference, or type mismatch → terminal `ExpressionError` _(D4)_
-- [ ] Remove the unreachable `else` branch and the `"1"` shortcut
-- [ ] Tests: each operator, precedence, parentheses, `null` vs missing, malformed input
+- [x] Condition is a boolean, `"true"` / `"false"`, or a single `{{ expr }}` template; anything else rejected at config validation
+- [x] Evaluate comparisons and `&&` / `||` / `!` against the scope _(D1)_
+- [x] Non-boolean result, missing reference, or type mismatch → terminal `ExpressionError` _(D4)_
+- [x] Remove the unreachable `else` branch and the `"1"` shortcut
+- [x] Tests: each operator, precedence, parentheses, `null` vs missing, malformed input
 
 ### `log`
 
-- [ ] `message` rendered as a template
-- [ ] `fields` selects input paths; absent → whole input
-- [ ] `level` config (`debug` / `info` / `warn` / `error`)
-- [ ] Redact secret-named keys; bound depth, string length, total size; strip control characters
-- [ ] Structured record (`runId`, `nodeId`, `attempt`, `level`, `message`, `data`) via injectable `context.logger` _(D6)_
-- [ ] Output remains the unchanged, unredacted input
+- [x] `message` rendered as a template
+- [x] `fields` selects input paths; absent → whole input
+- [x] `level` config (`debug` / `info` / `warn` / `error`)
+- [x] Redact secret-named keys; bound depth, string length, total size; strip control characters
+- [x] Structured record (`runId`, `nodeId`, `attempt`, `level`, `message`, `data`) via injectable `context.logger` _(D6)_
+- [x] Output remains the unchanged, unredacted input
 
 ### `end`
 
-- [ ] Config `output` mapping (optional JSON with templates) _(D8)_
-- [ ] Final output JSON-safe and bounded
-- [ ] Resolve the `selectedPort: "default"` vs zero-output-ports mismatch
-
----
-
-## Suggested Implementation Order
-
-1. **Part 0 tooling** (`vitest run`, `tsc` green) — makes every later step verifiable
-2. **Part B shared foundations** (errors, expressions, sanitizers)
-3. **Part B nodes** (pure and unit-testable; no DB needed)
-4. **Part 0 engine fixes + Part A** — downstream jobs, attempt count, error classification, scope loading
-5. **Crash recovery + multi-step + branching integration tests** (integrates everything)
-6. **Docs:** rewrite PHASE_1_CHECKPOINT.md, refresh the handoff
-
----
-
-## Files You'll Touch
-
-```
-apps/worker/src/main.ts                ← 3 TODOs (lines 103, 124, 140) + scope loading + result narrowing
-apps/worker/src/crash-recovery.test.ts ← NEW file
-packages/engine/src/planner.ts         ← fixes + new planner.test.ts
-packages/engine/src/executor.ts        ← output / port checks
-packages/database/src/queries.ts       ← completeStep, failStep, createRun
-packages/schemas/src/workflow.ts       ← node name, context scope/logger, typed errors
-packages/expressions/                  ← NEW package (pending D2)
-packages/nodes/src/                    ← one file + test per node (pending D11)
-*/package.json, */tsconfig.json        ← vitest run, project references
-docs/PHASE_1_CHECKPOINT.md             ← Rewrite when complete
-```
+- [x] Config `output` mapping (optional JSON with templates) _(D8)_
+- [x] Final output JSON-safe and bounded
+- [x] `selectedPort: null`; the executor accepts `null` only from a node without output ports
 
 ---
 
 ## Success Criteria
 
-✅ All 59 existing unit tests still pass (or are deliberately replaced by stricter ones)  
-✅ `tsc` passes in every package  
-✅ Every Part B checkbox has a test  
-✅ No node accepts a config it cannot execute; no bad input fails silently  
-✅ New multi-step workflow test passes (trigger → set → log → end completes)  
-✅ New branching test passes (true/false condition, only selected branch executes)  
-✅ Crash recovery test passes (no duplicate execution after lease expiry)  
-✅ `pnpm test` exits 0 (CI-friendly)  
-✅ Docker compose stack still boots and login still works  
+- [x] Existing tests still pass or were deliberately replaced by stricter ones (the old `nodes/index.test.ts` and `graph.test.ts` cases were rewritten against the stricter behavior; auth, api, cli tests are unchanged and pass)
+- [x] `tsc -b` passes for the whole repo
+- [x] Every Part B checkbox has a test
+- [x] No node accepts a config it cannot execute; no bad input fails silently
+- [x] Multi-step workflow test passes
+- [x] Branching test passes
+- [x] Crash recovery test passes
+- [x] `pnpm test` exits 0 — 676 tests with `TEST_DATABASE_URL` set; 623 pass and 53 are skipped without it
+- [ ] **Docker compose stack still boots and login still works — not re-verified.** The running stack was deliberately left untouched. It still runs the old images, and its database does not have migration 003 yet. To verify: `docker compose build`, `docker compose run --rm setup` (applies 003), `docker compose up -d api worker`, then the login check from the README.
+
+## Still open after Phase 1
+
+- [ ] Review of the judgment calls in [PHASE_1_NODE_HARDENING.md §4](PHASE_1_NODE_HARDENING.md#4-implementation-notes)
+- [ ] Docker verification (above), then commit
+- [ ] Untrack the four committed `*.tsbuildinfo` files
+- [ ] Install Prettier (or drop `.prettierrc`) and decide whether to reformat the files still in the old style
+- [ ] `pnpm build` fails at `apps/web` (empty placeholder, `next build` has nothing to build); everything else compiles. Older than this round. Fix when the web app starts, or give the placeholder a no-op build script
+- [ ] Phase 2: workflow / run REST endpoints (still stubs), `httpRequest`, `delay`, `webhookTrigger`, `RetryPolicy` with backoff, lease renewal, persisted step logs

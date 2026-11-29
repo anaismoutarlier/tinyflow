@@ -7,8 +7,9 @@
   },
   "files": ["src", "dist"],
   "scripts": {
-    "build": "tsc",
-    "test": "vitest"
+    "build": "tsc -b",
+    "test": "vitest run",
+    "test:watch": "vitest"
   },
   "dependencies": {
     "bcryptjs": "^3.0.2",

@@ -3,12 +3,14 @@
   "version": "0.0.1",
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./testing": "./src/testing.ts"
   },
   "files": ["src", "dist", "migrations"],
   "scripts": {
-    "build": "tsc",
-    "test": "vitest",
+    "build": "tsc -b",
+    "test": "vitest run",
+    "test:watch": "vitest",
     "migrate": "tsx src/migrate.ts"
   },
   "dependencies": {

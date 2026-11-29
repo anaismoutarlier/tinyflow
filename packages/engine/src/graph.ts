@@ -3,8 +3,13 @@ import {
   WorkflowNode,
   WorkflowEdge
 } from '@tinyflow/schemas';
+import { formatPath, type PathReference } from '@tinyflow/expressions';
+import { formatConfigIssues } from './errors.js';
+import { GraphPlanner } from './planner.js';
+import { NodeRegistry } from './registry.js';
+import { sanitizeErrorMessage } from './sanitize.js';
 
-interface ValidationError {
+export interface ValidationError {
   code: string;
   message: string;
   nodeId?: string;
@@ -15,14 +20,46 @@ interface ValidationError {
  * Validates a workflow definition for correctness.
  * Rules:
  * - Exactly one trigger node
+ * - Node ids, edge ids, and node names are unique
  * - Graph is acyclic
  * - All referenced nodes exist
  * - All nodes are reachable from trigger (or marked disconnected)
+ * - Every node has at most one incoming edge (branches cannot join again)
  * - Every path terminates
+ *
+ * With a node registry, each node is also checked against its implementation:
+ * - The node kind is implemented and the config matches its schema
+ * - Edges use ports the nodes declare
+ * - {{ nodes.<name>.output }} references point at a named upstream node
  */
 export class GraphValidator {
-  validate(definition: WorkflowDefinition): { valid: boolean; errors: ValidationError[] } {
+  validate(definition: WorkflowDefinition, registry?: NodeRegistry): { valid: boolean; errors: ValidationError[] } {
     const errors: ValidationError[] = [];
+
+    // Check ids and names are unique
+    const seenNodeIds = new Set<string>();
+    const seenNodeNames = new Set<string>();
+    for (const node of definition.nodes) {
+      if (seenNodeIds.has(node.id)) {
+        errors.push({ code: 'DUPLICATE_NODE_ID', message: `Node id ${node.id} is used more than once`, nodeId: node.id });
+      }
+      seenNodeIds.add(node.id);
+
+      if (node.name !== undefined) {
+        if (seenNodeNames.has(node.name)) {
+          errors.push({ code: 'DUPLICATE_NODE_NAME', message: `Node name "${node.name}" is used more than once`, nodeId: node.id });
+        }
+        seenNodeNames.add(node.name);
+      }
+    }
+
+    const seenEdgeIds = new Set<string>();
+    for (const edge of definition.edges) {
+      if (seenEdgeIds.has(edge.id)) {
+        errors.push({ code: 'DUPLICATE_EDGE_ID', message: `Edge id ${edge.id} is used more than once`, edgeId: edge.id });
+      }
+      seenEdgeIds.add(edge.id);
+    }
 
     // Check exactly one trigger
     const triggers: WorkflowNode[] = definition.nodes.filter((n: WorkflowNode) =>
@@ -95,10 +132,135 @@ export class GraphValidator {
       }
     }
 
+    // Check no node has more than one incoming edge. A join would need the
+    // engine to wait for (or rule out) every incoming branch before running
+    // the node; Phase 1 does not do that, so the shape is rejected up front.
+    const triggerIds = new Set(triggers.map((n: WorkflowNode) => n.id));
+    const firstIncoming = new Map<string, WorkflowEdge>();
+    for (const edge of definition.edges) {
+      if (triggerIds.has(edge.to.nodeId)) continue; // already reported as TRIGGER_HAS_INCOMING
+      if (firstIncoming.has(edge.to.nodeId)) {
+        errors.push({
+          code: 'MULTIPLE_INCOMING_EDGES',
+          message: `Node ${edge.to.nodeId} has more than one incoming edge; branches cannot join again`,
+          nodeId: edge.to.nodeId,
+          edgeId: edge.id
+        });
+      } else {
+        firstIncoming.set(edge.to.nodeId, edge);
+      }
+    }
+
+    if (registry) {
+      errors.push(...this.validateAgainstRegistry(definition, registry));
+    }
+
     return {
       valid: errors.length === 0,
       errors
     };
+  }
+
+  /**
+   * Checks every node and edge against the node implementations, so that a
+   * workflow which cannot run is rejected when it is saved rather than when
+   * a run reaches the broken node.
+   */
+  private validateAgainstRegistry(definition: WorkflowDefinition, registry: NodeRegistry): ValidationError[] {
+    const errors: ValidationError[] = [];
+    const planner = new GraphPlanner();
+
+    const nodesById = new Map<string, WorkflowNode>();
+    const nodesByName = new Map<string, WorkflowNode>();
+    for (const node of definition.nodes) {
+      if (!nodesById.has(node.id)) nodesById.set(node.id, node);
+      if (node.name !== undefined && !nodesByName.has(node.name)) nodesByName.set(node.name, node);
+    }
+
+    for (const node of definition.nodes) {
+      const implementation = registry.find(node.kind);
+      if (!implementation) {
+        errors.push({ code: 'UNKNOWN_NODE_KIND', message: `Node kind "${node.kind}" is not implemented`, nodeId: node.id });
+        continue;
+      }
+
+      const parsed = implementation.configSchema.safeParse(node.config);
+      if (!parsed.success) {
+        errors.push({
+          code: 'INVALID_NODE_CONFIG',
+          message: `Invalid config for ${node.kind} node: ${formatConfigIssues(parsed.error.issues)}`,
+          nodeId: node.id
+        });
+        continue;
+      }
+
+      let references: PathReference[];
+      try {
+        references = implementation.references ? implementation.references(parsed.data) : [];
+      } catch (error) {
+        // A template the node's schema let through but that cannot be parsed
+        errors.push({
+          code: 'INVALID_NODE_CONFIG',
+          message: `Invalid config for ${node.kind} node: ${sanitizeErrorMessage(error)}`,
+          nodeId: node.id
+        });
+        continue;
+      }
+
+      const upstream = planner.ancestors(definition, node.id);
+      const reported = new Set<string>();
+      for (const reference of references) {
+        if (reference.root !== 'nodes') continue;
+
+        const name = String(reference.segments[0]);
+        if (reported.has(name)) continue;
+
+        const target = nodesByName.get(name);
+        let problem: string | null = null;
+        if (!target) {
+          problem = `no node is named "${name}"`;
+        } else if (target.id === node.id) {
+          problem = 'a node cannot read its own output';
+        } else if (!upstream.has(target.id)) {
+          problem = `node "${name}" is not upstream of this node, so it has no output when this node runs`;
+        }
+
+        if (problem) {
+          reported.add(name);
+          errors.push({
+            code: 'INVALID_REFERENCE',
+            message: `Reference ${formatPath(reference.root, reference.segments)} cannot be resolved: ${problem}`,
+            nodeId: node.id
+          });
+        }
+      }
+    }
+
+    for (const edge of definition.edges) {
+      const source = nodesById.get(edge.from.nodeId);
+      const sourcePorts = source ? registry.find(source.kind)?.ports.outputs : undefined;
+      if (source && sourcePorts && !sourcePorts.includes(edge.from.port)) {
+        errors.push({
+          code: 'INVALID_SOURCE_PORT',
+          message: `${source.kind} node has no output port "${edge.from.port}" (${describePorts(sourcePorts)})`,
+          nodeId: source.id,
+          edgeId: edge.id
+        });
+      }
+
+      const target = nodesById.get(edge.to.nodeId);
+      const targetPorts = target ? registry.find(target.kind)?.ports.inputs : undefined;
+      if (target && targetPorts && !targetPorts.includes(edge.to.port)) {
+        errors.push({
+          code: 'INVALID_TARGET_PORT',
+          message: `${target.kind} node has no input port "${edge.to.port}" (${describePorts(targetPorts)})`,
+          nodeId: target.id,
+          edgeId: edge.id
+        });
+      }
+    }
+
+    return errors;
   }
 
   /**
@@ -239,7 +401,11 @@ export class GraphValidator {
   }
 }
 
-export function validateWorkflow(definition: WorkflowDefinition): { valid: boolean; errors: ValidationError[] } {
+function describePorts(ports: string[]): string {
+  return ports.length > 0 ? `available: ${ports.join(', ')}` : 'it has none';
+}
+
+export function validateWorkflow(definition: WorkflowDefinition, registry?: NodeRegistry): { valid: boolean; errors: ValidationError[] } {
   const validator = new GraphValidator();
-  return validator.validate(definition);
+  return validator.validate(definition, registry);
 }

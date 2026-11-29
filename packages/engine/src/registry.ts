@@ -15,6 +15,11 @@ export class NodeRegistry {
     return this.nodes.get(kind);
   }
 
+  /** Like get(), for a kind that has not been validated yet (e.g. read from a stored workflow). */
+  find(kind: string): NodeDefinition | undefined {
+    return this.nodes.get(kind as NodeKind);
+  }
+
   has(kind: NodeKind): boolean {
     return this.nodes.has(kind);
   }

@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "build": "next build",
-    "test": "vitest --passWithNoTests",
+    "test": "vitest run --passWithNoTests",
+    "test:watch": "vitest",
     "start": "next start",
     "dev": "next dev"
   },

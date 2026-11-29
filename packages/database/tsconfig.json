@@ -4,8 +4,10 @@
 		"outDir": "dist",
 		"rootDir": "src",
 		"composite": true,
+		"tsBuildInfoFile": "dist/tsconfig.tsbuildinfo",
 		"noEmit": false,
 		"allowImportingTsExtensions": false
 	},
-	"include": ["src", "migrations"]
+	"include": ["src", "migrations"],
+	"references": [{ "path": "../schemas" }]
 }

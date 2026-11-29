@@ -7,7 +7,7 @@ TinyFlow lets you describe a workflow as a graph of nodes, run it, and see exact
 > Build a small workflow, run it reliably, and understand exactly what happened.
 
 > [!WARNING]
-> **TinyFlow is an educational project in early development.** The foundations are in place, but it cannot yet run a multi-step workflow end to end, and there is no visual editor. See [Project status](#project-status) for what works today.
+> **TinyFlow is an educational project in early development.** The engine can run a multi-step workflow reliably, but workflows cannot yet be created or started through the API, and there is no visual editor. See [Project status](#project-status) for what works today.
 
 ## Why TinyFlow
 
@@ -26,23 +26,25 @@ TinyFlow gives you **at-least-once** execution. It does not, and cannot, guarant
 
 ## Project status
 
-TinyFlow is being built in phases. Phase 1 (the engine, without a UI) is in progress.
+TinyFlow is being built in phases. Phase 1 (the engine, without a UI) is implemented and under review.
 
 | Area | State |
 | --- | --- |
 | Workflow schema and validation (Zod) | ✅ Working |
-| DAG validation: single trigger, no cycles, reachability | ✅ Working |
+| DAG validation: single trigger, no cycles, reachability, node configs, references | ✅ Working |
+| Expressions in node configs (`{{ input.user.name }}`, comparisons, `&&`, `\|\|`, `!`) | ✅ Working |
 | Nodes: Manual Trigger, Set, If / Else, Log, End | ✅ Working |
 | PostgreSQL schema, migrations, job claiming with leases and fencing | ✅ Working |
+| Worker: multi-step runs, branching, retries, recovery after a crash | ✅ Working |
 | Setup wizard, admin login, database-backed sessions | ✅ Working |
-| Docker Compose stack (Postgres, API, worker) | ✅ Working |
-| Worker running a workflow past its first step | 🚧 In progress |
-| Error classification and real retry attempt counts | 🚧 In progress |
+| Docker Compose stack (Postgres, API, worker) | ✅ Working before the worker rewrite; not yet re-checked with it |
 | Workflow and run REST endpoints | 🚧 Stubs that return placeholder data |
+| Branches that join again (Merge) | 📋 Planned; rejected by validation today |
 | HTTP Request, Delay, Webhook, and Schedule nodes | 📋 Planned |
+| Per-node retry policies with backoff (today: 3 attempts, 5 seconds apart) | 📋 Planned |
 | Visual editor and run inspector | 📋 Planned |
 
-In practice: you can start the stack, create an admin, and log in, and the engine packages are usable and tested on their own. You cannot yet create and run a workflow through the API.
+In practice: you can start the stack, create an admin, and log in. The worker runs workflows end to end, which the integration tests demonstrate against a real PostgreSQL, but you cannot yet create or start a workflow through the API. What the engine guarantees, and what it does not, is listed in the [Phase 1 checkpoint](docs/PHASE_1_CHECKPOINT.md).
 
 ## Quick start
 
@@ -79,6 +81,14 @@ curl -b cookies.txt http://localhost:3000/auth/me
 
 Data lives in the `tinyflow-pgdata` Docker volume and survives `docker compose down`.
 
+After pulling a newer version, rebuild the images and run the setup step again so that new migrations are applied:
+
+```bash
+docker compose build
+docker compose run --rm setup
+docker compose up -d api worker
+```
+
 ### Configuration
 
 | Variable | Purpose | Default |
@@ -103,17 +113,19 @@ flowchart TD
 
 The API and the worker are separate processes that share one database. The API validates requests and records work to be done; workers claim that work, execute nodes, and commit the results. Scaling out means starting more workers.
 
-A workflow is a directed acyclic graph with exactly one trigger. Each edge connects a named output port on one node to an input port on another, which is what makes branching explicit: an If / Else node selects its `true` or `false` port, and the branch not taken is marked as skipped rather than failed.
+A workflow is a directed acyclic graph with exactly one trigger. Each edge connects a named output port on one node to an input port on another, which is what makes branching explicit: an If / Else node selects its `true` or `false` port, and the branch not taken is marked as skipped rather than failed. For now a node can have only one incoming edge, so branches cannot join again.
 
 ```ts
 interface WorkflowDefinition {
   schemaVersion: 1;
   id: string;
   version: number;
-  nodes: { id: string; kind: string; config: Record<string, unknown>; position: { x: number; y: number } }[];
+  nodes: { id: string; name?: string; kind: string; config: Record<string, unknown>; position: { x: number; y: number } }[];
   edges: { id: string; from: { nodeId: string; port: string }; to: { nodeId: string; port: string } }[];
 }
 ```
+
+Node configs can contain expressions in `{{ }}`. They read the node's `input`, the `trigger` output, and the output of any named node upstream (`nodes.<name>.output`). The expression language is deliberately small: paths, literals, comparisons and boolean operators, with no function calls and no access to the environment. A reference to data that is not there fails the step instead of producing an empty value.
 
 Nodes are plugins behind a typed contract: a `kind`, a Zod schema for configuration, and an `execute` function. Nodes never touch execution state directly; the engine owns every state transition.
 
@@ -126,12 +138,13 @@ apps/
   cli/        Setup wizard: migrations and admin creation
   web/        Visual editor (placeholder, not started)
 packages/
-  schemas/    Shared types and Zod schemas
-  engine/     Graph validation, execution planning, node executor
-  nodes/      Node implementations
-  database/   Migrations, queries, transactions
-  auth/       Password hashing and session store
-docs/         Specification and design documents
+  schemas/      Shared types, Zod schemas, typed errors
+  expressions/  The {{ }} expression language (no dependencies)
+  engine/       Graph validation, execution planning, node executor, sanitizing
+  nodes/        Node implementations
+  database/     Migrations, queries, transactions
+  auth/         Password hashing and session store
+docs/           Specification, design documents, phase status
 ```
 
 ## Development
@@ -140,14 +153,18 @@ Requires Node.js 18 or newer and pnpm 8 or newer.
 
 ```bash
 pnpm install
-pnpm test     # run all unit tests
-pnpm build    # type-check and compile every package
+pnpm typecheck   # type-check the whole repository
+pnpm test        # run all tests once
 ```
 
-Tests that need a real database are skipped unless `TEST_DATABASE_URL` points at a PostgreSQL instance you are happy to have modified:
+`pnpm build` compiles the packages and apps, but currently ends with an error in `apps/web`, which is an empty placeholder with nothing to build yet. Nothing depends on the compiled output: the services run from TypeScript with `tsx`.
+
+Tests that need a real database are skipped unless `TEST_DATABASE_URL` points at a PostgreSQL server you are happy to have modified. Each test file works in its own schema and drops it afterwards. Do not use the database of a running TinyFlow stack; a throwaway container is enough:
 
 ```bash
-TEST_DATABASE_URL=postgresql://user:password@localhost:5432/tinyflow_test pnpm test
+docker run -d --rm --name tinyflow-test-pg -e POSTGRES_PASSWORD=test -p 55432:5432 postgres:16-alpine
+TEST_DATABASE_URL=postgres://postgres:test@localhost:55432/postgres pnpm test
+docker stop tinyflow-test-pg
 ```
 
 To run the services on your machine instead of in Docker, point `DATABASE_URL` at your own PostgreSQL and start them individually:
@@ -162,7 +179,7 @@ pnpm --filter @tinyflow/worker dev
 
 ## Roadmap
 
-1. **Engine without a canvas** *(in progress)* — versioned workflow JSON, DAG validation, core nodes, Postgres-backed run state, and a worker that recovers a run after a restart.
+1. **Engine without a canvas** *(implemented, under review)* — versioned workflow JSON, DAG validation, core nodes, Postgres-backed run state, and a worker that recovers a run after a restart.
 2. **Actions and reliability** — HTTP Request node, retries with backoff, durable delays, webhook trigger, idempotency, run inspection API.
 3. **Visual product** — React Flow editor, node palette, configuration panel, run history, and step-by-step traces.
 4. **Scheduling and polish** — cron triggers, credential management, CI, and a public demo.
@@ -174,6 +191,7 @@ Later ideas include Merge, Switch, and For Each nodes, JSON Schema validation, e
 - [Project specification](docs/spec.md) — goals, node catalog, execution semantics, security requirements
 - [System design](docs/system-design.md) — architecture, data model, leases and fencing, retries
 - [Architecture diagram](docs/architecture-diagram.md) — how the apps and packages connect
+- [Phase 1 checkpoint](docs/PHASE_1_CHECKPOINT.md) — what is implemented, guarantees and non-guarantees, how to run the tests
 
 The design documents describe the intended system and are ahead of the code in places. The [Project status](#project-status) table above reflects what is implemented.
 

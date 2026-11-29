@@ -4,13 +4,15 @@
   "type": "module",
   "scripts": {
     "build": "tsc",
-    "test": "vitest --passWithNoTests",
+    "test": "vitest run --passWithNoTests",
+    "test:watch": "vitest",
     "start": "node dist/main.js",
     "dev": "tsx src/main.ts"
   },
   "dependencies": {
     "@tinyflow/database": "workspace:*",
     "@tinyflow/engine": "workspace:*",
+    "@tinyflow/expressions": "workspace:*",
     "@tinyflow/nodes": "workspace:*",
     "@tinyflow/schemas": "workspace:*",
     "pg": "^8.11.3"
@@ -20,6 +22,7 @@
     "@types/pg": "^8.11.0",
     "typescript": "^5.3.3",
     "vitest": "^1.0.0",
-    "tsx": "^4.6.2"
+    "tsx": "^4.6.2",
+    "zod": "^3.22.4"
   }
 }

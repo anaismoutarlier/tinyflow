@@ -1,175 +1,147 @@
-# TinyFlow Implementation Progress — Phase 1 Checkpoint
+# TinyFlow — Phase 1 Checkpoint
 
-## ✓ Completed: Monorepo Foundation (Steps 1.1–1.5)
+**State on 2026-11-28:** Phase 1 (the engine without a canvas) is implemented and tested. It is waiting for review and has not been committed. One success criterion is still open: the Docker Compose stack has not been rebuilt and re-checked with the new code (see [Not verified](#not-verified)).
 
-### Step 1.1: Monorepo Structure
-- **pnpm-workspace.yaml** — Configured for apps/ and packages/
-- **Root package.json** — Workspace scripts (build, test, dev)
-- **tsconfig.base.json** — Shared TypeScript config with path aliases
-- **Individual tsconfig.json** files for each app/package
-- Directory structure: apps/web, api, worker + packages/engine, nodes, schemas, database
+This document describes what the code does today. The reasoning behind it is in [PHASE_1_NODE_HARDENING.md](PHASE_1_NODE_HARDENING.md); the checklist is [PHASE_1_TODO.md](PHASE_1_TODO.md). An earlier version of this file claimed more than was built; it has been replaced.
 
-### Step 1.2: Database Schema
-- **migrations/001_initial.sql** — 10 tables with proper indexing:
-  - users, workflows, workflow_drafts, workflow_versions
-  - runs, step_executions, step_attempts, jobs
-  - trigger_deliveries (for webhook dedup), credentials
-- **schema.ts** — TypeScript types matching SQL schema
-- **schema.test.ts** — TDD test suite validating table structure, constraints, indexes
-- **index.ts** — Database class with transaction support
+## What works
 
-### Step 1.3: Shared Schemas (Zod)
-- **workflow.ts** — WorkflowDefinition, WorkflowNode, WorkflowEdge, NodeKind, RetryPolicy
-  - Full Zod validation for type-safe workflow parsing
-  - NodeDefinition interface for plugin contracts
-- **execution.ts** — Run, StepExecution, StepAttempt, Job schemas
-- **workflow.test.ts** — TDD tests for schema validation, rejection of invalid workflows
+A published workflow can be run from start to finish by one or more worker processes, and a run survives a worker dying at any point.
 
-### Step 1.4: Core Execution Engine
-- **graph.ts** — GraphValidator class with:
-  - DAG validation (no cycles, single trigger, no trigger incoming edges)
-  - Topological sort for execution order
-  - Reachability checking for disconnected nodes
-  - **graph.test.ts** — 8 tests covering branching, cycles, invalid refs
-- **registry.ts** — NodeRegistry for managing available node implementations
-- **planner.ts** — GraphPlanner for determining eligible next steps, handling branching
-- **executor.ts** — NodeExecutor for invoking nodes with config validation
+- A run starts with one step (the trigger) and one job in the queue.
+- A worker claims the job, executes the node, and in a single transaction stores the output, creates the steps and jobs for the nodes that follow, and marks the nodes of a branch that was not taken as `skipped`. When nothing is left to do, the same transaction marks the run `succeeded`.
+- A failure that a retry cannot fix (bad config, bad input, an expression that references missing data) fails the step and the run immediately. Any other error is retried: 3 attempts in total, 5 seconds apart.
+- If a worker dies mid-step, the job becomes claimable again when its lease expires (30 seconds). The abandoned attempt is recorded as `ATTEMPT_ABANDONED`. If the dead worker comes back and tries to write its result, the write is refused.
+- A step that has been started more than 3 times without finishing is failed with `MAX_ATTEMPTS_EXCEEDED` instead of being executed again.
 
-### Step 1.5: MVP Node Implementations (6 nodes)
-- **manualTrigger** — Pass-through trigger node
-- **set** — Add/modify fields in object
-- **ifElse** — Branch on boolean condition (true/false ports)
-- **log** — Logging pass-through node
-- **end** — Workflow termination node
-- **index.ts** — All 6 nodes with Zod config schemas
-- **index.test.ts** — 10 tests validating each node's behavior
+There is no way yet to do this through the HTTP API: the workflow and run endpoints are still stubs. Today a run is created by calling `DatabaseClient.createRun` (the integration tests do exactly that).
 
-### Step 1.6: Database Layer
-- **queries.ts** — DatabaseClient class with:
-  - `claimJob()` — FOR UPDATE SKIP LOCKED with fencing (lease_token)
-  - `completeStep()` — Atomic: update step + create downstream jobs
-  - `failStep()` — Atomic: record failure + schedule retry or mark terminal
-  - `createRun()` — Atomic: create run + initial job
+## Packages
 
-### Step 1.7: Worker Process
-- **apps/worker/src/main.ts** — WorkflowWorker class:
-  - Job claiming loop with exponential backoff on errors
-  - Node execution with error handling
-  - Atomic success/failure commit with fencing
-  - Graceful SIGTERM shutdown
-  - CLI entry point
+| Package | What it contains |
+| --- | --- |
+| `packages/schemas` | Zod schemas and types: `WorkflowDefinition` (nodes may have an optional unique `name`), `NodeDefinition`, `NodeResult`, `NodeExecutionContext`, execution records. Typed errors: `TinyFlowError`, `NodeConfigError`, `NodeInputError`, `NodeOutputError`. |
+| `packages/expressions` | New. Zero dependencies. Tokenizer, parser and evaluator for `{{ ... }}` templates: paths under `input`, `trigger` and `nodes.<name>.output`, literals, comparisons, `&&`, `\|\|`, `!`, parentheses. No function calls, no arithmetic, no access to anything outside the scope. `renderTemplate`, `resolveDeep`, `collectReferences`. |
+| `packages/engine` | `GraphValidator` (structure, node configs, references, port names), `GraphPlanner.planNext` and `ancestors`, `NodeExecutor` (parses config, checks the node's output and selected port), `classifyError`, and the sanitizing helpers (`redact`, `bound`, `findJsonProblem`, `sanitizeErrorMessage`, `LIMITS`). |
+| `packages/nodes` | `manualTrigger`, `set`, `ifElse`, `log`, `end`, one file and one test file each, registered by `registerBuiltinNodes`. |
+| `packages/database` | Migrations 001–003, the migration runner, and `DatabaseClient`: `createRun`, `claimJob`, `beginAttempt`, `loadStepContext`, `completeStep`, `failStep`. `@tinyflow/database/testing` creates an isolated schema per test file. |
+| `packages/auth` | Password hashing and the session store (unchanged in this round). |
+| `apps/worker` | `worker.ts`: the `WorkflowWorker` class. `logger.ts`: JSON-lines log sinks. `main.ts`: the process entry point (wiring and shutdown only). |
+| `apps/api` | Health check, login, logout, `/auth/me`. Workflow and run endpoints return placeholder data. |
+| `apps/cli` | Setup wizard: runs migrations, creates the admin user (unchanged in this round). |
+| `apps/web` | Placeholder. |
 
-### Step 1.8: API Bootstrap
-- **apps/api/src/bootstrap.ts** — BootstrapHandler class:
-  - `createAdminUser()` — Creates first user, hashed password
-  - `isInitialized()` — Checks if system ready
-  - SessionManager — Token-based session handling
-  - Middleware for protecting endpoints
-- **apps/api/src/main.ts** — Express app setup:
-  - POST /bootstrap — Admin user creation
-  - GET /health — Health check
-  - Skeleton endpoints for workflows/runs
+### Nodes
 
-### Step 1.9: Configuration
-- **vitest.config.ts** — Test framework configuration
+| Node | Behavior |
+| --- | --- |
+| `manualTrigger` | Outputs the run's payload; falls back to the configured `defaultPayload`, then to `{}`. |
+| `set` | Writes fields into the input object (`merge`, the default) or into an empty object (`replace`). Field names may be dotted paths. Values may contain templates. |
+| `ifElse` | Evaluates one condition and selects the `true` or `false` port. The condition must produce a boolean; anything else is an error, not a guess. |
+| `log` | Renders a message template and writes one structured record through `context.logger`, with secret-looking fields redacted and the size bounded. Passes its input on unchanged. |
+| `end` | Ends a branch. Its output is the result of that branch: the input, or the configured `output` mapping. Has no output ports. |
 
----
+All config schemas are strict: an unknown key is rejected when the workflow is validated, not ignored at run time.
 
-## 📋 Ready for Testing (TDD approach completed)
+### Validation
 
-Each component has tests written first:
-- **Schemas:** Validation and rejection tests ✓
-- **Graph:** DAG validation, cycles, branching ✓
-- **Nodes:** Individual node execution ✓
-- **Database:** Schema structure and constraints ✓
+`GraphValidator` rejects a workflow with any of: `NO_TRIGGER`, `MULTIPLE_TRIGGERS`, `TRIGGER_HAS_INCOMING`, `DUPLICATE_NODE_ID`, `DUPLICATE_NODE_NAME`, `DUPLICATE_EDGE_ID`, `INVALID_EDGE_SOURCE`, `INVALID_EDGE_TARGET`, `CYCLE_DETECTED`, `UNREACHABLE_NODE`, `MULTIPLE_INCOMING_EDGES`, `UNKNOWN_NODE_KIND`, `INVALID_NODE_CONFIG`, `INVALID_REFERENCE`, `INVALID_SOURCE_PORT`, `INVALID_TARGET_PORT`.
 
-Tests are ready to run once dependencies are installed:
+`MULTIPLE_INCOMING_EDGES` means workflows are trees for now: a node can branch, but branches cannot join again.
+
+## How a step is executed
+
+```text
+claimJob       take a job; the lease keeps other workers away        (transaction 1)
+beginAttempt   record that execution starts; returns the attempt no. (transaction 2)
+               execute the node; nothing is written while it runs
+completeStep   store the result and schedule what follows, or        (transaction 3)
+failStep       store the failure and schedule a retry or fail the run
+```
+
+The worker keeps no state between these calls. Every write after the claim carries the job's lease token; if the token no longer matches, the database refuses the write (`FencingError`) and the worker drops its result.
+
+Three unique indexes (migration 003) make repeats harmless: one step per node per run, one job per step, one row per attempt number.
+
+A node receives: its config, its input (the output of the node before it), and a context with `runId`, `nodeId`, `attempt`, an `idempotencyKey` that stays the same across retries (`<runId>:<nodeId>`), an abort `signal`, a `logger`, and the expression `scope`. The scope holds `input`, `trigger` (the trigger node's output) and `nodes.<name>.output` for every named node upstream of the current one.
+
+## Guarantees
+
+Each of these has a test against a real PostgreSQL (`apps/worker/src/worker.integration.test.ts`, `packages/database/src/queries.test.ts`).
+
+- A job is held by at most one worker at a time, and a worker that lost its lease cannot change anything.
+- A step's result and the scheduling of its successors are stored together or not at all.
+- A node has at most one step per run, however often scheduling is repeated.
+- With four workers on twelve runs, every step is executed exactly once when nothing fails.
+- A step is never retried forever: after the attempt limit, counting attempts abandoned by crashed workers, the step and its run fail.
+
+## Non-guarantees
+
+- **Side effects are at-least-once.** A step can be executed more than once: after a retry, or after a worker died between executing the node and storing the result. The idempotency key helps only if the remote system honors it. None of the five current nodes has an external side effect apart from `log`, which may write its record twice.
+- **Leases are not renewed.** A node that runs longer than the lease (30 seconds) can be started again by another worker while the first is still running. The first worker's `signal` is aborted when its lease ends, but a node may ignore it. The first worker's result is then refused.
+- **Two clocks.** The time of a retry is computed on the worker's clock and compared with the database's clock. Skew between them moves the retry earlier or later.
+- **Retry policy is fixed.** 3 attempts, 5 seconds apart, for every node. `RetryPolicy` exists in the schema but is not read yet. Attempts abandoned by crashed workers count toward the limit.
+- **No joins, no loops, no waiting.** A node with two incoming edges is rejected at validation. A node that returns `wait` fails with `WAIT_UNSUPPORTED`.
+- **Log records are not persisted.** They go to the worker's stdout as JSON lines. There is no run log in the database yet.
+- **Every step loads all outputs of its run.** `loadStepContext` reads the output of every succeeded step of the run to build the scope. Fine for small workflows; it will need narrowing for large ones.
+- **Limits are constants.** A step's output is limited to 256 KB of JSON. This and the other limits (`LIMITS` in `packages/engine/src/sanitize.ts`, the expression limits in `packages/expressions`) are not configurable.
+- **No API for workflows or runs.** Nothing validates and publishes a workflow version over HTTP yet, so "the definition was validated when it was published" is a rule the tests follow, not one the system enforces. The worker re-checks only the shape of the stored definition.
+- **Storage errors are not retried in place.** If the database is unreachable when a result should be stored, the worker logs the error and backs off; the step is executed again after its lease expires.
+
+## Tests
+
+| Package | Tests | Skipped without a database |
+| --- | ---: | ---: |
+| `packages/expressions` | 136 | |
+| `packages/schemas` | 26 | |
+| `packages/engine` | 134 | |
+| `packages/nodes` | 257 | |
+| `packages/database` | 47 | 42 |
+| `packages/auth` | 12 | |
+| `apps/api` | 10 | |
+| `apps/cli` | 8 | |
+| `apps/worker` | 46 | 11 |
+| **Total** | **676** | **53** |
+
 ```bash
-pnpm install
-pnpm test
+pnpm typecheck   # tsc -b for the whole repo
+pnpm test        # every package; database tests are skipped
 ```
 
----
+The database tests need a PostgreSQL server that may be modified. Each test file creates its own schema and drops it afterwards. A throwaway container is enough:
 
-## 🚧 Next Steps (Still in Phase 1)
-
-### Step 1.10: End-to-End Crash Recovery Test
-- Integration test: create workflow → trigger run → claim job → kill worker → restart → verify completion
-- Verify no duplicate steps after recovery
-- Verify lease fencing prevents multiple workers on same job
-
-### Full API Implementation
-- POST /api/workflows — Create new workflow
-- PUT /api/workflows/:id/draft — Update draft definition
-- POST /api/workflows/:id/publish — Validate and publish version
-- POST /api/workflows/:id/runs — Trigger manual run
-- GET /api/runs/:runId — Get run status and history
-
-### Database Query Tests
-- Atomic transaction tests (rollback scenarios)
-- Fencing token verification
-- Concurrent job claiming under load
-
----
-
-## 🎯 Verification Checklist
-
-After dependencies install and tests pass:
-
-- [ ] `pnpm install` succeeds, all workspaces linked
-- [ ] `pnpm test` runs all tests, >90% pass rate
-- [ ] `pnpm build` compiles TypeScript without errors
-- [ ] Database schema can be created from migration
-- [ ] Node registry contains all 6 MVP nodes
-- [ ] Worker can start and poll for jobs
-- [ ] API bootstrap endpoint works
-
----
-
-## 💡 Design Decisions Implemented
-
-1. **Atomic Transitions:** Step completion and downstream job creation in single transaction ✓
-2. **Fencing:** Lease tokens prevent stale workers from overwriting state ✓
-3. **Registry Pattern:** Nodes pluggable via NodeDefinition contract ✓
-4. **Zod Validation:** Type-safe schemas throughout ✓
-5. **Bootstrap on Init:** Single admin user created on first run ✓
-6. **TDD Approach:** Tests written alongside implementation ✓
-
----
-
-## 📚 Code Structure Summary
-
-```
-packages/
-├── schemas/        # Zod schemas, 100% type-safe
-├── engine/         # DAG validator, graph planner, node executor
-├── nodes/          # 6 MVP node implementations
-└── database/       # PostgreSQL client with atomic transactions
-
-apps/
-├── api/            # Express app, bootstrap, session management
-├── worker/         # Job claiming loop, durability logic
-└── web/            # (Ready for Phase 3: React + React Flow)
+```bash
+docker run -d --rm --name tinyflow-test-pg -e POSTGRES_PASSWORD=test -p 55432:5432 postgres:16-alpine
+TEST_DATABASE_URL=postgres://postgres:test@localhost:55432/postgres pnpm test
+docker stop tinyflow-test-pg
 ```
 
-**Lines of Implementation (Phase 1 so far):**
-- engine/: ~400 LOC + ~350 tests
-- nodes/: ~150 LOC + ~200 tests  
-- database/: ~200 LOC + ~150 tests
-- api/: ~150 LOC
-- worker/: ~150 LOC
-- **Total: ~1200 LOC with comprehensive test coverage**
+Do not point `TEST_DATABASE_URL` at the database of a running TinyFlow stack.
 
----
+Last full run (2026-11-28): `tsc -b` clean; 676 of 676 tests passed with `TEST_DATABASE_URL` set; `pnpm test` exits 0 without it. The worker entry point was also started once by hand against the throwaway database and completed a run.
 
-## 🔄 Ready for Phase 1 Review
+## Not verified
 
-This checkpoint represents a fully functional foundation for TinyFlow:
-- DAG workflows can be validated
-- Nodes can be executed in-memory
-- Database transactions are durable with fencing
-- Worker can claim and process jobs
-- Bootstrap creates admin user
-- All components are tested (TDD)
+- **The Docker Compose stack with the new code.** A stack that was running during this work was left untouched; it still runs the old images, and its database does not have migration 003. The new worker needs that migration. To update and check:
 
-**Next phase (Phase 2):** Add HTTP node, retries, delays, webhooks, and fault injection tests.
+    ```bash
+    docker compose build
+    docker compose run --rm setup      # applies migration 003; safe to repeat
+    docker compose up -d api worker
+    docker compose logs worker         # expect a JSON line with "Worker started"
+    ```
+
+    followed by the login check from the [README](../README.md#quick-start).
+
+- **Shutdown on SIGTERM in the real process.** `WorkflowWorker.stop()` is tested (the step in flight is committed, nothing new is claimed). The signal handler in `main.ts` that calls it could not be exercised on Windows.
+
+## Open items
+
+- Review of the judgment calls listed in [PHASE_1_NODE_HARDENING.md §4](PHASE_1_NODE_HARDENING.md#4-implementation-notes).
+- Four `*.tsbuildinfo` files are tracked by git although `.gitignore` now excludes them (command to untrack them is in the same section).
+- `.prettierrc` exists but Prettier is not installed. New and rewritten files use tabs and double quotes; files that were only edited keep their old style.
+- `pnpm build` fails at `apps/web` (`next build` finds no `pages` or `app` directory in the placeholder). Every other package and app compiles. Not caused by this round and not fixed in it; `pnpm typecheck` is the check to use until the web app exists.
+
+## Next (Phase 2)
+
+Workflow and run REST endpoints, `httpRequest`, `delay` (needs `wait`), `webhookTrigger`, `RetryPolicy` with backoff, lease renewal for long-running nodes, persisted step logs.

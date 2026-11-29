@@ -320,6 +320,9 @@ importers:
       '@tinyflow/engine':
         specifier: workspace:*
         version: link:../../packages/engine
+      '@tinyflow/expressions':
+        specifier: workspace:*
+        version: link:../../packages/expressions
       '@tinyflow/nodes':
         specifier: workspace:*
         version: link:../../packages/nodes
@@ -345,6 +348,9 @@ importers:
       vitest:
         specifier: ^1.0.0
         version: 1.6.1(@types/node@20.19.43)(supports-color@7.2.0)
+      zod:
+        specifier: ^3.22.4
+        version: 3.25.76
 
   packages/auth:
     dependencies:
@@ -392,9 +398,24 @@ importers:
 
   packages/engine:
     dependencies:
+      '@tinyflow/expressions':
+        specifier: workspace:*
+        version: link:../expressions
       '@tinyflow/schemas':
         specifier: workspace:*
         version: link:../schemas
+    devDependencies:
+      typescript:
+        specifier: ^5.3.3
+        version: 5.9.3
+      vitest:
+        specifier: ^1.0.0
+        version: 1.6.1(@types/node@20.19.43)(supports-color@7.2.0)
+      zod:
+        specifier: ^3.22.4
+        version: 3.25.76
+
+  packages/expressions:
     devDependencies:
       typescript:
         specifier: ^5.3.3
@@ -408,6 +429,9 @@ importers:
       '@tinyflow/engine':
         specifier: workspace:*
         version: link:../engine
+      '@tinyflow/expressions':
+        specifier: workspace:*
+        version: link:../expressions
       '@tinyflow/schemas':
         specifier: workspace:*
         version: link:../schemas
@@ -424,6 +448,9 @@ importers:
 
   packages/schemas:
     dependencies:
+      '@tinyflow/expressions':
+        specifier: workspace:*
+        version: link:../expressions
       zod:
         specifier: ^3.22.4
         version: 3.25.76
