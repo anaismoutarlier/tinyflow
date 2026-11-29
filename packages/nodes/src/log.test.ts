@@ -76,6 +76,11 @@ describe("log — message template", () => {
 		expect((error as ExpressionError).code).toBe("EXPR_MISSING_REFERENCE");
 	});
 
+	it("renders the default of a reference that is missing or null", async () => {
+		const { logs } = await runOk(logNode, { message: 'coupon={{ input.coupon ?? "none" }} qty={{ input.qty ?? 1 }} note={{ input.note ?? "-" }}' }, { qty: 0, note: null });
+		expect(logs[0].message).toBe("coupon=none qty=0 note=-");
+	});
+
 	it("does not log anything when the message cannot be rendered", async () => {
 		const logs: unknown[] = [];
 		await runError(logNode, { message: "{{ input.id }}" }, {}, { context: { logger: { log: (record) => logs.push(record) } } });
@@ -158,6 +163,19 @@ describe("log — sanitizing", () => {
 		expect(logs[0].message).toBe("token=[REDACTED] user=ada");
 	});
 
+	it("redacts a message expression when either side of a default names a secret", async () => {
+		const input = { auth: { token: "t-789" }, fallbackToken: "t-000", user: "ada" };
+		const first = await runOk(logNode, { message: 'token={{ input.auth.token ?? "none" }}' }, input);
+		expect(first.logs[0].message).toBe("token=[REDACTED]");
+
+		const second = await runOk(logNode, { message: "token={{ input.session ?? input.fallbackToken }}" }, input);
+		expect(second.logs[0].message).toBe("token=[REDACTED]");
+
+		// Decided by the paths, not by which side was used: the literal is hidden too.
+		const third = await runOk(logNode, { message: 'token={{ input.auth.token ?? "none" }}' }, {});
+		expect(third.logs[0].message).toBe("token=[REDACTED]");
+	});
+
 	it("redacts secret keys inside an object rendered into the message", async () => {
 		const { logs } = await runOk(logNode, { message: "request: {{ input.request }}" }, { request: { url: "/x", headers: { cookie: "sid=1" } } });
 		expect(logs[0].message).toContain('"url":"/x"');
@@ -201,7 +219,7 @@ describe("log — sanitizing", () => {
 });
 
 describe("log — config validation", () => {
-	it.each([[{}], [{ level: "warn" }], [{ message: "plain" }], [{ message: "{{ input.a }} and {{ trigger.b }}" }], [{ fields: ["a", "b.c", 'd["e f"]', "g[0]"] }]])(
+	it.each([[{}], [{ level: "warn" }], [{ message: "plain" }], [{ message: "{{ input.a }} and {{ trigger.b }}" }], [{ message: '{{ input.a ?? "none" }}' }], [{ fields: ["a", "b.c", 'd["e f"]', "g[0]"] }]])(
 		"accepts %j",
 		(config) => {
 			expect(valid(config)).toBe(true);

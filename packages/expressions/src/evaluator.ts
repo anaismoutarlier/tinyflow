@@ -1,5 +1,5 @@
 import { ExpressionError } from "./errors.js";
-import { formatPath, type ComparisonOperator, type Expression, type PathSegment } from "./parser.js";
+import { formatPath, type ComparisonOperator, type Expression, type PathExpression, type PathSegment } from "./parser.js";
 import { hasOwn } from "./util.js";
 
 /** The data an expression can read. */
@@ -21,14 +21,26 @@ export type PathLookup = { found: true; value: unknown } | { found: false; reaso
  * than undefined, null is an ordinary value, and nothing is coerced —
  * `1 == "1"` is false, `1 < "2"` is an error, and `&&` / `||` / `!` accept
  * booleans only.
+ *
+ * The one way out is explicit: `reference ?? default` yields the default when
+ * the reference is missing or null. It applies to that reference alone, so a
+ * typo anywhere else in the expression still fails.
  */
 export function evaluate(expression: Expression, scope: ExpressionScope): unknown {
 	switch (expression.type) {
 		case "literal":
 			return expression.value;
 
-		case "path":
-			return resolvePath(expression.root, expression.segments, scope);
+		case "path": {
+			const lookup = lookupPath(expression, scope);
+			if (!lookup.found) throw missingReference(expression, lookup.reason);
+			return lookup.value;
+		}
+
+		case "coalesce": {
+			const lookup = lookupPath(expression.left, scope);
+			return lookup.found && lookup.value !== null ? lookup.value : evaluate(expression.right, scope);
+		}
 
 		case "not":
 			return !asBoolean(evaluate(expression.operand, scope), "!");
@@ -85,33 +97,27 @@ export function getPath(value: unknown, segments: readonly PathSegment[], label 
 	return { found: true, value: current };
 }
 
-function resolvePath(root: "input" | "trigger" | "nodes", segments: readonly PathSegment[], scope: ExpressionScope): unknown {
-	let base: unknown;
-	let rest = segments;
-	let label: string = root;
+/**
+ * Looks a reference up in the scope. Data that is not there is reported, so
+ * that `??` can supply a default. A node that has no output is thrown: that
+ * is a mistake in the workflow, not optional data, and no default covers it.
+ */
+function lookupPath({ root, segments }: PathExpression, scope: ExpressionScope): PathLookup {
+	if (root !== "nodes") return getPath(scope[root], segments, root);
 
-	if (root === "nodes") {
-		// The parser guarantees the shape nodes.<name>.output…
-		const name = segments[0] as string;
-		if (!hasOwn(scope.nodes, name)) {
-			throw new ExpressionError(
-				"EXPR_MISSING_REFERENCE",
-				`Reference ${formatPath(root, segments)} cannot be resolved: nodes.${name} has no output in this run ` +
-					"(the node must be named, upstream of this one, and have succeeded)",
-			);
-		}
-		base = scope.nodes[name].output;
-		rest = segments.slice(2);
-		label = `nodes.${name}.output`;
-	} else {
-		base = scope[root];
+	// The parser guarantees the shape nodes.<name>.output…
+	const name = segments[0] as string;
+	if (!hasOwn(scope.nodes, name)) {
+		throw missingReference(
+			{ root, segments },
+			`nodes.${name} has no output in this run (the node must be named, upstream of this one, and have succeeded)`,
+		);
 	}
+	return getPath(scope.nodes[name].output, segments.slice(2), `nodes.${name}.output`);
+}
 
-	const lookup = getPath(base, rest, label);
-	if (!lookup.found) {
-		throw new ExpressionError("EXPR_MISSING_REFERENCE", `Reference ${formatPath(root, segments)} cannot be resolved: ${lookup.reason}`);
-	}
-	return lookup.value;
+function missingReference({ root, segments }: Pick<PathExpression, "root" | "segments">, reason: string): ExpressionError {
+	return new ExpressionError("EXPR_MISSING_REFERENCE", `Reference ${formatPath(root, segments)} cannot be resolved: ${reason}`);
 }
 
 function asBoolean(value: unknown, operator: string): boolean {

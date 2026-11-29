@@ -6,11 +6,15 @@ export type PathSegment = string | number;
 export type ComparisonOperator = "==" | "!=" | ">" | ">=" | "<" | "<=";
 export type BinaryOperator = ComparisonOperator | "&&" | "||";
 
+export type PathExpression = { type: "path"; root: PathRoot; segments: PathSegment[] };
+
 export type Expression =
 	| { type: "literal"; value: string | number | boolean | null }
-	| { type: "path"; root: PathRoot; segments: PathSegment[] }
+	| PathExpression
 	| { type: "not"; operand: Expression }
-	| { type: "binary"; op: BinaryOperator; left: Expression; right: Expression };
+	| { type: "binary"; op: BinaryOperator; left: Expression; right: Expression }
+	// `left ?? right`: the reference if it resolves to something other than null, else the default.
+	| { type: "coalesce"; left: PathExpression; right: Expression };
 
 export const MAX_EXPRESSION_LENGTH = 1000;
 export const MAX_PATH_DEPTH = 32;
@@ -29,8 +33,13 @@ const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
  *   or         := and ( "||" and )*
  *   and        := unary ( "&&" unary )*
  *   unary      := "!" unary | comparison
- *   comparison := primary ( ( "==" | "!=" | ">" | ">=" | "<" | "<=" ) primary )?
+ *   comparison := value ( ( "==" | "!=" | ">" | ">=" | "<" | "<=" ) value )?
+ *   value      := primary ( "??" value )?        left side: a path
  *   primary    := literal | path | "(" expr ")"
+ *
+ * "??" binds tightest, so a default always belongs to the reference written
+ * next to it: `input.discount ?? 0 > 5` compares the discount (or 0) with 5.
+ * This is not JavaScript's precedence, where it would read `?? (0 > 5)`.
  *
  * Recursive descent: one function per grammar rule, each consuming tokens and
  * returning an AST node. Nothing is ever handed to eval or new Function.
@@ -129,13 +138,27 @@ class Parser {
 	}
 
 	private parseComparison(): Expression {
-		const left = this.parsePrimary();
+		const left = this.parseValue();
 		const token = this.peek();
 		if (token.type === "punct" && COMPARISON_OPERATORS.has(token.value)) {
 			this.index++;
-			return { type: "binary", op: token.value as ComparisonOperator, left, right: this.parsePrimary() };
+			return { type: "binary", op: token.value as ComparisonOperator, left, right: this.parseValue() };
 		}
 		return left;
+	}
+
+	private parseValue(): Expression {
+		const left = this.parsePrimary();
+		const token = this.peek();
+		if (token.type !== "punct" || token.value !== "??") return left;
+
+		// Only missing data is forgiven, so only something that reads data can have a default.
+		// Anything else on the left would either be pointless (`0 ?? 1`) or forgive more than it shows.
+		if (left.type !== "path") {
+			throw new ExpressionError("EXPR_SYNTAX", 'The left side of "??" must be a reference such as input.discount', token.position);
+		}
+		this.index++;
+		return this.nested(token, () => ({ type: "coalesce", left, right: this.parseValue() }));
 	}
 
 	private parsePrimary(): Expression {
@@ -174,7 +197,7 @@ class Parser {
 		}
 	}
 
-	private parseRootedPath(root: string, position: number): Expression {
+	private parseRootedPath(root: string, position: number): PathExpression {
 		if (!ROOTS.has(root)) {
 			const hint =
 				root === "env"

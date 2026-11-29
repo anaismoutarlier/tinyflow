@@ -108,6 +108,58 @@ describe("ifElse — routing", () => {
 	});
 });
 
+describe("ifElse — optional data (??)", () => {
+	it("branches on a field that may be absent by giving it a default", async () => {
+		expect(await portFor("{{ input.discount ?? 0 > 0 }}", { discount: 10 })).toBe("true");
+		expect(await portFor("{{ input.discount ?? 0 > 0 }}", {})).toBe("false");
+		expect(await portFor("{{ input.discount ?? 0 > 0 }}", { discount: null })).toBe("false");
+	});
+
+	it("uses a boolean flag that may be absent", async () => {
+		expect(await portFor("{{ input.vip ?? false }}", {})).toBe("false");
+		expect(await portFor("{{ input.vip ?? false }}", { vip: true })).toBe("true");
+		expect(await portFor("{{ !input.banned ?? false }}", {})).toBe("true");
+	});
+
+	it("keeps a value that is present but falsy", async () => {
+		expect(await portFor("{{ input.enabled ?? true }}", { enabled: false })).toBe("false");
+		expect(await portFor('{{ input.name ?? "anonymous" == "" }}', { name: "" })).toBe("true");
+	});
+
+	it("checks whether a field exists", async () => {
+		expect(await portFor("{{ (input.coupon ?? null) == null }}", {})).toBe("true");
+		expect(await portFor("{{ (input.coupon ?? null) == null }}", { coupon: null })).toBe("true");
+		expect(await portFor("{{ (input.coupon ?? null) != null }}", { coupon: "SPRING" })).toBe("true");
+	});
+
+	it("reads through an object that may be absent or null", async () => {
+		expect(await portFor("{{ input.user.age ?? 0 >= 18 }}", { user: null })).toBe("false");
+		expect(await portFor("{{ input.user.age ?? 0 >= 18 }}", {})).toBe("false");
+		expect(await portFor("{{ input.user.age ?? 0 >= 18 }}", { user: { age: 30 } })).toBe("true");
+	});
+
+	it("falls back from one source to the next", async () => {
+		const condition = '{{ input.plan ?? trigger.plan ?? "free" == "pro" }}';
+		expect(await portFor(condition, {}, { trigger: { plan: "pro" } })).toBe("true");
+		expect(await portFor(condition, { plan: "free" }, { trigger: { plan: "pro" } })).toBe("false");
+		expect(await portFor(condition, {}, { trigger: {} })).toBe("false");
+	});
+
+	it("still fails on a missing reference that has no default", async () => {
+		expect(await errorCodeFor("{{ input.discount ?? 0 > input.threshold }}", {})).toBe("EXPR_MISSING_REFERENCE");
+		expect(await errorCodeFor("{{ input.a ?? input.b }}", {})).toBe("EXPR_MISSING_REFERENCE");
+	});
+
+	it("still fails when the node behind a reference has no output", async () => {
+		expect(await errorCodeFor("{{ nodes.other.output.ok ?? false }}", {})).toBe("EXPR_MISSING_REFERENCE");
+	});
+
+	it("still requires the result to be a boolean", async () => {
+		expect(await errorCodeFor("{{ input.discount ?? 0 }}", {})).toBe("EXPR_TYPE_MISMATCH");
+		expect(await errorCodeFor('{{ input.vip ?? "no" }}', {})).toBe("EXPR_TYPE_MISMATCH");
+	});
+});
+
 describe("ifElse — strict failures", () => {
 	it("fails when a reference is missing instead of treating it as false", async () => {
 		expect(await errorCodeFor("{{ input.missing }}", { other: 1 })).toBe("EXPR_MISSING_REFERENCE");
@@ -151,12 +203,20 @@ describe("ifElse — strict failures", () => {
 });
 
 describe("ifElse — config validation", () => {
-	it.each([[true], [false], ["true"], ["false"], ["{{ input.ok }}"], ["{{input.ok}}"], ['{{ input.a > 1 && (input.b == "x" || !input.c) }}']])(
-		"accepts the condition %j",
-		(condition) => {
-			expect(valid({ condition })).toBe(true);
-		},
-	);
+	it.each([
+		[true],
+		[false],
+		["true"],
+		["false"],
+		["{{ input.ok }}"],
+		["{{input.ok}}"],
+		['{{ input.a > 1 && (input.b == "x" || !input.c) }}'],
+		["{{ input.ok ?? false }}"],
+		["{{ input.a ?? trigger.a ?? 0 > 1 }}"],
+		["{{ (input.a ?? null) == null }}"],
+	])("accepts the condition %j", (condition) => {
+		expect(valid({ condition })).toBe(true);
+	});
 
 	it.each([
 		["a missing condition", {}],
@@ -178,6 +238,9 @@ describe("ifElse — config validation", () => {
 		["a chained comparison", { condition: "{{ 1 < input.total < 10 }}" }],
 		["arithmetic", { condition: "{{ input.total + 1 > 10 }}" }],
 		["a function call", { condition: "{{ contains(input.tags, 1) }}" }],
+		["a default for something that is not a reference", { condition: "{{ (input.a > 1) ?? false }}" }],
+		["a default with nothing after it", { condition: "{{ input.ok ?? }}" }],
+		["a single question mark", { condition: "{{ input.ok ? true }}" }],
 		["an unknown root", { condition: "{{ data.total > 10 }}" }],
 		["a reference to env", { condition: "{{ env.FLAG }}" }],
 		["a forbidden path segment", { condition: "{{ input.constructor.name == 'Object' }}" }],
@@ -203,5 +266,13 @@ describe("ifElse — config validation", () => {
 			{ root: "trigger", segments: ["force"] },
 		]);
 		expect(ifElseNode.references?.(ifElseNode.configSchema.parse({ condition: true }))).toEqual([]);
+	});
+
+	it("reports both sides of a default, so a default does not hide a reference from validation", () => {
+		const config = ifElseNode.configSchema.parse({ condition: "{{ nodes.check.output.ok ?? trigger.force }}" });
+		expect(ifElseNode.references?.(config)).toEqual([
+			{ root: "nodes", segments: ["check", "output", "ok"] },
+			{ root: "trigger", segments: ["force"] },
+		]);
 	});
 });

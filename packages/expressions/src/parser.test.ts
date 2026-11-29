@@ -166,6 +166,66 @@ describe("parseExpression — operators", () => {
 	});
 });
 
+describe("parseExpression — defaults (??)", () => {
+	const path = (root: string, ...segments: Array<string | number>) => ({ type: "path", root, segments });
+
+	it("parses a reference with a default", () => {
+		expect(parseExpression("input.discount ?? 0")).toEqual({
+			type: "coalesce",
+			left: path("input", "discount"),
+			right: { type: "literal", value: 0 },
+		});
+	});
+
+	it("binds tighter than a comparison, so the default belongs to the reference next to it", () => {
+		expect(parseExpression("input.discount ?? 0 > 5")).toEqual({
+			type: "binary",
+			op: ">",
+			left: { type: "coalesce", left: path("input", "discount"), right: { type: "literal", value: 0 } },
+			right: { type: "literal", value: 5 },
+		});
+		expect(parseExpression("input.a == input.b ?? 1")).toMatchObject({
+			type: "binary",
+			op: "==",
+			left: { type: "path" },
+			right: { type: "coalesce" },
+		});
+	});
+
+	it("binds tighter than !", () => {
+		expect(parseExpression("!input.flag ?? false")).toMatchObject({ type: "not", operand: { type: "coalesce" } });
+	});
+
+	it("chains from right to left, so each reference falls back to the next", () => {
+		expect(parseExpression('input.a ?? trigger.a ?? "none"')).toEqual({
+			type: "coalesce",
+			left: path("input", "a"),
+			right: { type: "coalesce", left: path("trigger", "a"), right: { type: "literal", value: "none" } },
+		});
+	});
+
+	it("accepts any value as the default, including a parenthesized expression", () => {
+		expect(parseExpression("input.a ?? (input.b > 1)")).toMatchObject({ type: "coalesce", right: { type: "binary", op: ">" } });
+		expect(parseExpression("input.a ?? null")).toMatchObject({ type: "coalesce", right: { type: "literal", value: null } });
+	});
+
+	it.each(["0 ?? 1", '"a" ?? "b"', "null ?? 1", "true ?? false", "(input.a > 1) ?? false", "(input.a ?? 1) ?? 2"])(
+		"rejects %j: only a reference can have a default",
+		(source) => {
+			expect(codeOf(() => parseExpression(source))).toBe("EXPR_SYNTAX");
+			expect(() => parseExpression(source)).toThrow(/reference/);
+		},
+	);
+
+	it.each(["input.a ??", "?? 1", "input.a ? 1", "input.a ?? ?? 1", "input.a ?. b"])("rejects the malformed default %j", (source) => {
+		expect(codeOf(() => parseExpression(source))).toBe("EXPR_SYNTAX");
+	});
+
+	it("rejects a chain longer than the nesting limit", () => {
+		expect(codeOf(() => parseExpression("input.a ?? ".repeat(40) + "0"))).toBe("EXPR_TOO_DEEP");
+	});
+});
+
 describe("parsePath (relative paths for log.fields / set.name)", () => {
 	it("parses dotted and bracketed segments without a root", () => {
 		expect(parsePath('user.address["zip code"]')).toEqual(["user", "address", "zip code"]);

@@ -1,6 +1,6 @@
 # TinyFlow — Phase 1 Checkpoint
 
-**State on 2026-11-28:** Phase 1 (the engine without a canvas) is implemented and tested. It is waiting for review and has not been committed. One success criterion is still open: the Docker Compose stack has not been rebuilt and re-checked with the new code (see [Not verified](#not-verified)).
+**State on 2026-11-28:** Phase 1 (the engine without a canvas) is implemented and tested, and is waiting for review. It was committed as `c26b027`; the `??` default operator was added after that commit. One success criterion is still open: the Docker Compose stack has not been rebuilt and re-checked with the new code (see [Not verified](#not-verified)).
 
 This document describes what the code does today. The reasoning behind it is in [PHASE_1_NODE_HARDENING.md](PHASE_1_NODE_HARDENING.md); the checklist is [PHASE_1_TODO.md](PHASE_1_TODO.md). An earlier version of this file claimed more than was built; it has been replaced.
 
@@ -18,30 +18,45 @@ There is no way yet to do this through the HTTP API: the workflow and run endpoi
 
 ## Packages
 
-| Package | What it contains |
-| --- | --- |
-| `packages/schemas` | Zod schemas and types: `WorkflowDefinition` (nodes may have an optional unique `name`), `NodeDefinition`, `NodeResult`, `NodeExecutionContext`, execution records. Typed errors: `TinyFlowError`, `NodeConfigError`, `NodeInputError`, `NodeOutputError`. |
-| `packages/expressions` | New. Zero dependencies. Tokenizer, parser and evaluator for `{{ ... }}` templates: paths under `input`, `trigger` and `nodes.<name>.output`, literals, comparisons, `&&`, `\|\|`, `!`, parentheses. No function calls, no arithmetic, no access to anything outside the scope. `renderTemplate`, `resolveDeep`, `collectReferences`. |
-| `packages/engine` | `GraphValidator` (structure, node configs, references, port names), `GraphPlanner.planNext` and `ancestors`, `NodeExecutor` (parses config, checks the node's output and selected port), `classifyError`, and the sanitizing helpers (`redact`, `bound`, `findJsonProblem`, `sanitizeErrorMessage`, `LIMITS`). |
-| `packages/nodes` | `manualTrigger`, `set`, `ifElse`, `log`, `end`, one file and one test file each, registered by `registerBuiltinNodes`. |
-| `packages/database` | Migrations 001–003, the migration runner, and `DatabaseClient`: `createRun`, `claimJob`, `beginAttempt`, `loadStepContext`, `completeStep`, `failStep`. `@tinyflow/database/testing` creates an isolated schema per test file. |
-| `packages/auth` | Password hashing and the session store (unchanged in this round). |
-| `apps/worker` | `worker.ts`: the `WorkflowWorker` class. `logger.ts`: JSON-lines log sinks. `main.ts`: the process entry point (wiring and shutdown only). |
-| `apps/api` | Health check, login, logout, `/auth/me`. Workflow and run endpoints return placeholder data. |
-| `apps/cli` | Setup wizard: runs migrations, creates the admin user (unchanged in this round). |
-| `apps/web` | Placeholder. |
+| Package                | What it contains                                                                                                                                                                                                                                                                                                                                                                           |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `packages/schemas`     | Zod schemas and types: `WorkflowDefinition` (nodes may have an optional unique `name`), `NodeDefinition`, `NodeResult`, `NodeExecutionContext`, execution records. Typed errors: `TinyFlowError`, `NodeConfigError`, `NodeInputError`, `NodeOutputError`.                                                                                                                                  |
+| `packages/expressions` | New. Zero dependencies. Tokenizer, parser and evaluator for `{{ ... }}` templates: paths under `input`, `trigger` and `nodes.<name>.output`, literals, comparisons, `&&`, `\|\|`, `!`, parentheses, and `??` for a default (`{{ input.discount ?? 0 }}`). No function calls, no arithmetic, no access to anything outside the scope. `renderTemplate`, `resolveDeep`, `collectReferences`. |
+| `packages/engine`      | `GraphValidator` (structure, node configs, references, port names), `GraphPlanner.planNext` and `ancestors`, `NodeExecutor` (parses config, checks the node's output and selected port), `classifyError`, and the sanitizing helpers (`redact`, `bound`, `findJsonProblem`, `sanitizeErrorMessage`, `LIMITS`).                                                                             |
+| `packages/nodes`       | `manualTrigger`, `set`, `ifElse`, `log`, `end`, one file and one test file each, registered by `registerBuiltinNodes`.                                                                                                                                                                                                                                                                     |
+| `packages/database`    | Migrations 001–003, the migration runner, and `DatabaseClient`: `createRun`, `claimJob`, `beginAttempt`, `loadStepContext`, `completeStep`, `failStep`. `@tinyflow/database/testing` creates an isolated schema per test file.                                                                                                                                                             |
+| `packages/auth`        | Password hashing and the session store (unchanged in this round).                                                                                                                                                                                                                                                                                                                          |
+| `apps/worker`          | `worker.ts`: the `WorkflowWorker` class. `logger.ts`: JSON-lines log sinks. `main.ts`: the process entry point (wiring and shutdown only).                                                                                                                                                                                                                                                 |
+| `apps/api`             | Health check, login, logout, `/auth/me`. Workflow and run endpoints return placeholder data.                                                                                                                                                                                                                                                                                               |
+| `apps/cli`             | Setup wizard: runs migrations, creates the admin user (unchanged in this round).                                                                                                                                                                                                                                                                                                           |
+| `apps/web`             | Placeholder.                                                                                                                                                                                                                                                                                                                                                                               |
 
 ### Nodes
 
-| Node | Behavior |
-| --- | --- |
-| `manualTrigger` | Outputs the run's payload; falls back to the configured `defaultPayload`, then to `{}`. |
-| `set` | Writes fields into the input object (`merge`, the default) or into an empty object (`replace`). Field names may be dotted paths. Values may contain templates. |
-| `ifElse` | Evaluates one condition and selects the `true` or `false` port. The condition must produce a boolean; anything else is an error, not a guess. |
-| `log` | Renders a message template and writes one structured record through `context.logger`, with secret-looking fields redacted and the size bounded. Passes its input on unchanged. |
-| `end` | Ends a branch. Its output is the result of that branch: the input, or the configured `output` mapping. Has no output ports. |
+| Node            | Behavior                                                                                                                                                                       |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `manualTrigger` | Outputs the run's payload; falls back to the configured `defaultPayload`, then to `{}`.                                                                                        |
+| `set`           | Writes fields into the input object (`merge`, the default) or into an empty object (`replace`). Field names may be dotted paths. Values may contain templates.                 |
+| `ifElse`        | Evaluates one condition and selects the `true` or `false` port. The condition must produce a boolean; anything else is an error, not a guess.                                  |
+| `log`           | Renders a message template and writes one structured record through `context.logger`, with secret-looking fields redacted and the size bounded. Passes its input on unchanged. |
+| `end`           | Ends a branch. Its output is the result of that branch: the input, or the configured `output` mapping. Has no output ports.                                                    |
 
 All config schemas are strict: an unknown key is rejected when the workflow is validated, not ignored at run time.
+
+### Expressions and missing data
+
+A reference to data that is not there fails the step with `EXPR_MISSING_REFERENCE`; it does not become an empty value. `null` is an ordinary value. Nothing is coerced: `1 == "1"` is false, and `&&`, `||`, `!` accept booleans only.
+
+Data that may legitimately be absent gets an explicit default with `??`. The default is used when the reference is missing or `null`:
+
+| Expression                                   | Meaning                                                                                                     |
+| -------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `{{ input.discount ?? 0 }}`                  | The discount, or `0` when there is none. A discount of `0`, `""` or `false` is kept.                        |
+| `{{ input.discount ?? 0 > 5 }}`              | `(input.discount ?? 0) > 5`. `??` binds tighter than comparisons and `!`. **This differs from JavaScript.** |
+| `{{ input.plan ?? trigger.plan ?? "free" }}` | The first one that is there.                                                                                |
+| `{{ (input.coupon ?? null) == null }}`       | True when `coupon` is absent or `null`.                                                                     |
+
+The left side of `??` must be a reference. Only that reference is forgiven: a missing reference elsewhere in the expression, or in the default itself, still fails. A reference to a node that produced no output (`nodes.<name>`) fails even with a default.
 
 ### Validation
 
@@ -90,18 +105,18 @@ Each of these has a test against a real PostgreSQL (`apps/worker/src/worker.inte
 
 ## Tests
 
-| Package | Tests | Skipped without a database |
-| --- | ---: | ---: |
-| `packages/expressions` | 136 | |
-| `packages/schemas` | 26 | |
-| `packages/engine` | 134 | |
-| `packages/nodes` | 257 | |
-| `packages/database` | 47 | 42 |
-| `packages/auth` | 12 | |
-| `apps/api` | 10 | |
-| `apps/cli` | 8 | |
-| `apps/worker` | 46 | 11 |
-| **Total** | **676** | **53** |
+| Package                |   Tests | Skipped without a database |
+| ---------------------- | ------: | -------------------------: |
+| `packages/expressions` |     177 |                            |
+| `packages/schemas`     |      26 |                            |
+| `packages/engine`      |     136 |                            |
+| `packages/nodes`       |     279 |                            |
+| `packages/database`    |      47 |                         42 |
+| `packages/auth`        |      12 |                            |
+| `apps/api`             |      10 |                            |
+| `apps/cli`             |       8 |                            |
+| `apps/worker`          |      46 |                         11 |
+| **Total**              | **741** |                     **53** |
 
 ```bash
 pnpm typecheck   # tsc -b for the whole repo
@@ -118,7 +133,7 @@ docker stop tinyflow-test-pg
 
 Do not point `TEST_DATABASE_URL` at the database of a running TinyFlow stack.
 
-Last full run (2026-11-28): `tsc -b` clean; 676 of 676 tests passed with `TEST_DATABASE_URL` set; `pnpm test` exits 0 without it. The worker entry point was also started once by hand against the throwaway database and completed a run.
+Last full run (2026-11-28, after `??` was added): `tsc -b` clean; 741 of 741 tests passed with `TEST_DATABASE_URL` set. The worker entry point was started once by hand against the throwaway database and completed a run; that was before `??` was added and was not repeated.
 
 ## Not verified
 
@@ -137,10 +152,8 @@ Last full run (2026-11-28): `tsc -b` clean; 676 of 676 tests passed with `TEST_D
 
 ## Open items
 
-- Review of the judgment calls listed in [PHASE_1_NODE_HARDENING.md §4](PHASE_1_NODE_HARDENING.md#4-implementation-notes).
-- Four `*.tsbuildinfo` files are tracked by git although `.gitignore` now excludes them (command to untrack them is in the same section).
-- `.prettierrc` exists but Prettier is not installed. New and rewritten files use tabs and double quotes; files that were only edited keep their old style.
-- `pnpm build` fails at `apps/web` (`next build` finds no `pages` or `app` directory in the placeholder). Every other package and app compiles. Not caused by this round and not fixed in it; `pnpm typecheck` is the check to use until the web app exists.
+- Review of the judgment calls listed in [PHASE_1_NODE_HARDENING.md §4](PHASE_1_NODE_HARDENING.md#4-implementation-notes), including how `??` parses (tighter than comparisons, unlike JavaScript).
+- Four `*.tsbuildinfo` files were committed before `.gitignore` excluded them. They have been removed from the index (`git rm --cached`); the removal takes effect with the next commit.
 
 ## Next (Phase 2)
 

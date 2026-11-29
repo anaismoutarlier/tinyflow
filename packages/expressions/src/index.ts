@@ -7,6 +7,7 @@ export {
 	MAX_PATH_DEPTH,
 	MAX_NESTING_DEPTH,
 	type Expression,
+	type PathExpression,
 	type PathRoot,
 	type PathSegment,
 	type BinaryOperator,

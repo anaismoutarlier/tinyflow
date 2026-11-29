@@ -8,10 +8,10 @@ export type Token =
 	| { type: "punct"; value: Punctuation; position: number }
 	| { type: "end"; position: number };
 
-export type Punctuation = "==" | "!=" | ">=" | "<=" | "&&" | "||" | ">" | "<" | "!" | "(" | ")" | "." | "[" | "]";
+export type Punctuation = "==" | "!=" | ">=" | "<=" | "&&" | "||" | "??" | ">" | "<" | "!" | "(" | ")" | "." | "[" | "]";
 
 // Longest first, so ">=" wins over ">".
-const PUNCTUATION: Punctuation[] = ["==", "!=", ">=", "<=", "&&", "||", ">", "<", "!", "(", ")", ".", "[", "]"];
+const PUNCTUATION: Punctuation[] = ["==", "!=", ">=", "<=", "&&", "||", "??", ">", "<", "!", "(", ")", ".", "[", "]"];
 
 const NUMBER = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
 const IDENTIFIER = /[A-Za-z_][A-Za-z0-9_]*/y;

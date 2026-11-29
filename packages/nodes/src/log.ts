@@ -126,6 +126,7 @@ function readsSecret(expression: Expression): boolean {
 		case "not":
 			return readsSecret(expression.operand);
 		case "binary":
+		case "coalesce":
 			return readsSecret(expression.left) || readsSecret(expression.right);
 	}
 }

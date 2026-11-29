@@ -162,6 +162,81 @@ describe("evaluate — logic", () => {
 	});
 });
 
+describe("evaluate — defaults (??)", () => {
+	it.each([
+		["input.count ?? 0", 12],
+		["input.zero ?? 5", 0],
+		['input.empty ?? "fallback"', ""],
+		["trigger.total ?? 0", 99.5],
+		["nodes.fetchCustomer.output.vip ?? true", false],
+	])("keeps the value when it is there, however falsy: %s → %j", (source, expected) => {
+		expect(run(source)).toBe(expected);
+	});
+
+	it.each([
+		["input.missing ?? 0", 0],
+		['input.user.phone ?? "n/a"', "n/a"],
+		['input.user.address.city ?? "unknown"', "unknown"],
+		["input.nothing.x ?? 1", 1],
+		['input.name.first ?? "?"', "?"],
+		['input.tags[5] ?? "none"', "none"],
+		['nodes.fetchCustomer.output.phone ?? "n/a"', "n/a"],
+		["input.missing ?? null", null],
+	])("uses the default when the reference is missing: %s → %j", (source, expected) => {
+		expect(run(source)).toBe(expected);
+	});
+
+	it("uses the default when the value is null", () => {
+		expect(run('input.nothing ?? "default"')).toBe("default");
+	});
+
+	it("returns objects and arrays as they are", () => {
+		expect(run("input.user ?? null")).toEqual({ email: "ada@example.com", "first name": "Ada" });
+		expect(run("input.missing ?? input.tags")).toEqual(["a", "b"]);
+	});
+
+	it("falls through a chain to the first value that is there", () => {
+		expect(run('input.missing ?? trigger.orderId ?? "last"')).toBe("o-1");
+		expect(run('input.missing ?? trigger.missing ?? "last"')).toBe("last");
+	});
+
+	it("can test whether a value is there", () => {
+		expect(run("(input.missing ?? null) == null")).toBe(true);
+		expect(run("(input.nothing ?? null) == null")).toBe(true);
+		expect(run("(input.count ?? null) != null")).toBe(true);
+	});
+
+	it("works as an operand of a comparison", () => {
+		expect(run("input.missing ?? 0 > 5")).toBe(false);
+		expect(run("input.count ?? 0 > 5")).toBe(true);
+		expect(run("!input.missing ?? false")).toBe(true);
+	});
+
+	it("does not evaluate the default unless it is needed", () => {
+		expect(run("input.count ?? input.missing")).toBe(12);
+	});
+
+	it("forgives only the reference it is attached to", () => {
+		const fromDefault = errorOf(() => run("input.missing ?? input.alsoMissing"));
+		expect(fromDefault.code).toBe("EXPR_MISSING_REFERENCE");
+		expect(fromDefault.message).toContain("input.alsoMissing");
+
+		expect(errorOf(() => run("input.missing ?? 0 > input.alsoMissing")).code).toBe("EXPR_MISSING_REFERENCE");
+	});
+
+	it("still fails when the referenced node has no output in this run", () => {
+		// Missing data can be optional; a node that is not upstream is a mistake in the workflow.
+		const error = errorOf(() => run("nodes.other.output.x ?? 0"));
+		expect(error.code).toBe("EXPR_MISSING_REFERENCE");
+		expect(error.message).toContain("nodes.other");
+	});
+
+	it("does not coerce the result", () => {
+		expect(errorOf(() => run('input.missing ?? "5" > 1')).code).toBe("EXPR_TYPE_MISMATCH");
+		expect(errorOf(() => run("input.missing ?? 0 && true")).code).toBe("EXPR_TYPE_MISMATCH");
+	});
+});
+
 describe("getPath", () => {
 	it("returns found values, including null", () => {
 		expect(getPath({ a: { b: [10, null] } }, ["a", "b", 0])).toEqual({ found: true, value: 10 });

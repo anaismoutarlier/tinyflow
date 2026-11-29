@@ -163,17 +163,56 @@ describe("set — references", () => {
 		expect((error as Error).message).toContain("input.nope");
 	});
 
+	it("uses the default of a reference that is missing or null, keeping the default's type", async () => {
+		const config = {
+			mode: "replace",
+			fields: [
+				{ name: "discount", value: "{{ input.discount ?? 0 }}" },
+				{ name: "note", value: "{{ input.note ?? null }}" },
+				{ name: "tags", value: "{{ input.tags ?? trigger.tags }}" },
+				{ name: "city", value: '{{ input.user.address.city ?? "unknown" }}' },
+				{ name: "label", value: 'Plan: {{ input.plan ?? "free" }}' },
+				{ name: "nested", value: { retries: "{{ input.retries ?? 3 }}" } },
+			],
+		};
+		const { output } = await runOk(setNode, config, { note: null, user: null }, { trigger: { tags: ["a"] } });
+
+		expect(output).toEqual({ discount: 0, note: null, tags: ["a"], city: "unknown", label: "Plan: free", nested: { retries: 3 } });
+	});
+
+	it("keeps a value that is present, even a falsy one, instead of the default", async () => {
+		const config = {
+			mode: "replace",
+			fields: [
+				{ name: "discount", value: "{{ input.discount ?? 10 }}" },
+				{ name: "name", value: '{{ input.name ?? "anonymous" }}' },
+				{ name: "active", value: "{{ input.active ?? true }}" },
+			],
+		};
+		const { output } = await runOk(setNode, config, { discount: 0, name: "", active: false });
+		expect(output).toEqual({ discount: 0, name: "", active: false });
+	});
+
+	it("still fails when the default itself is a missing reference", async () => {
+		const error = await runError(setNode, { fields: [{ name: "x", value: "{{ input.nope ?? input.alsoNope }}" }] }, {});
+		expect((error as ExpressionError).code).toBe("EXPR_MISSING_REFERENCE");
+		expect((error as Error).message).toContain("input.alsoNope");
+	});
+
 	it("reports the references it reads, for static validation", () => {
 		const config = setNode.configSchema.parse({
 			fields: [
 				{ name: "a", value: "{{ nodes.first.output.id }}" },
 				{ name: "b", value: { deep: ["{{ trigger.user }} / {{ input.x }}"] } },
+				{ name: "c", value: "{{ nodes.second.output.id ?? trigger.id }}" },
 			],
 		});
 		expect(setNode.references?.(config)).toEqual([
 			{ root: "nodes", segments: ["first", "output", "id"] },
 			{ root: "trigger", segments: ["user"] },
 			{ root: "input", segments: ["x"] },
+			{ root: "nodes", segments: ["second", "output", "id"] },
+			{ root: "trigger", segments: ["id"] },
 		]);
 	});
 });

@@ -167,6 +167,7 @@ function collectFromExpression(expression: Expression, references: PathReference
 			collectFromExpression(expression.operand, references);
 			return;
 		case "binary":
+		case "coalesce":
 			collectFromExpression(expression.left, references);
 			collectFromExpression(expression.right, references);
 			return;

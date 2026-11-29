@@ -524,6 +524,32 @@ describe('GraphValidator with a node registry', () => {
     expect(result.errors).toEqual([expect.objectContaining({ code: 'INVALID_REFERENCE', nodeId: 'early' })]);
   });
 
+  it('should reject a reference to a node that is not upstream even when it has a default', () => {
+    const definition = workflow(
+      [
+        node('trigger', 'manualTrigger'),
+        node('branch', 'ifElse'),
+        node('left', 'end', { name: 'left' }),
+        node('right', 'end', { config: { value: '{{ nodes.left.output.x ?? 0 }}' } })
+      ],
+      [edge('e1', 'trigger', 'branch'), edge('e2', 'branch', 'left', 'true'), edge('e3', 'branch', 'right', 'false')]
+    );
+
+    const result = validator.validate(definition, registry);
+    expect(result.valid).toBe(false);
+    expect(result.errors).toEqual([expect.objectContaining({ code: 'INVALID_REFERENCE', nodeId: 'right' })]);
+  });
+
+  it('should reject a reference to an unknown node used as a default', () => {
+    const definition = workflow(
+      [node('trigger', 'manualTrigger'), node('end', 'end', { config: { value: '{{ input.x ?? nodes.ghost.output.x }}' } })],
+      [edge('e1', 'trigger', 'end')]
+    );
+
+    const result = validator.validate(definition, registry);
+    expect(result.errors).toEqual([expect.objectContaining({ code: 'INVALID_REFERENCE', nodeId: 'end' })]);
+  });
+
   it('should be reachable through validateWorkflow', () => {
     const definition = workflow([node('trigger', 'manualTrigger'), node('call', 'httpRequest')], [edge('e1', 'trigger', 'call')]);
 

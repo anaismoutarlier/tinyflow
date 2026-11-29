@@ -1,6 +1,6 @@
 # Phase 1 Completion — TODO Quick Reference
 
-> **Updated 2026-11-28:** every item below is implemented and tested. Decisions D1–D12 were approved the same day. Design and rationale: [PHASE_1_NODE_HARDENING.md](PHASE_1_NODE_HARDENING.md) (section 4 lists the judgment calls made while building). State of the code: [PHASE_1_CHECKPOINT.md](PHASE_1_CHECKPOINT.md). **Phase 1 is waiting for review; nothing has been committed.**
+> **Updated 2026-11-28:** every item below is implemented and tested. Decisions D1–D12 were approved the same day, and D13 (the `??` default operator) was added after a review question. Design and rationale: [PHASE_1_NODE_HARDENING.md](PHASE_1_NODE_HARDENING.md) (section 4 lists the judgment calls made while building). State of the code: [PHASE_1_CHECKPOINT.md](PHASE_1_CHECKPOINT.md). **Phase 1 is waiting for review.** It was committed as `c26b027`; the `??` operator came after that commit.
 
 ## Part 0 — Prerequisites Found During Review
 
@@ -47,6 +47,10 @@ Behavior details: [PHASE_1_NODE_HARDENING.md §2.3](PHASE_1_NODE_HARDENING.md#23
 
 - [x] Typed errors: `TinyFlowError`, `NodeConfigError`, `NodeInputError`, `NodeOutputError` (`packages/schemas/src/errors.ts`), `ExpressionError` (`packages/expressions`) — all terminal _(D9)_
 - [x] Expressions module: tokenizer, parser, evaluator, `renderTemplate`, `resolveDeep`, `collectReferences` _(D1, D2, D4)_
+- [x] Default operator `reference ?? default` for data that may be missing or `null`; everything else stays strict _(D13)_
+    - [x] Binds tighter than comparisons and `!`; chains right to left; left side must be a reference
+    - [x] A node without output still fails, and `INVALID_REFERENCE` still applies on either side of `??`
+    - [x] Tests in `expressions` (parser, evaluator, template), `ifElse`, `set`, `log`, and the validator
 - [x] Path safety: own properties only; `__proto__` / `prototype` / `constructor` rejected; length and depth caps
 - [x] Optional unique `name` on `WorkflowNode` for `nodes.<name>` references _(D3)_
 - [x] JSON-safety and size check (`findJsonProblem`), applied by the executor to every node output
@@ -75,6 +79,7 @@ Behavior details: [PHASE_1_NODE_HARDENING.md §2.3](PHASE_1_NODE_HARDENING.md#23
 - [x] Condition is a boolean, `"true"` / `"false"`, or a single `{{ expr }}` template; anything else rejected at config validation
 - [x] Evaluate comparisons and `&&` / `||` / `!` against the scope _(D1)_
 - [x] Non-boolean result, missing reference, or type mismatch → terminal `ExpressionError` _(D4)_
+- [x] An optional field can be tested or defaulted with `??` (`{{ input.discount ?? 0 > 0 }}`, `{{ (input.coupon ?? null) == null }}`) _(D13)_
 - [x] Remove the unreachable `else` branch and the `"1"` shortcut
 - [x] Tests: each operator, precedence, parentheses, `null` vs missing, malformed input
 
@@ -104,14 +109,12 @@ Behavior details: [PHASE_1_NODE_HARDENING.md §2.3](PHASE_1_NODE_HARDENING.md#23
 - [x] Multi-step workflow test passes
 - [x] Branching test passes
 - [x] Crash recovery test passes
-- [x] `pnpm test` exits 0 — 676 tests with `TEST_DATABASE_URL` set; 623 pass and 53 are skipped without it
+- [x] `pnpm test` exits 0 — 741 tests with `TEST_DATABASE_URL` set; 688 pass and 53 are skipped without it
 - [ ] **Docker compose stack still boots and login still works — not re-verified.** The running stack was deliberately left untouched. It still runs the old images, and its database does not have migration 003 yet. To verify: `docker compose build`, `docker compose run --rm setup` (applies 003), `docker compose up -d api worker`, then the login check from the README.
 
 ## Still open after Phase 1
 
-- [ ] Review of the judgment calls in [PHASE_1_NODE_HARDENING.md §4](PHASE_1_NODE_HARDENING.md#4-implementation-notes)
-- [ ] Docker verification (above), then commit
-- [ ] Untrack the four committed `*.tsbuildinfo` files
-- [ ] Install Prettier (or drop `.prettierrc`) and decide whether to reformat the files still in the old style
-- [ ] `pnpm build` fails at `apps/web` (empty placeholder, `next build` has nothing to build); everything else compiles. Older than this round. Fix when the web app starts, or give the placeholder a no-op build script
+- [ ] Review of the judgment calls in [PHASE_1_NODE_HARDENING.md §4](PHASE_1_NODE_HARDENING.md#4-implementation-notes), including the precedence of `??`
+- [ ] Docker verification (above)
+- [x] Untrack the four committed `*.tsbuildinfo` files (removed from the index; takes effect with the next commit)
 - [ ] Phase 2: workflow / run REST endpoints (still stubs), `httpRequest`, `delay`, `webhookTrigger`, `RetryPolicy` with backoff, lease renewal, persisted step logs

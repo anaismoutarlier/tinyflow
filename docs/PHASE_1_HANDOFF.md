@@ -1,20 +1,20 @@
 # TinyFlow Phase 1 Handoff
 
-**Status:** Phase 1 is implemented and tested. It is waiting for review. Nothing from this round is committed.
+**Status:** Phase 1 is implemented and tested. It is waiting for review. The work was committed as `c26b027`; the `??` default operator (decision D13) was added after that commit.
 
-**Last updated:** 2026-11-28 (after the engine work and node hardening)
+**Last updated:** 2026-11-28 (after the `??` operator was added)
 
-| Document | Use it for |
-| --- | --- |
-| [PHASE_1_CHECKPOINT.md](PHASE_1_CHECKPOINT.md) | What the code does today, guarantees and non-guarantees, how to run the tests |
-| [PHASE_1_NODE_HARDENING.md](PHASE_1_NODE_HARDENING.md) | The review findings, decisions D1–D12, and (section 4) every judgment call made while building |
-| [PHASE_1_TODO.md](PHASE_1_TODO.md) | The checklist, all ticked except Docker verification |
+| Document                                               | Use it for                                                                                     |
+| ------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
+| [PHASE_1_CHECKPOINT.md](PHASE_1_CHECKPOINT.md)         | What the code does today, guarantees and non-guarantees, how to run the tests                  |
+| [PHASE_1_NODE_HARDENING.md](PHASE_1_NODE_HARDENING.md) | The review findings, decisions D1–D13, and (section 4) every judgment call made while building |
+| [PHASE_1_TODO.md](PHASE_1_TODO.md)                     | The checklist, all ticked except Docker verification                                           |
 
 ---
 
 ## What was done in this round
 
-Decisions D1–D12 were approved on 2026-11-28, and the plan was implemented in the agreed order, tests first.
+Decisions D1–D12 were approved on 2026-11-28, and the plan was implemented in the agreed order, tests first. D13 was approved later the same day.
 
 1. **Tooling.** `pnpm test` exits (test scripts run `vitest run`). `tsc -b` passes for the whole repo (`pnpm typecheck`); it failed in `engine` and `nodes` before.
 2. **Foundations.** Typed errors; a new zero-dependency `packages/expressions`; redaction, bounding and JSON-safety helpers in `packages/engine/src/sanitize.ts`.
@@ -23,15 +23,16 @@ Decisions D1–D12 were approved on 2026-11-28, and the plan was implemented in 
 5. **Database.** Migration 003. `createRun`, `claimJob`, `completeStep`, `failStep` rewritten; `beginAttempt` and `loadStepContext` added. All tested against a real PostgreSQL.
 6. **Worker.** `apps/worker/src/worker.ts` (new) contains the `WorkflowWorker`; `main.ts` is now only the entry point. The three TODOs from the previous handoff (downstream jobs, attempt count, error classification) are resolved here and in the database layer.
 7. **Integration tests.** `apps/worker/src/worker.integration.test.ts`: multi-step run, branching, terminal failure, retry, attempt cap, crash recovery with fencing, concurrent workers, graceful stop.
+8. **Default operator `??` (D13, added after a review question).** With strict references alone there was no way to test or fill in a field that may be absent. `{{ input.discount ?? 0 }}` now yields the default when the reference is missing or `null`; every other reference stays strict. The change is in `packages/expressions` (tokenizer, parser, evaluator, reference collection) plus one line in `log.ts`; `set`, `ifElse` and `end` needed no change.
 
 The previous handoff called the remaining work "three surgical fixes". The review showed it was larger: the planner methods it relied on did not exist, and `completeStep`, `failStep` and `createRun` had to be reworked. The details are in [PHASE_1_TODO.md](PHASE_1_TODO.md) Part 0.
 
 ### Results
 
 - `tsc -b`: clean
-- `pnpm test` with `TEST_DATABASE_URL`: 676 of 676 tests pass
-- `pnpm test` without it: exits 0; 623 pass, 53 database tests are skipped
-- The worker entry point was started by hand against a throwaway database and completed a run
+- `pnpm test` with `TEST_DATABASE_URL`: 741 of 741 tests pass
+- `pnpm test` without it: exits 0; 688 pass, 53 database tests are skipped
+- The worker entry point was started by hand against a throwaway database and completed a run (before `??` was added; not repeated since)
 
 ### From earlier rounds (already committed)
 
@@ -70,8 +71,9 @@ docker stop tinyflow-test-pg
 
 ### 3. Review the judgment calls
 
-Everything that was decided during implementation without being covered by D1–D12 is listed in [PHASE_1_NODE_HARDENING.md §4](PHASE_1_NODE_HARDENING.md#4-implementation-notes). The ones most worth a second opinion:
+Everything that was decided during implementation without being covered by D1–D13 is listed in [PHASE_1_NODE_HARDENING.md §4](PHASE_1_NODE_HARDENING.md#4-implementation-notes). The ones most worth a second opinion:
 
+- **How `??` parses and where it stops.** It binds tighter than comparisons and `!`, so `input.discount ?? 0 > 5` means `(input.discount ?? 0) > 5`. JavaScript reads the same text as `input.discount ?? (0 > 5)`. The left side must be a reference. `null` is treated like missing. A reference to a node that produced no output fails even with a default.
 - **Idempotency key without the attempt number** (`<runId>:<nodeId>`). The previous handoff suggested including the attempt. A key that changes on retry would defeat its purpose, and `system-design.md` asks for a stable key per logical step.
 - **Attempts abandoned by crashed workers count toward the limit of 3.** A step that takes its worker down is failed with `MAX_ATTEMPTS_EXCEEDED` on the fourth claim instead of circulating forever.
 - **No lease renewal.** A node must finish within the lease (30 s). The node's `signal` is aborted when the lease ends. Enough for the current nodes; `httpRequest` will need renewal or a timeout below the lease.
@@ -80,11 +82,6 @@ Everything that was decided during implementation without being covered by D1–
 - **`log` details:** a path in `fields` that is missing from the input is logged as `"[missing]"` rather than failing the step; values inserted into the message are redacted when the path they come from looks like a secret.
 - **Data containing an own `__proto__` key is rejected**, in payloads and in node outputs.
 - **Migration 003** also makes jobs unique per step and replaces a plain index with a unique one.
-- **Style and tooling:** `.prettierrc` was added with a guessed `printWidth` of 140, but Prettier is not installed. New and rewritten files use tabs and double quotes; files that were only edited keep the old style. Four `*.tsbuildinfo` files are still tracked.
-
-### 4. Commit, if the review passes
-
-**Nothing is committed and nothing is staged.** Whether this becomes one commit or several is your call. Before committing, untrack the build-info files (the command is in the hardening document, section 4).
 
 ---
 
@@ -94,12 +91,12 @@ The full list is in the checkpoint under [Non-guarantees](PHASE_1_CHECKPOINT.md#
 
 ## Phase 2 starting points
 
-| Item | Where it plugs in |
-| --- | --- |
+| Item                            | Where it plugs in                                                                                                                                        |
+| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Workflow and run REST endpoints | `apps/api/src/main.ts` (stubs today). Publishing must call `validateWorkflow` with the node registry; triggering a run calls `DatabaseClient.createRun`. |
-| `httpRequest` node | New file in `packages/nodes/src`. Use `context.idempotencyKey` and `context.signal`. Decide the SSRF rules from `spec.md` first. |
-| Retries with backoff | `RetryPolicySchema` exists but is not read. The worker's `maxAttempts` / `retryDelayMs` are the two places to replace. |
-| `delay` node | Needs the `wait` result, which the worker currently fails with `WAIT_UNSUPPORTED` (`toOutcome` in `worker.ts`). |
-| Lease renewal | `runNode` in `worker.ts` holds the lease deadline; a heartbeat would extend it there. |
-| Persisted step logs | `createNodeLogger` in `apps/worker/src/logger.ts` is the only sink; `NodeLogger` is the interface to implement. |
-| `webhookTrigger` | The `trigger_deliveries` table from migration 001 is unused so far. |
+| `httpRequest` node              | New file in `packages/nodes/src`. Use `context.idempotencyKey` and `context.signal`. Decide the SSRF rules from `spec.md` first.                         |
+| Retries with backoff            | `RetryPolicySchema` exists but is not read. The worker's `maxAttempts` / `retryDelayMs` are the two places to replace.                                   |
+| `delay` node                    | Needs the `wait` result, which the worker currently fails with `WAIT_UNSUPPORTED` (`toOutcome` in `worker.ts`).                                          |
+| Lease renewal                   | `runNode` in `worker.ts` holds the lease deadline; a heartbeat would extend it there.                                                                    |
+| Persisted step logs             | `createNodeLogger` in `apps/worker/src/logger.ts` is the only sink; `NodeLogger` is the interface to implement.                                          |
+| `webhookTrigger`                | The `trigger_deliveries` table from migration 001 is unused so far.                                                                                      |

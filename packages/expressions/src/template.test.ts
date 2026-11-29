@@ -84,6 +84,11 @@ describe("renderTemplate", () => {
 	it("accepts a pre-parsed template", () => {
 		expect(renderTemplate(parseTemplate("{{ nodes.lookup.output.email }}"), scope)).toBe("ada@example.com");
 	});
+
+	it("renders a default for a reference that is missing", () => {
+		expect(renderTemplate('Hi {{ input.nickname ?? input.name }}, {{ input.title ?? "no title" }}', scope)).toBe("Hi Ada, no title");
+		expect(renderTemplate("{{ input.missing ?? 0 }}", scope)).toBe(0);
+	});
 });
 
 describe("resolveDeep", () => {
@@ -143,6 +148,14 @@ describe("collectReferences", () => {
 			{ root: "nodes", segments: ["lookup", "output", "email"] },
 			{ root: "trigger", segments: ["email"] },
 			{ root: "nodes", segments: ["other", "output"] },
+		]);
+	});
+
+	it("lists both sides of a default", () => {
+		expect(collectReferences("{{ input.email ?? nodes.lookup.output.email ?? trigger.email }}")).toEqual([
+			{ root: "input", segments: ["email"] },
+			{ root: "nodes", segments: ["lookup", "output", "email"] },
+			{ root: "trigger", segments: ["email"] },
 		]);
 	});
 

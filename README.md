@@ -32,7 +32,7 @@ TinyFlow is being built in phases. Phase 1 (the engine, without a UI) is impleme
 | --- | --- |
 | Workflow schema and validation (Zod) | ✅ Working |
 | DAG validation: single trigger, no cycles, reachability, node configs, references | ✅ Working |
-| Expressions in node configs (`{{ input.user.name }}`, comparisons, `&&`, `\|\|`, `!`) | ✅ Working |
+| Expressions in node configs (`{{ input.user.name }}`, comparisons, `&&`, `\|\|`, `!`, defaults with `??`) | ✅ Working |
 | Nodes: Manual Trigger, Set, If / Else, Log, End | ✅ Working |
 | PostgreSQL schema, migrations, job claiming with leases and fencing | ✅ Working |
 | Worker: multi-step runs, branching, retries, recovery after a crash | ✅ Working |
@@ -125,7 +125,9 @@ interface WorkflowDefinition {
 }
 ```
 
-Node configs can contain expressions in `{{ }}`. They read the node's `input`, the `trigger` output, and the output of any named node upstream (`nodes.<name>.output`). The expression language is deliberately small: paths, literals, comparisons and boolean operators, with no function calls and no access to the environment. A reference to data that is not there fails the step instead of producing an empty value.
+Node configs can contain expressions in `{{ }}`. They read the node's `input`, the `trigger` output, and the output of any named node upstream (`nodes.<name>.output`). The expression language is deliberately small: paths, literals, comparisons, boolean operators and a default operator, with no function calls and no access to the environment.
+
+A reference to data that is not there fails the step instead of producing an empty value, so a misspelled field name stops the run rather than quietly sending it down the wrong branch. Data that may legitimately be absent gets an explicit default: `{{ input.discount ?? 0 }}` yields `0` when `discount` is missing or `null`. The default belongs to the reference next to it, so `{{ input.discount ?? 0 > 5 }}` compares the discount (or `0`) with `5`; note that JavaScript would group this differently. To branch on whether a field is there at all, write `{{ (input.coupon ?? null) != null }}`.
 
 Nodes are plugins behind a typed contract: a `kind`, a Zod schema for configuration, and an `execute` function. Nodes never touch execution state directly; the engine owns every state transition.
 
