@@ -117,4 +117,5 @@ Behavior details: [PHASE_1_NODE_HARDENING.md §2.3](PHASE_1_NODE_HARDENING.md#23
 - [ ] Review of the judgment calls in [PHASE_1_NODE_HARDENING.md §4](PHASE_1_NODE_HARDENING.md#4-implementation-notes), including the precedence of `??`
 - [ ] Docker verification (above)
 - [x] Untrack the four committed `*.tsbuildinfo` files (removed from the index; takes effect with the next commit)
-- [ ] Phase 2: workflow / run REST endpoints (still stubs), `httpRequest`, `delay`, `webhookTrigger`, `RetryPolicy` with backoff, lease renewal, persisted step logs
+- [ ] Phase 2 (HTTP API): workflow, draft, version, validation, and run endpoints; today four stubs. Design and open decisions A1–A11: [system-design.md §11](system-design.md#11-api-surface)
+- [ ] Phase 3 (actions and reliability): `httpRequest`, `delay`, `webhookTrigger`, `RetryPolicy` with backoff, lease renewal, persisted step logs

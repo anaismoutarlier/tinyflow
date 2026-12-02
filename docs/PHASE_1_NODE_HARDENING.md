@@ -6,6 +6,8 @@
 
 The task checklist lives in [PHASE_1_TODO.md](PHASE_1_TODO.md); the resulting state of the code is in [PHASE_1_CHECKPOINT.md](PHASE_1_CHECKPOINT.md). This document holds the reasoning.
 
+**Phase numbers:** this document uses the roadmap as it was on 2026-11-28. The roadmap revision of 2026-11-29 inserted the HTTP API as Phase 2, so "Phase 2" below (HTTP node, delay, retries, persisted logs) is now Phase 3, and "Phase 4" (credentials, scheduling) is now Phase 5. See [spec.md §14](spec.md#14-roadmap).
+
 ---
 
 ## 1. Review findings

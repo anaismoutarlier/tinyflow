@@ -38,7 +38,7 @@ TinyFlow is being built in phases. Phase 1 (the engine, without a UI) is impleme
 | Worker: multi-step runs, branching, retries, recovery after a crash | ✅ Working |
 | Setup wizard, admin login, database-backed sessions | ✅ Working |
 | Docker Compose stack (Postgres, API, worker) | ✅ Working before the worker rewrite; not yet re-checked with it |
-| Workflow and run REST endpoints | 🚧 Stubs that return placeholder data |
+| Workflow and run REST endpoints | 🚧 Stubs that return placeholder data; planned as Phase 2 |
 | Branches that join again (Merge) | 📋 Planned; rejected by validation today |
 | HTTP Request, Delay, Webhook, and Schedule nodes | 📋 Planned |
 | Per-node retry policies with backoff (today: 3 attempts, 5 seconds apart) | 📋 Planned |
@@ -182,9 +182,10 @@ pnpm --filter @tinyflow/worker dev
 ## Roadmap
 
 1. **Engine without a canvas** *(implemented, under review)* — versioned workflow JSON, DAG validation, core nodes, Postgres-backed run state, and a worker that recovers a run after a restart.
-2. **Actions and reliability** — HTTP Request node, retries with backoff, durable delays, webhook trigger, idempotency, run inspection API.
-3. **Visual product** — React Flow editor, node palette, configuration panel, run history, and step-by-step traces.
-4. **Scheduling and polish** — cron triggers, credential management, CI, and a public demo.
+2. **HTTP API** — create, edit, validate, and publish workflows; start runs by hand and test-run a draft; run history with step-by-step attempts; cancellation.
+3. **Actions and reliability** — HTTP Request node, retries with backoff, durable delays, webhook trigger, idempotency, persisted step logs.
+4. **Visual product** — React Flow editor, node palette, configuration panel, run history, and step-by-step traces.
+5. **Scheduling and polish** — cron triggers, credential management, CI, and a public demo.
 
 Later ideas include Merge, Switch, and For Each nodes, JSON Schema validation, error handlers, and subworkflows. Loops, arbitrary user code, and multi-tenant features are out of scope for now.
 

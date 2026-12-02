@@ -155,6 +155,9 @@ Last full run (2026-11-28, after `??` was added): `tsc -b` clean; 741 of 741 tes
 - Review of the judgment calls listed in [PHASE_1_NODE_HARDENING.md §4](PHASE_1_NODE_HARDENING.md#4-implementation-notes), including how `??` parses (tighter than comparisons, unlike JavaScript).
 - Four `*.tsbuildinfo` files were committed before `.gitignore` excluded them. They have been removed from the index (`git rm --cached`); the removal takes effect with the next commit.
 
-## Next (Phase 2)
+## Next
 
-Workflow and run REST endpoints, `httpRequest`, `delay` (needs `wait`), `webhookTrigger`, `RetryPolicy` with backoff, lease renewal for long-running nodes, persisted step logs.
+The roadmap was revised on 2026-11-29 ([spec.md §14](spec.md#14-roadmap)): the HTTP API is now a phase of its own.
+
+- **Phase 2, HTTP API:** workflow, draft, version, validation, and run endpoints (design and open decisions in [system-design.md §11](system-design.md#11-api-surface)).
+- **Phase 3, actions and reliability:** `httpRequest`, `delay` (needs `wait`), `webhookTrigger`, `RetryPolicy` with backoff, lease renewal for long-running nodes, persisted step logs.

@@ -16,7 +16,7 @@ graph TB
         CLI["📦 CLI Setup Wizard<br/>apps/cli/src/main.ts"]
         API["🌐 API Server<br/>apps/api/src/main.ts<br/>Port 3000"]
         WORKER["⚙️ Worker Process<br/>apps/worker/src/main.ts"]
-        WEB["🎨 Web Frontend<br/>apps/web<br/>Next.js 14<br/>(Phase 3)"]
+        WEB["🎨 Web Frontend<br/>apps/web<br/>Next.js 14<br/>(Phase 4)"]
     end
 
     subgraph "Core Packages"
@@ -61,7 +61,7 @@ graph TB
     WORKER -->|Complete/fail steps| DATABASE
     WORKER -->|Atomic transactions| POSTGRES
 
-    %% Frontend (Phase 3)
+    %% Frontend (Phase 4)
     WEB -->|React Flow canvas| USER
     WEB -->|REST API calls| API
     WEB -->|Session cookies| SESSIONS

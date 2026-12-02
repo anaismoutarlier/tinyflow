@@ -88,7 +88,7 @@ interface WorkflowEdge {
 }
 ```
 
-The visual editor and engine use the same definition; the engine ignores presentation properties such as node positions. Publishing validates the graph and creates an **immutable version**. Every run references a published version, preventing subsequent edits from changing in-flight execution.
+The visual editor and engine use the same definition; the engine ignores presentation properties such as node positions. Publishing validates the graph and creates an **immutable version**. Every run references a published version, preventing subsequent edits from changing in-flight execution. The one exception proposed so far, a test run of a draft, references an immutable snapshot of the draft instead (section 11.4).
 
 **V1 constraints:** Exactly one trigger, no cycles, and no merge nodes.
 
@@ -267,23 +267,183 @@ In v1, references may only target earlier nodes on the active execution path. St
 
 ## 11. API surface
 
-```http
-POST   /api/workflows
-GET    /api/workflows
-GET    /api/workflows/:id
-PUT    /api/workflows/:id/draft
-POST   /api/workflows/:id/publish
+The HTTP API is the only way to manage and start workflows. The visual editor, `curl`, and the end-to-end tests are all clients of it. It is built in Phase 2, before the nodes and the editor that depend on it. The endpoint list with one line per route is in [spec.md §8](spec.md#http-api); this section describes how the routes behave and what they need from the rest of the system.
 
-POST   /api/workflows/:id/runs
-GET    /api/runs/:runId
-GET    /api/runs/:runId/steps
-POST   /api/runs/:runId/cancel
+> **Status (2026-11-29): proposed.** The sections below describe the recommended design. The choices that are still open are listed in [11.8](#118-open-decisions); none of them is approved yet, and nothing here is implemented beyond the auth routes and four stubs in `apps/api/src/main.ts`.
 
-POST   /api/hooks/:webhookToken
-GET    /api/node-types
+### 11.1 Role and layering
+
+- The API validates, authorizes, reads, and writes. It never executes a node, claims a job, or changes the state of a step. Starting a run means inserting the run, its trigger step, and one job in a single transaction (`DatabaseClient.createRun`); a worker does the rest.
+- Routes live in one router per resource (`workflows`, `runs`, `nodeTypes`), built like the existing `createAuthRouter`. A handler parses the request, calls one `DatabaseClient` method, and shapes the response.
+- SQL stays in `packages/database`. Every query that reads or changes a workflow or a run takes the owner's user ID as a parameter. There is no unscoped variant a route could call by mistake.
+- Structural validation is `validateWorkflow(definition, registry)` from `packages/engine`, with the registry filled by `registerBuiltinNodes`. The API process holds a registry for validation and for the node catalog, and never calls `execute`.
+- Request and response schemas are Zod schemas in `packages/schemas`, so the web app can reuse them in Phase 4.
+
+### 11.2 Conventions
+
+| Topic         | Rule                                                                                                                                                                                                                                                            |
+| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Auth          | Everything under `/api` sits behind `requireAuth`, except `POST /api/hooks/:webhookToken` (Phase 3). `/auth/*` and `/health` stay where they are.                                                                                                               |
+| Ownership     | A workflow belongs to `workflows.owner_id`; a run belongs to the owner of its workflow. A resource of another user is answered exactly like a missing one: `404`. So is an ID that is not a UUID.                                                               |
+| Errors        | `{ "error": "<message>", "code": "<CODE>", "details": [...] }`. `error` stays a string, so the existing auth responses remain valid; `code` is what clients branch on; `details` is optional.                                                                   |
+| Status codes  | `400` malformed request (Zod issues in `details`). `401` no session. `404` unknown or not owned. `409` the request is fine but the resource is in the wrong state. `413` body too large. `422` the draft has structural errors (validator errors in `details`). |
+| Success codes | `200` read or update. `201` with a `Location` header for a created workflow or version. `202` for a created run, because nothing has executed yet.                                                                                                              |
+| Collections   | `{ "<plural>": [...], "nextCursor": "<opaque>" \| null }`, with `?limit=` (default 50, at most 200) and `?cursor=`. Keyset pagination on `(created_at, id)`, so a list stays stable while runs are being created.                                               |
+| Body limits   | Workflow definitions up to 1 MB. Trigger payloads up to 256 KiB, the limit a step output already has (`LIMITS.nodeOutputBytes`), checked with the same `findJsonProblem` the executor uses. A payload with a `__proto__` key is refused.                        |
+| Browsers      | Mutating routes accept only `Content-Type: application/json`, and the session cookie is `SameSite=Lax`. The API sends no CORS headers: in Phase 4 the web app reaches it through a same-origin proxy.                                                           |
+| Progress      | Clients poll `GET /api/runs/:runId`. Server-Sent Events are considered only if polling proves too slow for the inspector.                                                                                                                                       |
+
+### 11.3 Workflows, drafts, and versions
+
+| Endpoint                                   | Behavior                                                                                                                                                                                                                                                                            |
+| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/workflows`                       | The user's workflows with name, latest published version number, draft `updatedAt`, and the last run (status and time). Archived workflows only with `?archived=true`.                                                                                                              |
+| `POST /api/workflows`                      | Body `{ name, definition? }`. Inserts the workflow and its draft in one transaction. Without a definition the draft is empty (`nodes: []`, `edges: []`), which is a valid shape and an invalid structure. `201`.                                                                    |
+| `GET /api/workflows/:id`                   | Metadata only: name, latest version, draft revision, `archivedAt`. The definition is fetched separately because it can be large.                                                                                                                                                    |
+| `PATCH /api/workflows/:id`                 | Body `{ name?, archived? }`. An archived workflow keeps its versions and runs, can still be read, and refuses new runs, saves, and publishes with `409 WORKFLOW_ARCHIVED`.                                                                                                          |
+| `GET /api/workflows/:id/draft`             | `{ definition, revision, updatedAt }`.                                                                                                                                                                                                                                              |
+| `PUT /api/workflows/:id/draft`             | Body `{ definition, revision }`. The definition must parse with `WorkflowDefinitionSchema` (`400` otherwise). The update is `... WHERE revision = $given`; no row updated means someone saved in between: `409 DRAFT_CONFLICT` with the current revision. Returns the new revision. |
+| `POST /api/workflows/:id/draft/validate`   | Runs the validator on the saved draft. Always `200` with `{ valid, errors }`: an invalid draft is a successful answer to the question.                                                                                                                                              |
+| `POST /api/workflows/validate`             | Body `{ definition }`. Same answer for a definition that is not saved. Needs a session, but no workflow.                                                                                                                                                                            |
+| `POST /api/workflows/:id/publish`          | Body `{ revision? }`. In one transaction: lock the workflow row, read the draft (`409 DRAFT_CONFLICT` if a revision was given and no longer matches), validate (`422 WORKFLOW_INVALID`), insert the version with `max(version) + 1`. `201 { version, publishedAt }`.                |
+| `GET /api/workflows/:id/versions`          | `{ version, publishedAt }` per version, newest first.                                                                                                                                                                                                                               |
+| `GET /api/workflows/:id/versions/:version` | `{ version, publishedAt, definition }`.                                                                                                                                                                                                                                             |
+
+Notes:
+
+- **The server owns `id` and `version` inside a definition.** `definition.id` must equal the workflow ID in the URL; on create, the server writes the new ID into the definition, which is what makes import and duplication work. `definition.version` in a draft is ignored and set when publishing.
+- **The draft stays after publishing.** It remains the editable copy. Publishing an unchanged draft creates another version; this is not deduplicated.
+- **The unique key `(workflow_id, version)` is the backstop** for two publishes at the same moment; the row lock is what normally prevents them.
+- **The database package does not depend on the engine.** The publish route passes the validator in, or runs the transaction itself through `DatabaseClient.transaction`.
+
+#### Validation
+
+A definition is checked at three levels, and the API reports them differently on purpose.
+
+| Level     | What is checked                                                                                                               | Checked by                               | Reported as                                                                          |
+| --------- | ----------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------- | ------------------------------------------------------------------------------------ |
+| Shape     | It is a workflow document at all: `schemaVersion`, UUIDs, node and edge fields, node name syntax.                             | `WorkflowDefinitionSchema` (Zod)         | `400 VALIDATION_FAILED`. Such a document cannot be saved as a draft.                 |
+| Structure | One trigger, no cycles, no unreachable nodes, valid edges and ports, no joins, node configs parse, references point upstream. | `validateWorkflow(definition, registry)` | Data: `{ valid, errors }` from the validate routes; `422` from publish and test run. |
+| Run time  | Whether the data a run sees matches what the expressions expect (a field that is missing, a condition that is not a boolean). | The nodes, when they execute             | A failed step in the run.                                                            |
+
+A draft may be structurally invalid, because it is work in progress. A published version and the snapshot of a test run never are.
+
+The validator collects every error instead of stopping at the first, and each error says where it is:
+
+```json
+{
+	"valid": false,
+	"errors": [
+		{ "code": "UNREACHABLE_NODE", "nodeId": "…", "message": "…" },
+		{ "code": "INVALID_NODE_CONFIG", "nodeId": "…", "message": "…" },
+		{ "code": "INVALID_TARGET_PORT", "edgeId": "…", "message": "…" }
+	]
+}
 ```
 
-Start with polling for run progress. Consider Server-Sent Events later. Browsers must not claim jobs or directly manipulate execution states.
+The codes are those of `GraphValidator`: `NO_TRIGGER`, `MULTIPLE_TRIGGERS`, `TRIGGER_HAS_INCOMING`, `DUPLICATE_NODE_ID`, `DUPLICATE_NODE_NAME`, `DUPLICATE_EDGE_ID`, `INVALID_EDGE_SOURCE`, `INVALID_EDGE_TARGET`, `CYCLE_DETECTED`, `UNREACHABLE_NODE`, `MULTIPLE_INCOMING_EDGES`, `UNKNOWN_NODE_KIND`, `INVALID_NODE_CONFIG`, `INVALID_REFERENCE`, `INVALID_SOURCE_PORT`, `INVALID_TARGET_PORT`. They are part of the API contract from Phase 2 on: the editor attaches them to nodes and edges.
+
+### 11.4 Runs
+
+| Endpoint                             | Behavior                                                                                                                                                                                                                                                   |
+| ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /api/workflows/:id/runs`       | Body `{ payload?, version? }`. Refused with `409` when the workflow is archived, has no published version (`NOT_PUBLISHED`), or its trigger is not a manual trigger (`TRIGGER_NOT_MANUAL`). Otherwise `createRun`, then `202 { runId, status: "queued" }`. |
+| `POST /api/workflows/:id/draft/runs` | Body `{ payload?, revision? }`. Validates the draft (`422 WORKFLOW_INVALID`), stores a snapshot of it, and creates a run on the snapshot, all in one transaction. `202`, with `mode: "test"`.                                                              |
+| `GET /api/runs`                      | Filters `workflowId`, `status`, `mode`, `createdAfter`, `createdBefore`. Returns summaries: ID, workflow, version, mode, status, timestamps.                                                                                                               |
+| `GET /api/runs/:runId`               | The summary plus the trigger payload, the output of the End step if one ran, and for a failed run the node, error code, and sanitized error of the step that failed.                                                                                       |
+| `GET /api/runs/:runId/steps`         | Per step: node ID, status, timing, and its attempts (`attemptNo`, `startedAt`, `finishedAt`, `errorCode`, `error`). Attempts are inline; a step has at most a handful. Inputs and outputs are left out here.                                               |
+| `GET /api/runs/:runId/steps/:stepId` | One step with `input` and `output`.                                                                                                                                                                                                                        |
+| `POST /api/runs/:runId/cancel`       | See below. `200` when the run is canceled at once or was already canceled, `202` when a step is still running, `409 RUN_FINISHED` when the run already succeeded or failed.                                                                                |
+| `POST /api/runs/:runId/rerun`        | Body `{ version?: "same" \| "latest" }`, default `"same"`. A new run with the stored trigger payload and a link to the run it repeats. The original run is not touched.                                                                                    |
+
+**Manual start and test run are different things.** A manual start runs something that was published, and it is the workflow's real trigger: it is only allowed when the trigger node is a `manualTrigger`. A test run executes the draft as it is right now and stands in for whatever trigger the draft has, with a payload written by hand. That keeps a webhook-triggered workflow (Phase 3) from being started through a side door, while it can still be tried out before it is published.
+
+**A test run still executes an immutable definition.** The draft can change one second after the run started, so the run cannot point at the draft. Starting a test run copies the draft into a `draft_snapshots` row, and the run references that row instead of a published version. The worker reads the definition from whichever of the two the run references and needs no other change.
+
+**A test run is a real run.** It goes through the same queue and the same worker, and its side effects are real. Nothing is mocked. What "test" changes is that no version is created and that the run is labeled, so run history and statistics can leave it out.
+
+**Repeated starts.** A client may send an `Idempotency-Key` header with a start. The key is stored in `trigger_deliveries` (source `api`) in the transaction that creates the run; a second request with the same key returns the first run instead of creating another. This uses the table that webhook deduplication will use in Phase 3.
+
+**Cancellation.** The column `runs.cancellation_requested_at` exists, but nothing reads it yet. An endpoint that only set the flag would promise something the system does not do, so the phase includes the other half:
+
+1. `cancelRun` takes the run lock (the same lock order as every other transition: run, then job), sets `cancellation_requested_at`, removes the jobs that no worker holds, and marks their steps `skipped`. If no job is left, the run becomes `canceled` in the same transaction.
+2. A step that a worker is executing at that moment is allowed to finish. Its transaction records the real result, creates no downstream steps, and moves the run to `canceled`. If the step fails, it is not retried.
+3. The step's side effect may already have happened. The step shows `succeeded` inside a `canceled` run, which is the honest picture.
+
+**Rerun and retry step.** Rerun is cheap and safe: a new run, the same payload, an explicit choice between the same version and the latest. "Retry step" (continuing a failed run from the step that failed) is not part of Phase 2. It would move a `failed` run back to `running`, which the run state machine in section 7 forbids, so it needs its own decision in Phase 3.
+
+### 11.5 Node catalog
+
+`GET /api/node-types` returns one entry per node kind in the registry, not per entry in `NodeKindSchema`: a kind without an implementation is not offered.
+
+```json
+{
+	"nodeTypes": [
+		{
+			"kind": "ifElse",
+			"category": "control",
+			"ports": { "inputs": ["default"], "outputs": ["true", "false"] },
+			"configSchema": { "type": "object", "properties": { "condition": {} }, "required": ["condition"] }
+		}
+	]
+}
+```
+
+`configSchema` is JSON Schema generated from the node's Zod schema. It is a hint for building forms. Rules that JSON Schema cannot express (a condition must be a parsable expression, two `set` fields must not overlap) are only enforced by the validator, which stays the authority. `category` is a new field on `NodeDefinition`.
+
+### 11.6 What Phase 2 needs from the data model
+
+One migration (`004`):
+
+| Change                                                                                                     | Needed for                                                                      |
+| ---------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| `workflow_drafts.revision INTEGER NOT NULL DEFAULT 1`, incremented on every save                           | Detecting a save based on an outdated draft                                     |
+| `workflows.archived_at TIMESTAMPTZ`                                                                        | Archiving                                                                       |
+| `draft_snapshots (id, workflow_id, definition_json, created_at)`                                           | The immutable definition a test run executes                                    |
+| `runs.draft_snapshot_id`, `runs.workflow_version_id` becomes nullable, and a check that exactly one is set | Binding a run to a version or to a snapshot, never to both or neither           |
+| `runs.workflow_id`, filled from the version for existing rows                                              | Ownership checks and run history per workflow without going through the version |
+| `runs.rerun_of_run_id`                                                                                     | Showing that a run repeats another one                                          |
+| Indexes: `runs (workflow_id, created_at DESC, id)`, `workflows (owner_id, created_at DESC, id)`            | Run history and the workflow list                                               |
+
+Whether a run is a test run follows from which of the two references is set; there is no separate column that could disagree with it.
+
+New `DatabaseClient` methods, each with tests against a real PostgreSQL: `createWorkflow`, `listWorkflows`, `getWorkflow`, `updateWorkflow`, `getDraft`, `saveDraft`, `publishDraft`, `listVersions`, `getVersion`, `createTestRun`, `listRuns`, `getRun`, `listSteps`, `getStep`, `cancelRun`. `createRun` gains the workflow ID, the optional idempotency key, and the rerun link. `loadStepContext`, `completeStep`, and `failStep` change for snapshots and cancellation.
+
+### 11.7 Endpoints of later phases
+
+| Phase | Endpoint                                            | What it needs                                                                                                                                                                                                                              |
+| ----- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 3     | `POST /api/hooks/:webhookToken`                     | Mounted outside `requireAuth` with its own body parser: the raw body is needed to verify a signature, and the size limit differs. Answers `202`. Deduplicates on `trigger_deliveries`. Needs a place to store a hashed token per workflow. |
+| 3     | `POST /api/workflows/:id/webhook-token`             | Creates or rotates the token. The token is shown once.                                                                                                                                                                                     |
+| 3     | `PATCH /api/workflows/:id` with `active`            | A webhook or schedule trigger fires without a user present, so there must be a way to stop it that is not archiving. Not needed while every start is manual.                                                                               |
+| 3     | `GET /api/runs/:runId/logs`                         | A `step_logs` table written by the worker's `NodeLogger`; today log records only go to stdout.                                                                                                                                             |
+| 3     | `POST /api/runs/:runId/steps/:stepId/retry`         | A decision on reopening failed runs (see 11.4).                                                                                                                                                                                            |
+| 4     | `POST /api/workflows/:id/versions/:version/restore` | Copies a version into the draft and increments the revision.                                                                                                                                                                               |
+| 4     | `GET /api/runs/:runId/events`                       | Server-Sent Events; only if polling is not enough.                                                                                                                                                                                         |
+| 5     | `/api/credentials` (list, create, update, delete)   | Encryption key handling; responses carry metadata only. Deleting a credential that a published version references needs a rule.                                                                                                            |
+| 5     | `POST /auth/password`, `GET /ready`, `GET /metrics` | Password change; readiness that checks the database; queue depth, lease expirations, and retry counts for a deployment.                                                                                                                    |
+
+Scheduling adds no CRUD: a schedule is the configuration of a `scheduleTrigger` node in a published version, switched on and off with `active`.
+
+Endpoints that were considered and left out (export and import, expression preview, hard delete, user management, API tokens) are listed with the reasons in [spec.md §8](spec.md#considered-and-not-planned).
+
+### 11.8 Open decisions
+
+Proposed on 2026-11-29. The text above assumes the recommendation in each row.
+
+| #   | Decision                               | Recommendation                                                                                                                    | Alternative                                                                                                                                                                |
+| --- | -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A1  | Where the API phase goes               | Phase 2, directly after the engine. Actions and reliability, the editor, and scheduling become Phases 3 to 5.                     | After actions and reliability. The webhook trigger and the fault-injection tests would then have no public way to create or start a workflow.                              |
+| A2  | What a test run of a draft executes    | A copy of the draft in a `draft_snapshots` table; a run references a version or a snapshot.                                       | (b) Store snapshots as unnumbered rows in `workflow_versions`: no worker change, but every version query must filter them out. (c) No draft runs: publish first, then run. |
+| A3  | Which workflows can be started by hand | A manual start requires a `manualTrigger`. A test run may stand in for any trigger kind.                                          | Any published workflow can be started by hand with a payload.                                                                                                              |
+| A4  | What a draft save accepts              | Shape only; structure is enforced at publish and test run. A stale revision is refused with `409`.                                | Refuse structurally invalid drafts (unfinished work cannot be saved), or last write wins without a revision.                                                               |
+| A5  | Removing workflows                     | Archive through `PATCH`; no hard delete.                                                                                          | `DELETE` that removes the workflow with its versions and run history, refused while a run is active.                                                                       |
+| A6  | Cancellation                           | Endpoint and worker support together in Phase 2.                                                                                  | Move both to Phase 3 and ship Phase 2 without a cancel route.                                                                                                              |
+| A7  | Rerun and retry step                   | Rerun in Phase 2, linked to the original run. Retry step in Phase 3 after its own design.                                         | Neither in Phase 2, or both.                                                                                                                                               |
+| A8  | Error format                           | `{ error, code, details? }` with `error` as a string; `404` for resources of other users; `422` for a structurally invalid draft. | A nested `{ error: { code, message } }`, which changes the existing auth responses and their tests.                                                                        |
+| A9  | Config schemas in the node catalog     | JSON Schema generated with `zod-to-json-schema` (a new dependency), documented as a hint.                                         | Hand-written field descriptions per node, or only kind and ports in Phase 2 and schemas with the editor.                                                                   |
+| A10 | Validate routes                        | Two: the saved draft, and a definition in the body.                                                                               | Only the saved draft; the editor saves before it validates.                                                                                                                |
+| A11 | `Idempotency-Key` on run starts        | Support it in Phase 2 on top of `trigger_deliveries`.                                                                             | Leave it out until webhooks need the table.                                                                                                                                |
 
 ## 12. Security boundaries
 
@@ -313,34 +473,40 @@ For scheduled workflows, workers can discover due schedules and create runs tran
 
 ## 14. Implementation roadmap
 
-### Phase 1 — In-memory execution engine
+The phases are the ones in [spec.md §14](spec.md#14-roadmap). An earlier version of this section split the engine into an in-memory phase and a durable phase; both are covered by Phase 1.
+
+### Phase 1 — Engine and durable execution
 
 - Workflow validation and node registry.
-- Map Fields, If / Else, Log, and End nodes.
-- In-memory graph execution and deterministic tests.
-
-### Phase 2 — Durable execution
-
-- PostgreSQL schema and migrations.
-- Runs, steps, attempts, and jobs.
+- Manual Trigger, Set, If / Else, Log, and End nodes; restricted expressions.
+- PostgreSQL schema and migrations; runs, steps, attempts, and jobs.
 - Worker claiming, leases, fencing, restart recovery.
+
+### Phase 2 — HTTP API
+
+- Workflow, draft, and version endpoints; publishing.
+- Structural validation of a draft as a route of its own.
+- Manual starts, test runs of a draft, rerun, cancellation.
+- Run history, run detail, steps with attempts.
+- Node type catalog; one error format, ownership checks, limits, pagination.
+- Migration `004` and the database queries behind the routes (section 11.6).
 
 ### Phase 3 — Real actions and reliability
 
-- HTTP Request, retries, delays, idempotency.
-- Webhook trigger and attempt history.
+- HTTP Request, retries with backoff, delays, lease renewal, idempotency.
+- Webhook trigger with its receiver endpoint; persisted step logs.
 - Fault-injection tests for crash scenarios.
 
 ### Phase 4 — Visual editor and debugging
 
-- React Flow editor and node configuration.
-- Workflow publishing and run history.
+- React Flow editor and node configuration, as a client of the Phase 2 API.
+- Publishing, validation feedback, and run history in the UI.
 - Step-level traces and error inspection.
 
 ### Phase 5 — Scheduling and operations
 
-- Cron triggers and credentials.
-- Metrics, graceful shutdown, deployment.
+- Cron triggers and credentials, with the credential endpoints.
+- Metrics, readiness, graceful shutdown, deployment.
 - Documentation and architectural decision records.
 
 ## 15. Recommended architecture decision records
