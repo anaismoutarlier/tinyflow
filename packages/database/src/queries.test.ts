@@ -16,10 +16,12 @@ const definition = { schemaVersion: 1, nodes: [NODE.trigger, NODE.a, NODE.b] };
 describe.skipIf(!url)("DatabaseClient job queue", () => {
 	let t: TestDatabase;
 	let versionId: string;
+	let workflowId: string;
 
 	beforeAll(async () => {
 		t = await createTestDatabase(url as string);
 		versionId = await seedWorkflowVersion(t.pool, definition);
+		workflowId = await workflowOf(versionId);
 	});
 
 	afterAll(async () => {
@@ -62,6 +64,12 @@ describe.skipIf(!url)("DatabaseClient job queue", () => {
 	const attempts = async (stepExecutionId: string) =>
 		(await t.pool.query("SELECT attempt_no, status, error, error_code, finished_at FROM step_attempts WHERE step_execution_id = $1 ORDER BY attempt_no", [stepExecutionId])).rows;
 	const jobCount = async () => (await one<{ n: number }>("SELECT count(*)::int AS n FROM jobs")).n;
+	const workflowOf = async (version: string) => (await one<{ workflow_id: string }>("SELECT workflow_id FROM workflow_versions WHERE id = $1", [version])).workflow_id;
+	/** Stores the copy of a draft that a test run executes. */
+	const snapshot = async (snapshotDefinition: unknown, workflow: string = workflowId) =>
+		(await one<{ id: string }>("INSERT INTO draft_snapshots (workflow_id, definition_json) VALUES ($1, $2::jsonb) RETURNING id", [workflow, JSON.stringify(snapshotDefinition)])).id;
+	const insertRun = (columns: { workflow: string | null; version: string | null; snapshot: string | null }) =>
+		one<{ id: string }>("INSERT INTO runs (workflow_id, workflow_version_id, draft_snapshot_id) VALUES ($1, $2, $3) RETURNING id", [columns.workflow, columns.version, columns.snapshot]);
 
 	describe("createRun", () => {
 		it("creates a queued run, a pending trigger step, and one job, atomically", async () => {
@@ -70,6 +78,12 @@ describe.skipIf(!url)("DatabaseClient job queue", () => {
 			expect(await run(runId)).toMatchObject({ status: "queued", started_at: null, finished_at: null });
 			expect(await step(runId, NODE.trigger)).toMatchObject({ id: stepExecutionId, status: "pending", input_json: { user: "ada" } });
 			expect(await jobCount()).toBe(1);
+		});
+
+		it("binds the run to the version and to the workflow the version belongs to", async () => {
+			const { runId } = await startRun();
+
+			expect(await run(runId)).toMatchObject({ workflow_id: workflowId, workflow_version_id: versionId, draft_snapshot_id: null, rerun_of_run_id: null });
 		});
 
 		it.each([
@@ -86,7 +100,7 @@ describe.skipIf(!url)("DatabaseClient job queue", () => {
 		});
 
 		it("creates nothing when the workflow version does not exist", async () => {
-			await expect(t.db.createRun({ workflowVersionId: "00000000-0000-4000-8000-00000000dead", triggerNodeId: NODE.trigger, triggerPayload: {} })).rejects.toThrow();
+			await expect(t.db.createRun({ workflowVersionId: "00000000-0000-4000-8000-00000000dead", triggerNodeId: NODE.trigger, triggerPayload: {} })).rejects.toThrow(/not found/);
 			expect(await jobCount()).toBe(0);
 			expect((await one<{ n: number }>("SELECT count(*)::int AS n FROM runs")).n).toBe(0);
 		});
@@ -420,6 +434,16 @@ describe.skipIf(!url)("DatabaseClient job queue", () => {
 			});
 		});
 
+		it("reads the definition of a test run from its draft snapshot", async () => {
+			const snapshotDefinition = { schemaVersion: 1, nodes: [NODE.trigger], note: "draft as it was when the test run started" };
+			const testRun = await insertRun({ workflow: workflowId, version: null, snapshot: await snapshot(snapshotDefinition) });
+			const trigger = await one<{ id: string }>("INSERT INTO step_executions (run_id, node_id, input_json) VALUES ($1, $2, '{\"n\": 1}'::jsonb) RETURNING id", [testRun.id, NODE.trigger]);
+
+			const context = await t.db.loadStepContext(trigger.id);
+
+			expect(context).toMatchObject({ runId: testRun.id, nodeId: NODE.trigger, input: { n: 1 }, definition: snapshotDefinition, outputs: [] });
+		});
+
 		it("fails for a step that does not exist", async () => {
 			await expect(t.db.loadStepContext("00000000-0000-4000-8000-00000000dead")).rejects.toThrow(/not found/);
 		});
@@ -440,6 +464,64 @@ describe.skipIf(!url)("DatabaseClient job queue", () => {
 			const { stepExecutionId } = await startRun();
 			await begin();
 			await expect(t.pool.query("INSERT INTO step_attempts (step_execution_id, attempt_no) VALUES ($1, 1)", [stepExecutionId])).rejects.toThrow(/duplicate key/);
+		});
+	});
+
+	describe("schema guarantees (migration 004)", () => {
+		let otherVersionId: string;
+		let otherWorkflowId: string;
+
+		beforeAll(async () => {
+			otherVersionId = await seedWorkflowVersion(t.pool, definition);
+			otherWorkflowId = await workflowOf(otherVersionId);
+		});
+
+		it("accepts a run on a version and a run on a draft snapshot", async () => {
+			await expect(insertRun({ workflow: workflowId, version: versionId, snapshot: null })).resolves.toMatchObject({ id: expect.any(String) });
+			await expect(insertRun({ workflow: workflowId, version: null, snapshot: await snapshot(definition) })).resolves.toMatchObject({ id: expect.any(String) });
+		});
+
+		it("refuses a run that has both a version and a draft snapshot", async () => {
+			await expect(insertRun({ workflow: workflowId, version: versionId, snapshot: await snapshot(definition) })).rejects.toThrow(/runs_version_xor_snapshot/);
+		});
+
+		it("refuses a run that has neither a version nor a draft snapshot", async () => {
+			await expect(insertRun({ workflow: workflowId, version: null, snapshot: null })).rejects.toThrow(/runs_version_xor_snapshot/);
+		});
+
+		it("refuses a run without a workflow", async () => {
+			await expect(insertRun({ workflow: null, version: versionId, snapshot: null })).rejects.toThrow(/null value in column "workflow_id"/);
+		});
+
+		it("refuses a run whose workflow is not the one its version belongs to", async () => {
+			await expect(insertRun({ workflow: otherWorkflowId, version: versionId, snapshot: null })).rejects.toThrow(/runs_version_same_workflow/);
+		});
+
+		it("refuses a run whose workflow is not the one its draft snapshot belongs to", async () => {
+			await expect(insertRun({ workflow: otherWorkflowId, version: null, snapshot: await snapshot(definition) })).rejects.toThrow(/runs_snapshot_same_workflow/);
+		});
+
+		it("links a rerun to the run it repeats, and drops the link when that run is deleted", async () => {
+			const original = await insertRun({ workflow: workflowId, version: versionId, snapshot: null });
+			const rerun = await insertRun({ workflow: workflowId, version: versionId, snapshot: null });
+			await t.pool.query("UPDATE runs SET rerun_of_run_id = $2 WHERE id = $1", [rerun.id, original.id]);
+
+			await t.pool.query("DELETE FROM runs WHERE id = $1", [original.id]);
+
+			expect(await run(rerun.id)).toMatchObject({ rerun_of_run_id: null });
+		});
+
+		it("refuses a workflow or a run without a creation time, since lists are paged by it", async () => {
+			await expect(t.pool.query("INSERT INTO workflows (owner_id, name, created_at) SELECT owner_id, 'undated', NULL FROM workflows WHERE id = $1", [workflowId])).rejects.toThrow(
+				/null value in column "created_at"/,
+			);
+			await expect(t.pool.query("INSERT INTO runs (workflow_id, workflow_version_id, created_at) VALUES ($1, $2, NULL)", [workflowId, versionId])).rejects.toThrow(
+				/null value in column "created_at"/,
+			);
+		});
+
+		it("starts a draft at revision 1", async () => {
+			expect(await one("SELECT revision, definition_json FROM workflow_drafts WHERE workflow_id = $1", [workflowId])).toEqual({ revision: 1, definition_json: definition });
 		});
 	});
 });

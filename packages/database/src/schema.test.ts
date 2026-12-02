@@ -27,6 +27,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('Database Schema', () => {
     const tables = result.rows.map((r: any) => r.table_name).sort();
     const expectedTables = [
       'credentials',
+      'draft_snapshots',
       'jobs',
       'runs',
       'schema_migrations',

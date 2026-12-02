@@ -1,7 +1,7 @@
 import { Pool, Client } from 'pg';
 import { runMigrations } from './migrator.js';
 
-export type { DatabaseSchema, User, Session, Workflow, StepAttempt } from './schema.js';
+export type { DatabaseSchema, User, Session, Workflow, WorkflowDraft, DraftSnapshot, StepAttempt } from './schema.js';
 export {
   DatabaseClient,
   FencingError,

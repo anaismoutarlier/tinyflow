@@ -22,11 +22,14 @@ export interface Workflow {
   name: string;
   created_at: Date;
   updated_at: Date;
+  archived_at: Date | null;
 }
 
 export interface WorkflowDraft {
   workflow_id: string;
   definition_json: Record<string, unknown>;
+  /** Incremented on every save. */
+  revision: number;
   updated_at: Date;
 }
 
@@ -38,9 +41,22 @@ export interface WorkflowVersion {
   published_at: Date;
 }
 
+/** The copy of a draft that a test run executes. Never changed after it is written. */
+export interface DraftSnapshot {
+  id: string;
+  workflow_id: string;
+  definition_json: Record<string, unknown>;
+  created_at: Date;
+}
+
 export interface Run {
   id: string;
-  workflow_version_id: string;
+  workflow_id: string;
+  /** Set for a run of a published version. Exactly one of this and draft_snapshot_id is set. */
+  workflow_version_id: string | null;
+  /** Set for a test run. */
+  draft_snapshot_id: string | null;
+  rerun_of_run_id: string | null;
   status: 'queued' | 'running' | 'waiting' | 'succeeded' | 'failed' | 'canceled';
   trigger_payload_json: unknown;
   created_at: Date;
@@ -106,6 +122,7 @@ export type DatabaseSchema = {
   workflows: Workflow;
   workflow_drafts: WorkflowDraft;
   workflow_versions: WorkflowVersion;
+  draft_snapshots: DraftSnapshot;
   runs: Run;
   step_executions: StepExecution;
   step_attempts: StepAttempt;

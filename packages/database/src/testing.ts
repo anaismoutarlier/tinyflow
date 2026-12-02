@@ -18,7 +18,12 @@ export interface TestDatabase {
 	destroy(): Promise<void>;
 }
 
-export async function createTestDatabase(connectionString: string): Promise<TestDatabase> {
+export interface TestDatabaseOptions {
+	/** Migrations to apply. Default: all of them. A test of a migration passes the ones before it. */
+	migrationsDir?: string;
+}
+
+export async function createTestDatabase(connectionString: string, options: TestDatabaseOptions = {}): Promise<TestDatabase> {
 	const schema = `tinyflow_test_${randomBytes(6).toString("hex")}`;
 
 	const admin = new Pool({ connectionString, max: 1 });
@@ -30,7 +35,7 @@ export async function createTestDatabase(connectionString: string): Promise<Test
 
 	// Every connection of this pool resolves unqualified table names in the test schema.
 	const pool = new Pool({ connectionString, options: `-c search_path=${schema}` });
-	await runMigrations(pool);
+	await runMigrations(pool, options.migrationsDir);
 
 	return {
 		pool,
@@ -44,9 +49,9 @@ export async function createTestDatabase(connectionString: string): Promise<Test
 }
 
 /**
- * Inserts the rows a run hangs off (user, workflow, published version) and
- * returns the workflow version id. The definition is stored as given; it is
- * not validated here.
+ * Inserts the rows a run hangs off (user, workflow with its draft, published
+ * version) and returns the workflow version id. The definition is stored as
+ * given, as both the draft and version 1; it is not validated here.
  */
 export async function seedWorkflowVersion(pool: Pool, definition: unknown): Promise<string> {
 	const user = await pool.query<{ id: string }>("INSERT INTO users (username, password_hash) VALUES ($1, 'not-a-real-hash') RETURNING id", [
@@ -55,6 +60,7 @@ export async function seedWorkflowVersion(pool: Pool, definition: unknown): Prom
 	const workflow = await pool.query<{ id: string }>("INSERT INTO workflows (owner_id, name) VALUES ($1, 'test workflow') RETURNING id", [
 		user.rows[0].id,
 	]);
+	await pool.query("INSERT INTO workflow_drafts (workflow_id, definition_json) VALUES ($1, $2::jsonb)", [workflow.rows[0].id, JSON.stringify(definition)]);
 	const version = await pool.query<{ id: string }>(
 		"INSERT INTO workflow_versions (workflow_id, version, definition_json) VALUES ($1, 1, $2::jsonb) RETURNING id",
 		[workflow.rows[0].id, JSON.stringify(definition)],

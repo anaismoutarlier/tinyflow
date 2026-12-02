@@ -1,0 +1,172 @@
+# Phase 2 — HTTP API: Implementation Plan
+
+**Status (2026-12-01): approved, in progress.** All decisions in [section 2](#2-decisions-needed-before-coding) (A1–A11, P1–P6, and the three cancellation readings) were approved as recommended on 2026-12-01. Progress per step is recorded in [section 3](#3-steps).
+
+**Scope:** [spec.md §8](spec.md#http-api) (endpoint list) and [system-design.md §11](system-design.md#11-api-surface) (behavior, conventions, data model). This document adds what those two leave open: the order of work, what each step touches, how it is tested, and the choices that only became visible when reading the code.
+
+**Done when** ([spec.md §14](spec.md#14-roadmap)): with nothing but `curl` and a session cookie, a user can create a workflow, save and validate a draft, publish it, start it, and read what every step did. A draft with structural errors can be neither published nor run, and the response says why.
+
+---
+
+## 1. Where the code stands
+
+Read on 2026-12-01 at `6bdbb8b`, working tree clean.
+
+| Area                                  | Today                                                                                                                                                                         | Consequence for Phase 2                                                                                                         |
+| ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `apps/api/src/main.ts`                | Auth router, `/health`, four stub routes returning placeholder data. `createApp` takes a `Pool` and a session store.                                                          | Stubs are replaced. `createApp` also needs a `DatabaseClient` and a node registry.                                              |
+| Body parsing                          | `express.json()` with its default limit (100 KB). The central error handler answers every error with `500`.                                                                   | **Malformed JSON is answered with `500` today.** Parser errors need their own mapping (`400`, `413`), and the limit must rise to 1 MB. |
+| Unknown routes                        | Express's default HTML `404`.                                                                                                                                                 | A JSON `404` in the common error format.                                                                                        |
+| `DatabaseClient`                      | Queue and step state machine only: `createRun`, `claimJob`, `beginAttempt`, `loadStepContext`, `completeStep`, `failStep`. Nothing reads or writes workflows.                 | Every workflow, draft, version, and run query is new.                                                                           |
+| `loadStepContext`                     | Inner join `runs → workflow_versions`.                                                                                                                                        | Must read the definition from a version **or** a draft snapshot.                                                                |
+| `runs.cancellation_requested_at`      | Exists; nothing reads it.                                                                                                                                                     | `beginAttempt`, `completeStep`, `failStep` must honor it.                                                                       |
+| `trigger_deliveries`                  | Exists with `UNIQUE (workflow_id, source, delivery_id)`; unused.                                                                                                              | Ready for `Idempotency-Key`; the key is therefore unique per workflow.                                                          |
+| `GraphPlanner.planNext`               | Several edges may leave the selected port, so a run can fan out.                                                                                                              | A run can finish with **more than one End step**. "The output of the End step" (§11.4) is not always one value (decision P3).   |
+| Node config schemas                   | Zod with `.strict()` and `superRefine`; the JSON-value schema is `z.unknown()` with a refinement.                                                                             | Generated JSON Schema will be loose in places (`{}` for any JSON value). Acceptable for a hint (A9).                            |
+| Timestamps                            | PostgreSQL stores microseconds; `pg` returns `Date` (milliseconds).                                                                                                           | A pagination cursor built from a `Date` would skip or repeat rows. The cursor must carry the timestamp as text from SQL.        |
+| `apps/api/src/auth.test.ts`           | Uses a fake `query` function and `GET /api/workflows` as "some protected route". Two assertions compare error bodies with `toEqual({ error: … })`.                            | The tests need a protected route that works without a database, and adding `code` to those responses changes two assertions (P2). |
+| Existing callers of `createRun`       | `queries.test.ts`, `worker.integration.test.ts` pass `{ workflowVersionId, triggerNodeId, triggerPayload }`.                                                                  | The low-level signature stays; `workflow_id` is derived from the version in SQL.                                                |
+| Code style                            | `.prettierrc` (tabs, double quotes) since D12; `apps/api` and parts of `packages/database` and `packages/engine` still use two spaces and single quotes.                     | New files follow `.prettierrc`. Existing files keep their style where only a few lines change.                                  |
+
+Still open from Phase 1 and not blocking: the review of the judgment calls in [PHASE_1_NODE_HARDENING.md §4](PHASE_1_NODE_HARDENING.md#4-implementation-notes), and the Docker verification. The Docker stack that has been running since November still has the old images and no migration 003; it will also need migration 004. It is not touched during this work.
+
+---
+
+## 2. Decisions needed before coding
+
+### 2.1 A1–A11 from the system design
+
+Listed in [system-design.md §11.8](system-design.md#118-open-decisions) with alternatives. The plan below assumes the recommendation in every row. A1 (the API is Phase 2) is already reflected in the committed roadmap.
+
+| #   | Recommendation in one line                                                             |
+| --- | -------------------------------------------------------------------------------------- |
+| A1  | The API is Phase 2.                                                                    |
+| A2  | A test run executes a copy of the draft stored in `draft_snapshots`.                   |
+| A3  | A manual start requires a `manualTrigger`; a test run may stand in for any trigger.    |
+| A4  | A draft save checks shape only; a stale revision is refused with `409`.                |
+| A5  | Archive through `PATCH`; no hard delete.                                               |
+| A6  | Cancellation endpoint and worker support together in Phase 2.                          |
+| A7  | Rerun in Phase 2; retry step in Phase 3.                                               |
+| A8  | Errors are `{ error, code, details? }`; `404` for other users' resources; `422` for a structurally invalid draft. |
+| A9  | Config schemas as JSON Schema via `zod-to-json-schema` (new dependency, changes `pnpm-lock.yaml`). |
+| A10 | Two validate routes: the saved draft, and a definition in the body.                    |
+| A11 | `Idempotency-Key` on run starts, stored in `trigger_deliveries`.                       |
+
+### 2.2 New: choices the design does not settle
+
+| #   | Decision                                   | Recommendation                                                                                                                                                                                                                                                                  | Alternative                                                                                                                                               |
+| --- | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| P1  | How route tests reach the database         | Against a real PostgreSQL, through `createTestDatabase` (skipped without `TEST_DATABASE_URL`, like the existing database tests). Handlers are thin and the behavior lives in SQL, so a fake would test the fake. Routes that need no database (auth gate, body parsing, error format, node catalog, stateless validate) run everywhere. | An in-memory fake behind an `ApiStore` interface, as the worker has. All route tests run without a database, at the cost of a second implementation that can drift from the SQL. |
+| P2  | `code` on the responses that already exist | Add it everywhere: `UNAUTHENTICATED`, `INVALID_CREDENTIALS`, `VALIDATION_FAILED`, `INTERNAL_ERROR`. `error` keeps its current text. Two `toEqual` assertions in `auth.test.ts` gain the `code` key.                                                                             | Leave `/auth/*` and the `500` response as they are; only new routes carry `code`. Clients then need two ways to read an error.                            |
+| P3  | The final output of a run                  | `outputs: [{ nodeId, nodeName, output }]`, one entry per End step that succeeded. A run that fans out can reach several End nodes.                                                                                                                                              | A single `output`, filled only when exactly one End step ran, otherwise `null`.                                                                           |
+| P4  | What can be rerun                          | Only a finished run (`409 RUN_NOT_FINISHED` otherwise). `"same"` on a test run reuses its snapshot and is again a test run. `"latest"` always means the latest published version (`409 NOT_PUBLISHED` if there is none). An archived workflow refuses reruns.                   | Allow rerunning a run that is still active; or refuse to rerun test runs at all.                                                                          |
+| P5  | A repeated `Idempotency-Key`               | Applies to manual start, test run, and rerun. The repeat answers `200` with the first run's ID and its current status, not `202`. Keys are at most 255 characters, unique per workflow, and never expire. A repeat with a different body is not detected; that is documented.  | Answer the repeat with `202` like the original; or compare a hash of the body and refuse a mismatch with `422`.                                           |
+| P6  | Statuses the design names without a number | `415 UNSUPPORTED_MEDIA_TYPE` for a mutating request with a body that is not `application/json`; `400 MALFORMED_JSON` for a body that does not parse; `404 NOT_FOUND` as JSON for unknown routes. A `POST` without a body (cancel, publish) needs no content type.              | `400` for all three.                                                                                                                                      |
+
+How I read the cancellation rules of §11.4 in the three cases it does not spell out (these are stated here so they can be corrected before step 7, and are repeated at that check-in):
+
+- **A job is claimed but its attempt has not begun** when the cancel arrives: `beginAttempt` refuses to start it, the step becomes `skipped`, and the run becomes `canceled`.
+- **A step is waiting for a retry:** its job is removed and the step becomes `failed_terminal`, since it did run and fail.
+- **A step that was in flight fails after the cancel:** the step records its real error as `failed_terminal`; the run becomes `canceled`, not `failed`, because cancellation was requested first.
+
+---
+
+## 3. Steps
+
+Every step is test-first: the failing tests are written before the code. Every step ends with `pnpm typecheck`, the full `pnpm test` against a throwaway PostgreSQL (`tinyflow-test-pg` on port 55432, started for the step and stopped afterwards), and a check-in.
+
+**Check-ins.** After each step I stop and report: what was built and why it was built that way, what the tests show (with numbers), every judgment call made during the step, and what comes next. I continue when you say so. Nothing is staged or committed by me; each check-in is a natural commit point.
+
+### Step 1 — Migration 004 and the queries that must keep working
+
+**Why first:** every later step depends on the new columns, and this is the only step that changes existing data and existing queries. Doing it alone shows that Phase 1 still works on the new schema before anything is built on it.
+
+- `packages/database/migrations/004_http_api.sql`, as listed in [§11.6](system-design.md#116-what-phase-2-needs-from-the-data-model):
+    - `workflow_drafts.revision`, `workflows.archived_at`, table `draft_snapshots`.
+    - `runs.draft_snapshot_id`; `runs.workflow_version_id` nullable; a check that exactly one of the two is set.
+    - `runs.workflow_id`, filled from the version for existing rows, then `NOT NULL`.
+    - `runs.rerun_of_run_id`.
+    - Indexes `runs (workflow_id, created_at DESC, id)` and `workflows (owner_id, created_at DESC, id)`.
+    - A draft row for every workflow that has none (copied from its latest version, otherwise empty), so that "every workflow has a draft" holds from here on.
+- `schema.ts` types for the new columns and table.
+- `createRun` derives `workflow_id` from the version. `loadStepContext` reads the definition from the version or the snapshot.
+- Tests: migration applies to a database that already holds Phase 1 rows and fills `workflow_id`; the check constraint refuses a run with both or neither reference; a run on a snapshot loads its definition; all 741 existing tests still pass.
+
+**Done 2026-12-01.** 762 tests pass with a database (741 existing + 21 new); 688 pass and 74 are skipped without one. `pnpm typecheck` is clean. Added beyond the list above, each with a test:
+
+- Two composite foreign keys (`runs_version_same_workflow`, `runs_snapshot_same_workflow`) so that `runs.workflow_id` cannot name a different workflow than the run's version or snapshot belongs to.
+- `created_at` is `NOT NULL` on `workflows` and `runs` (rows without one are dated from `updated_at` / `started_at`), because lists are paged by `(created_at, id)`.
+- The two new indexes order `id DESC` as well, to match the page order exactly; `idx_workflows_owner_id` is dropped because the new index covers it.
+- `rerun_of_run_id` is `ON DELETE SET NULL`.
+- `createRun` fails with "Workflow version … not found" instead of a foreign-key error.
+- `seedWorkflowVersion` (test helper) also writes the draft row; `createTestDatabase` accepts a `migrationsDir`, which is how the migration test builds a Phase 1 database first.
+
+### Step 2 — API foundations, node catalog, stateless validation
+
+**Why second:** it fixes the conventions (§11.2) once, in code every later route uses, and it produces the first two real endpoints without needing any new query.
+
+- `apps/api/src/errors.ts`: an `ApiError` (status, code, message, details), `sendError`, and the central handler. Body-parser errors map to `400 MALFORMED_JSON` and `413 PAYLOAD_TOO_LARGE`; a `ZodError` maps to `400 VALIDATION_FAILED` with the issues in `details`; anything else stays a generic `500` with nothing leaked.
+- `apps/api/src/http.ts`: JSON body limit of 1 MB, content-type check for mutating routes, UUID path parameters (a non-UUID is a `404`), an async handler wrapper, and the JSON `404` fallback.
+- `createApp` takes `{ db, sessions, store, registry }`. `main.ts` builds the `DatabaseClient` and the registry with `registerBuiltinNodes`. All of `/api` sits behind `requireAuth` once, instead of per route.
+- `packages/schemas/src/api.ts`: request and response schemas, added to as each step needs them.
+- `category` on `NodeDefinition` (`trigger`, `transform`, `control`, `utility`) and on the five nodes.
+- `GET /api/node-types` (§11.5) with `zod-to-json-schema`.
+- `POST /api/workflows/validate` (§11.3): shape errors are a `400`; structural errors are data in a `200`.
+- P2 applied to the existing responses, if approved.
+- Tests (no database needed): error format for every status above, oversized and malformed bodies, wrong content type, unknown route, both endpoints with and without a session, one catalog entry per registered node and none for unimplemented kinds, every validator code reachable through the validate route.
+
+### Step 3 — Workflows and drafts
+
+- `DatabaseClient`: `createWorkflow`, `listWorkflows`, `getWorkflow`, `updateWorkflow`, `getDraft`, `saveDraft`. Each takes the owner's ID; there is no unscoped variant.
+- Routes: `GET` and `POST /api/workflows`, `GET` and `PATCH /api/workflows/:id`, `GET` and `PUT /api/workflows/:id/draft`.
+- Behavior worth naming:
+    - The server writes the workflow ID into `definition.id` on create (import and duplication), and refuses a draft save whose `definition.id` differs from the URL.
+    - `saveDraft` is `UPDATE … WHERE revision = $given`; no row means `409 DRAFT_CONFLICT` with the current revision in `details`.
+    - Names are trimmed, 1 to 255 characters, and need not be unique.
+    - An archived workflow can be read; saves answer `409 WORKFLOW_ARCHIVED`.
+    - Keyset pagination with an opaque cursor that carries the timestamp as text (see section 1). The same helper serves the run list in step 6.
+- Tests: queries against PostgreSQL; routes with and without a session; another user's workflow answered exactly like a missing one, on every route; stale revision; two concurrent saves of the same revision (exactly one wins); pagination that stays stable while rows are inserted; an unfinished graph can be saved.
+
+### Step 4 — Validating the saved draft, publishing, versions
+
+- `DatabaseClient`: `publishDraft`, `listVersions`, `getVersion`. `publishDraft` locks the workflow row, reads the draft, and calls a function passed in by the route to validate it, so the database package still does not depend on the engine.
+- Routes: `POST /api/workflows/:id/draft/validate`, `POST /api/workflows/:id/publish`, `GET /api/workflows/:id/versions`, `GET /api/workflows/:id/versions/:version`.
+- The stored version carries its own number in `definition.version`.
+- Tests: an invalid draft is refused with `422` and the same error list the validate route returns; `revision` mismatch is a `409`; two publishes at the same moment produce versions `n` and `n + 1`, never a duplicate or an error; a published version does not change when the draft is saved again; archived workflow refuses.
+
+### Step 5 — Starting runs
+
+- `DatabaseClient`: `startRun` (published version), `createTestRun` (snapshot), `rerunRun`. Each is one transaction that checks ownership and archive state, optionally records the idempotency key, and inserts run, trigger step, and job. They share the insert with the existing `createRun`.
+- Routes: `POST /api/workflows/:id/runs`, `POST /api/workflows/:id/draft/runs`, `POST /api/runs/:runId/rerun`.
+- Payloads are checked with `findJsonProblem` at 256 KiB before anything is stored.
+- Tests: `NOT_PUBLISHED`, `TRIGGER_NOT_MANUAL`, `WORKFLOW_ARCHIVED`; a named version; an invalid draft cannot be test-run; the snapshot is unaffected by a later draft save; the same idempotency key twice, in sequence and concurrently, creates one run; a rerun links to the original and leaves it untouched; an oversized payload and a payload with a `__proto__` key are refused. One test per start route runs a real worker to the end, so "the API created something a worker can execute" is proven here and not only in step 8.
+
+### Step 6 — Run inspection
+
+- `DatabaseClient`: `listRuns`, `getRun`, `listSteps`, `getStep`.
+- Routes: `GET /api/runs`, `GET /api/runs/:runId`, `GET /api/runs/:runId/steps`, `GET /api/runs/:runId/steps/:stepId`.
+- `mode` is computed from which reference the run has. The failed step of a run comes with its node, error code, and sanitized error.
+- Tests: every filter and their combinations; pagination; a run of another user is a `404` on all four routes; a step ID from a different run is a `404`; attempts are listed in order with their error codes (using a run that was retried); skipped steps of an untaken branch are present.
+
+### Step 7 — Cancellation
+
+**Why last among the features:** it is the only step that changes the execution state machine from Phase 1, and the inspection routes from step 6 are what make its effect visible.
+
+- `DatabaseClient.cancelRun`, and the changes to `beginAttempt`, `completeStep`, `failStep` described in [§11.4](system-design.md#114-runs) and in section 2.2 above. Lock order stays run, then job.
+- Route: `POST /api/runs/:runId/cancel` (`200`, `202`, or `409 RUN_FINISHED`).
+- Tests, at the database level and with real workers: cancel a queued run; cancel between two steps; cancel while a step executes (the step's result is kept, nothing downstream starts, the run ends `canceled`); cancel while a step waits for a retry; a step that fails after the cancel is not retried; cancel twice; cancel a finished run; and the Phase 1 durability tests unchanged and green.
+
+### Step 8 — Proof and documentation
+
+- The acceptance walk-through from the roadmap, run for real: API and worker processes started against the throwaway database, then `curl` only: log in, create, save, validate, publish, start, read the steps; then an invalid draft refused by publish and by test run. The commands and their output go into the checkpoint.
+- `docs/PHASE_2_CHECKPOINT.md` (what the code does, guarantees and non-guarantees, test counts), `docs/PHASE_2_HANDOFF.md` (what to review, every judgment call, starting points for Phase 3).
+- Updates to existing documents: the status note and decision table in `system-design.md` §11, the "no API" statements in `PHASE_1_CHECKPOINT.md` are left as history, `README.md` gains the API walk-through, `architecture-diagram.md` if a connection changed.
+- Then the Phase 2 review.
+
+---
+
+## 4. Not in this phase
+
+As in [§11.7](system-design.md#117-endpoints-of-later-phases): the webhook receiver and tokens, `active`, run logs, retry step, version restore, Server-Sent Events, credentials, password change, `/ready`, `/metrics`. Also no change to node behavior, the retry policy, or lease handling.
+
+Rebuilding the Docker stack is not part of the steps. It is listed in the handoff as a reviewer action, together with the Phase 1 verification that is still open.

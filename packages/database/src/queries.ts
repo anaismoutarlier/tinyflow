@@ -53,7 +53,7 @@ export interface StepContext {
 	nodeId: string;
 	input: unknown;
 	triggerPayload: unknown;
-	/** workflow_versions.definition_json, as stored. */
+	/** The definition the run executes, as stored: its published version, or its draft snapshot for a test run. */
 	definition: unknown;
 	/** Outputs of the steps of this run that have succeeded so far. */
 	outputs: Array<{ nodeId: string; output: unknown }>;
@@ -120,17 +120,27 @@ export class DatabaseClient {
 	}
 
 	/**
-	 * Creates a run, the step for its trigger node, and the job for that step.
-	 * The payload becomes the trigger step's input.
+	 * Creates a run of a published version, the step for its trigger node, and
+	 * the job for that step. The payload becomes the trigger step's input.
 	 */
 	async createRun(params: CreateRunParams): Promise<{ runId: string; stepExecutionId: string }> {
 		return this.transaction(async (client) => {
 			const payload = toJson(params.triggerPayload);
 
+			// The run's workflow is read from the version, so the two cannot disagree.
 			const run = await client.query<{ id: string }>(
-				"INSERT INTO runs (workflow_version_id, trigger_payload_json, status) VALUES ($1, $2::jsonb, 'queued') RETURNING id",
+				`
+				INSERT INTO runs (workflow_id, workflow_version_id, trigger_payload_json, status)
+				SELECT v.workflow_id, v.id, $2::jsonb, 'queued'
+				FROM workflow_versions v
+				WHERE v.id = $1
+				RETURNING id
+				`,
 				[params.workflowVersionId, payload],
 			);
+			if (run.rows.length === 0) {
+				throw new Error(`Workflow version ${params.workflowVersionId} not found`);
+			}
 			const runId = run.rows[0].id;
 
 			const step = await client.query<{ id: string }>(
@@ -234,6 +244,8 @@ export class DatabaseClient {
 
 	/** Loads what a worker needs to execute a step. Read-only. */
 	async loadStepContext(stepExecutionId: string): Promise<StepContext> {
+		// A run has a published version or a draft snapshot, never both (migration 004),
+		// so exactly one of the two joins finds a row.
 		const step = await this.pool.query<{
 			id: string;
 			run_id: string;
@@ -243,10 +255,12 @@ export class DatabaseClient {
 			definition_json: unknown;
 		}>(
 			`
-			SELECT s.id, s.run_id, s.node_id, s.input_json, r.trigger_payload_json, v.definition_json
+			SELECT s.id, s.run_id, s.node_id, s.input_json, r.trigger_payload_json,
+				COALESCE(v.definition_json, d.definition_json) AS definition_json
 			FROM step_executions s
 			JOIN runs r ON r.id = s.run_id
-			JOIN workflow_versions v ON v.id = r.workflow_version_id
+			LEFT JOIN workflow_versions v ON v.id = r.workflow_version_id
+			LEFT JOIN draft_snapshots d ON d.id = r.draft_snapshot_id
 			WHERE s.id = $1
 			`,
 			[stepExecutionId],
