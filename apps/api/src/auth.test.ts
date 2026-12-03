@@ -1,6 +1,8 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import request from 'supertest';
 import { hashPassword } from '@tinyflow/auth';
+import { NodeRegistry } from '@tinyflow/engine';
+import { registerBuiltinNodes } from '@tinyflow/nodes';
 import { createApp } from './main.js';
 import { SESSION_COOKIE } from './auth.js';
 
@@ -51,7 +53,8 @@ beforeAll(async () => {
 function makeApp(options: { secureCookies?: boolean } = {}) {
   const sessions = createFakeSessions();
   const db = createFakeDb([{ id: 'user-1', username: 'admin', password_hash: adminHash }]);
-  const app = createApp({ db, sessions, secureCookies: options.secureCookies ?? false });
+  const registry = registerBuiltinNodes(new NodeRegistry());
+  const app = createApp({ db, sessions, registry, secureCookies: options.secureCookies ?? false });
   return { app, sessions };
 }
 
@@ -93,21 +96,27 @@ describe('POST /auth/login', () => {
     expect(wrongPassword.status).toBe(401);
     expect(unknownUser.status).toBe(401);
     expect(wrongPassword.body).toEqual(unknownUser.body);
-    expect(wrongPassword.body).toEqual({ error: 'Invalid credentials' });
+    expect(wrongPassword.body).toEqual({ error: 'Invalid credentials', code: 'INVALID_CREDENTIALS' });
   });
 
   it('rejects malformed bodies with 400', async () => {
     const { app } = makeApp();
     const res = await request(app).post('/auth/login').send({ username: 'admin' });
     expect(res.status).toBe(400);
+    expect(res.body).toEqual({ error: 'username and password are required', code: 'VALIDATION_FAILED' });
   });
 });
 
 describe('session-protected routes', () => {
   it('rejects requests without a cookie', async () => {
     const { app } = makeApp();
-    const res = await request(app).get('/api/workflows');
+    const res = await request(app).get('/api/node-types');
     expect(res.status).toBe(401);
+    expect(res.body).toEqual({ error: 'Authentication required', code: 'UNAUTHENTICATED' });
+
+    const me = await request(app).get('/auth/me');
+    expect(me.status).toBe(401);
+    expect(me.body).toEqual({ error: 'Authentication required', code: 'UNAUTHENTICATED' });
   });
 
   it('accepts requests with a valid session cookie', async () => {
@@ -117,7 +126,7 @@ describe('session-protected routes', () => {
       .send({ username: 'admin', password: 'correct-password' });
     const cookie = login.headers['set-cookie'][0];
 
-    const res = await request(app).get('/api/workflows').set('Cookie', cookie);
+    const res = await request(app).get('/api/node-types').set('Cookie', cookie);
     expect(res.status).toBe(200);
 
     const me = await request(app).get('/auth/me').set('Cookie', cookie);
@@ -128,7 +137,7 @@ describe('session-protected routes', () => {
   it('rejects an invalid session token', async () => {
     const { app } = makeApp();
     const res = await request(app)
-      .get('/api/workflows')
+      .get('/api/node-types')
       .set('Cookie', `${SESSION_COOKIE}=not-a-real-token`);
     expect(res.status).toBe(401);
   });
@@ -148,7 +157,7 @@ describe('POST /auth/logout', () => {
     expect(sessions.active.size).toBe(0);
     expect(logout.headers['set-cookie']?.[0]).toMatch(/tinyflow_session=;|Expires=Thu, 01 Jan 1970/);
 
-    const after = await request(app).get('/api/workflows').set('Cookie', cookie);
+    const after = await request(app).get('/api/node-types').set('Cookie', cookie);
     expect(after.status).toBe(401);
   });
 });
@@ -167,11 +176,11 @@ describe('error handling', () => {
   it('returns a generic 500 without leaking internals', async () => {
     const { app } = makeApp();
     const res = await request(app)
-      .get('/api/workflows')
+      .get('/api/node-types')
       .set('Cookie', `${SESSION_COOKIE}=explode`);
 
     expect(res.status).toBe(500);
-    expect(res.body).toEqual({ error: 'Internal server error' });
+    expect(res.body).toEqual({ error: 'Internal server error', code: 'INTERNAL_ERROR' });
     expect(res.text).not.toContain('sensitive internal driver detail');
   });
 });

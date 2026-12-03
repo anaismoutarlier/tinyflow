@@ -42,6 +42,7 @@ export function workflow(nodes: TestNode[], edges: TestEdge[]): WorkflowDefiniti
 export function fakeNode(execute: NodeDefinition["execute"], kind: NodeKind = "httpRequest"): NodeDefinition {
 	return {
 		kind,
+		category: "utility",
 		configSchema: z.object({}).passthrough(),
 		ports: { inputs: ["default"], outputs: ["default"] },
 		execute,

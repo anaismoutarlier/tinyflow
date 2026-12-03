@@ -19,6 +19,7 @@ function executorReturning(result: NodeResult, outputs: string[] = ["default"]):
 	const registry = new NodeRegistry();
 	registry.register({
 		kind: "set",
+		category: "transform",
 		configSchema: z.object({}).strict(),
 		ports: { inputs: ["default"], outputs },
 		execute: async () => result,
@@ -31,6 +32,7 @@ describe("NodeExecutor", () => {
 		const seen: unknown[] = [];
 		const node: NodeDefinition<{ greeting: string }> = {
 			kind: "set",
+			category: "transform",
 			configSchema: z.object({ greeting: z.string().default("hello") }).strict(),
 			ports: { inputs: ["default"], outputs: ["default"] },
 			async execute(config, input, ctx) {
@@ -57,6 +59,7 @@ describe("NodeExecutor", () => {
 		const registry = new NodeRegistry();
 		registry.register({
 			kind: "set",
+			category: "transform",
 			configSchema: z.object({ limits: z.object({ max: z.number() }) }).strict(),
 			ports: { inputs: ["default"], outputs: ["default"] },
 			execute: async () => ({ type: "success", output: null, selectedPort: "default" }),
@@ -75,6 +78,7 @@ describe("NodeExecutor", () => {
 		const registry = new NodeRegistry();
 		registry.register({
 			kind: "set",
+			category: "transform",
 			configSchema: z.object({}).strict(),
 			ports: { inputs: ["default"], outputs: ["default"] },
 			execute: async () => {
@@ -134,6 +138,7 @@ describe("NodeExecutor", () => {
 		const registry = new NodeRegistry();
 		registry.register({
 			kind: "set",
+			category: "transform",
 			configSchema: z.object({}).strict(),
 			ports: { inputs: ["default"], outputs: ["default"] },
 			execute: async () => {

@@ -69,6 +69,7 @@ export type LogConfig = z.infer<typeof LogConfigSchema>;
  */
 export const logNode: NodeDefinition<LogConfig> = {
 	kind: "log",
+	category: "utility",
 	configSchema: LogConfigSchema,
 	ports: {
 		inputs: ["default"],

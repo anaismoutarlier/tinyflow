@@ -1,4 +1,4 @@
-import type { WorkflowDefinition } from "@tinyflow/schemas";
+import type { WorkflowDefinition, WorkflowEdge } from "@tinyflow/schemas";
 
 export interface StepPlan {
 	/** Nodes to run next: the target of every edge that leaves the selected port. */
@@ -57,23 +57,40 @@ export class GraphPlanner {
 
 	/** Every node from which `nodeId` can be reached, excluding `nodeId` itself. */
 	ancestors(definition: WorkflowDefinition, nodeId: string): Set<string> {
-		return walk(nodeId, (id) => definition.edges.filter((edge) => edge.to.nodeId === id).map((edge) => edge.from.nodeId));
+		return walk(nodeId, adjacency(definition.edges, (edge) => [edge.to.nodeId, edge.from.nodeId]));
 	}
 
 	/** Every node that can be reached from `nodeId`, excluding `nodeId` itself. */
 	descendants(definition: WorkflowDefinition, nodeId: string): Set<string> {
-		return walk(nodeId, (id) => definition.edges.filter((edge) => edge.from.nodeId === id).map((edge) => edge.to.nodeId));
+		return walk(nodeId, adjacency(definition.edges, (edge) => [edge.from.nodeId, edge.to.nodeId]));
 	}
 }
 
+// The neighbors of every node, read from the edges once. Looking them up by
+// scanning the edges at every node of a walk would make a walk cost
+// nodes × edges, and validating a long chain (one walk per node) cubic.
+function adjacency(edges: WorkflowEdge[], ends: (edge: WorkflowEdge) => [from: string, to: string]): Map<string, string[]> {
+	const neighbors = new Map<string, string[]>();
+	for (const edge of edges) {
+		const [from, to] = ends(edge);
+		const list = neighbors.get(from);
+		if (list) {
+			list.push(to);
+		} else {
+			neighbors.set(from, [to]);
+		}
+	}
+	return neighbors;
+}
+
 // Iterative so that a long chain cannot overflow the stack; the visited set makes it terminate on cycles.
-function walk(startId: string, neighbors: (nodeId: string) => string[]): Set<string> {
+function walk(startId: string, neighbors: Map<string, string[]>): Set<string> {
 	const visited = new Set<string>();
 	const pending = [startId];
 
 	while (pending.length > 0) {
 		const current = pending.pop() as string;
-		for (const neighbor of neighbors(current)) {
+		for (const neighbor of neighbors.get(current) ?? []) {
 			if (!visited.has(neighbor)) {
 				visited.add(neighbor);
 				pending.push(neighbor);

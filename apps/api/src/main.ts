@@ -1,26 +1,35 @@
-import express, { Express, NextFunction, Request, Response } from 'express';
+import express, { Express, Router } from 'express';
 import cookieParser from 'cookie-parser';
 import { Pool } from 'pg';
 import { pathToFileURL } from 'node:url';
 import { SessionStore } from '@tinyflow/auth';
+import { NodeRegistry } from '@tinyflow/engine';
+import { registerBuiltinNodes } from '@tinyflow/nodes';
 import { createAuthRouter, requireAuth, SessionLike } from './auth.js';
+import { errorHandler } from './errors.js';
+import { jsonBody, notFound, requireJsonBody } from './http.js';
+import { createNodeTypesRouter } from './nodeTypes.js';
+import { createWorkflowsRouter } from './workflows.js';
 
 export interface AppOptions {
   db: Pool;
   sessions: SessionLike;
+  /** The node implementations workflows are validated against and the catalog is built from. */
+  registry: NodeRegistry;
   secureCookies?: boolean;
 }
+
+/** A login body is a username and a password. */
+const AUTH_BODY_LIMIT_BYTES = 10 * 1024;
 
 /**
  * Main API server.
  * Handles workflow management, run execution, and inspection.
  * Admin creation happens in the setup wizard (apps/cli), not over HTTP.
  */
-export function createApp({ db, sessions, secureCookies = false }: AppOptions): Express {
+export function createApp({ db, sessions, registry, secureCookies = false }: AppOptions): Express {
   const app = express();
 
-  // Middleware
-  app.use(express.json());
   app.use(cookieParser());
 
   // Health check
@@ -28,33 +37,22 @@ export function createApp({ db, sessions, secureCookies = false }: AppOptions): 
     res.json({ status: 'ok' });
   });
 
+  // Everything under /api needs a session. The check comes first, so that a
+  // caller without one learns nothing else: its body is not read, and an
+  // unknown route is answered like a known one.
+  const api = Router();
+  api.use(requireAuth(sessions));
+  api.use(requireJsonBody);
+  api.use(jsonBody());
+  api.use(createNodeTypesRouter(registry));
+  api.use(createWorkflowsRouter({ registry }));
+  app.use('/api', api);
+
+  app.use('/auth', requireJsonBody, jsonBody(AUTH_BODY_LIMIT_BYTES));
   app.use(createAuthRouter(db, sessions, { secureCookies }));
 
-  const auth = requireAuth(sessions);
-
-  // Workflow endpoints (TODO: implement)
-  app.get('/api/workflows', auth, (req, res) => {
-    res.json({ workflows: [] });
-  });
-
-  app.post('/api/workflows', auth, (req, res) => {
-    res.json({ id: 'wf-1', name: 'Example' });
-  });
-
-  // Run endpoints (TODO: implement)
-  app.get('/api/runs/:runId', auth, (req, res) => {
-    res.json({ id: req.params.runId, status: 'running' });
-  });
-
-  app.post('/api/workflows/:id/runs', auth, (req, res) => {
-    res.json({ runId: 'run-1', status: 'queued' });
-  });
-
-  // Central error handler: log details server-side, never leak them to clients
-  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
-    console.error('Unhandled error:', err);
-    res.status(500).json({ error: 'Internal server error' });
-  });
+  app.use(notFound);
+  app.use(errorHandler);
 
   return app;
 }
@@ -73,7 +71,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     ? process.env.COOKIE_SECURE === 'true'
     : process.env.NODE_ENV === 'production';
 
-  const app = createApp({ db, sessions, secureCookies });
+  const registry = registerBuiltinNodes(new NodeRegistry());
+
+  const app = createApp({ db, sessions, registry, secureCookies });
   const port = parseInt(process.env.PORT || '3000', 10);
 
   app.listen(port, () => {

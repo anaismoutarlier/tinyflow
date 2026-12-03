@@ -207,7 +207,8 @@ export class GraphValidator {
         continue;
       }
 
-      const upstream = planner.ancestors(definition, node.id);
+      // Walked only for a node that refers to another one: most nodes do not
+      let upstream: Set<string> | undefined;
       const reported = new Set<string>();
       for (const reference of references) {
         if (reference.root !== 'nodes') continue;
@@ -221,7 +222,7 @@ export class GraphValidator {
           problem = `no node is named "${name}"`;
         } else if (target.id === node.id) {
           problem = 'a node cannot read its own output';
-        } else if (!upstream.has(target.id)) {
+        } else if (!(upstream ??= planner.ancestors(definition, node.id)).has(target.id)) {
           problem = `node "${name}" is not upstream of this node, so it has no output when this node runs`;
         }
 
@@ -279,7 +280,8 @@ export class GraphValidator {
     }
 
     for (const edge of definition.edges) {
-      edges.get(edge.from.nodeId)!.add(edge.to.nodeId);
+      // An edge from a node that does not exist leads nowhere (validate() reports it)
+      edges.get(edge.from.nodeId)?.add(edge.to.nodeId);
     }
 
     // Find trigger
@@ -330,7 +332,8 @@ export class GraphValidator {
     }
 
     for (const edge of edges) {
-      adjacencyList.get(edge.from.nodeId)!.add(edge.to.nodeId);
+      // An edge from a node that does not exist cannot be part of a cycle; it is reported as INVALID_EDGE_SOURCE
+      adjacencyList.get(edge.from.nodeId)?.add(edge.to.nodeId);
     }
 
     const visited = new Set<string>();

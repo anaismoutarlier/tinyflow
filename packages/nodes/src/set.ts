@@ -61,6 +61,7 @@ export type SetConfig = z.infer<typeof SetConfigSchema>;
  */
 export const setNode: NodeDefinition<SetConfig> = {
 	kind: "set",
+	category: "transform",
 	configSchema: SetConfigSchema,
 	ports: {
 		inputs: ["default"],

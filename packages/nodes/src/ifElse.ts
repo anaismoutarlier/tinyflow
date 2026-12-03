@@ -31,6 +31,7 @@ export type IfElseConfig = z.infer<typeof IfElseConfigSchema>;
  */
 export const ifElseNode: NodeDefinition<IfElseConfig> = {
 	kind: "ifElse",
+	category: "control",
 	configSchema: IfElseConfigSchema,
 	ports: {
 		inputs: ["default"],

@@ -25,6 +25,7 @@ export type EndConfig = z.infer<typeof EndConfigSchema>;
  */
 export const endNode: NodeDefinition<EndConfig> = {
 	kind: "end",
+	category: "control",
 	configSchema: EndConfigSchema,
 	ports: {
 		inputs: ["default"],

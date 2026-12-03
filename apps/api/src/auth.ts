@@ -1,6 +1,7 @@
 import { Router, Request, Response, NextFunction, RequestHandler } from 'express';
 import type { Pool } from 'pg';
 import { verifyPassword, DUMMY_PASSWORD_HASH } from '@tinyflow/auth';
+import { sendError } from './errors.js';
 
 export const SESSION_COOKIE = 'tinyflow_session';
 
@@ -32,7 +33,7 @@ export function requireAuth(sessions: SessionLike): RequestHandler {
       const token = req.cookies?.[SESSION_COOKIE] as string | undefined;
       const userId = token ? await sessions.validate(token) : null;
       if (!userId) {
-        res.status(401).json({ error: 'Authentication required' });
+        sendError(res, 401, 'UNAUTHENTICATED', 'Authentication required');
         return;
       }
       (req as AuthenticatedRequest).userId = userId;
@@ -55,7 +56,7 @@ export function createAuthRouter(
     try {
       const { username, password } = (req.body ?? {}) as Record<string, unknown>;
       if (typeof username !== 'string' || typeof password !== 'string') {
-        res.status(400).json({ error: 'username and password are required' });
+        sendError(res, 400, 'VALIDATION_FAILED', 'username and password are required');
         return;
       }
 
@@ -69,7 +70,7 @@ export function createAuthRouter(
       // wrong passwords, then answer both with the same generic 401.
       const valid = await verifyPassword(password, user?.password_hash ?? DUMMY_PASSWORD_HASH);
       if (!user || !valid) {
-        res.status(401).json({ error: 'Invalid credentials' });
+        sendError(res, 401, 'INVALID_CREDENTIALS', 'Invalid credentials');
         return;
       }
 

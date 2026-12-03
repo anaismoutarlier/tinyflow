@@ -133,6 +133,47 @@ describe('GraphValidator', () => {
     expect(result.errors.some(e => e.code === 'INVALID_EDGE_TARGET')).toBe(true);
   });
 
+  it('should reject an edge whose source node does not exist', () => {
+    const definition: WorkflowDefinition = {
+      schemaVersion: 1,
+      id: 'wf-1',
+      version: 1,
+      nodes: [
+        createNode('trigger', 'manualTrigger'),
+        createNode('end', 'end')
+      ],
+      edges: [
+        createEdge('edge-1', 'trigger', 'end'),
+        createEdge('edge-2', 'nonexistent', 'end')
+      ]
+    };
+
+    const result = validator.validate(definition);
+    expect(result.valid).toBe(false);
+    expect(result.errors).toContainEqual({
+      code: 'INVALID_EDGE_SOURCE',
+      message: 'Edge references non-existent source node nonexistent',
+      edgeId: 'edge-2'
+    });
+  });
+
+  it('should report an edge between two nodes that do not exist once per end, and nothing else', () => {
+    const definition: WorkflowDefinition = {
+      schemaVersion: 1,
+      id: 'wf-1',
+      version: 1,
+      nodes: [
+        createNode('trigger', 'manualTrigger')
+      ],
+      edges: [
+        createEdge('edge-1', 'ghost-a', 'ghost-b')
+      ]
+    };
+
+    const result = validator.validate(definition);
+    expect(result.errors.map(e => e.code)).toEqual(['INVALID_EDGE_SOURCE', 'INVALID_EDGE_TARGET']);
+  });
+
   it('should detect unreachable nodes', () => {
     const definition: WorkflowDefinition = {
       schemaVersion: 1,
@@ -177,6 +218,24 @@ describe('GraphValidator', () => {
     expect(sorted[sorted.length - 1]).toBe('end');
     expect(sorted.indexOf('trigger') < sorted.indexOf('node1')).toBe(true);
     expect(sorted.indexOf('trigger') < sorted.indexOf('node2')).toBe(true);
+  });
+
+  it('should sort a workflow that has an edge from a node that does not exist', () => {
+    const definition: WorkflowDefinition = {
+      schemaVersion: 1,
+      id: 'wf-1',
+      version: 1,
+      nodes: [
+        createNode('trigger', 'manualTrigger'),
+        createNode('end', 'end')
+      ],
+      edges: [
+        createEdge('e1', 'trigger', 'end'),
+        createEdge('e2', 'nonexistent', 'trigger')
+      ]
+    };
+
+    expect(validator.topologicalSort(definition)).toEqual(['trigger', 'end']);
   });
 
   const createPortEdge = (id: string, fromId: string, port: string, toId: string): WorkflowEdge => ({
@@ -348,6 +407,7 @@ describe('GraphValidator with a node registry', () => {
   const TemplateConfig = z.object({ value: z.string().optional() }).strict();
   const templated = (kind: NodeKind, inputs: string[], outputs: string[]): NodeDefinition<z.infer<typeof TemplateConfig>> => ({
     kind,
+    category: 'utility',
     configSchema: TemplateConfig,
     ports: { inputs, outputs },
     references: (config) => collectReferences(config.value),

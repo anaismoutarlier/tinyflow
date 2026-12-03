@@ -17,6 +17,11 @@ export const NodeKindSchema = z.enum([
 
 export type NodeKind = z.infer<typeof NodeKindSchema>;
 
+// How a node is grouped in the node catalog (and, later, in the editor's palette)
+export const NodeCategorySchema = z.enum(["trigger", "transform", "control", "utility"]);
+
+export type NodeCategory = z.infer<typeof NodeCategorySchema>;
+
 // Names that would collide with the prototype chain when used as nodes.<name>.
 const RESERVED_NODE_NAMES = new Set(["__proto__", "prototype", "constructor"]);
 
@@ -140,6 +145,7 @@ export const NodeResultSchema = z.union([
 // Node definition interface
 export interface NodeDefinition<TConfig = unknown> {
 	kind: NodeKind;
+	category: NodeCategory;
 	// Input type is unknown so schemas may apply defaults and transforms
 	configSchema: z.ZodType<TConfig, z.ZodTypeDef, unknown>;
 	ports: {

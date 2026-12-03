@@ -23,6 +23,7 @@ export type ManualTriggerConfig = z.infer<typeof ManualTriggerConfigSchema>;
  */
 export const manualTriggerNode: NodeDefinition<ManualTriggerConfig> = {
 	kind: "manualTrigger",
+	category: "trigger",
 	configSchema: ManualTriggerConfigSchema,
 	ports: {
 		inputs: [],

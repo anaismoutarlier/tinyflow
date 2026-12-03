@@ -115,6 +115,19 @@ Every step is test-first: the failing tests are written before the code. Every s
 - P2 applied to the existing responses, if approved.
 - Tests (no database needed): error format for every status above, oversized and malformed bodies, wrong content type, unknown route, both endpoints with and without a session, one catalog entry per registered node and none for unimplemented kinds, every validator code reachable through the validate route.
 
+**Done 2026-12-02.** 870 tests pass with a database (762 existing + 108 new); 796 pass and 74 are skipped without one. `pnpm typecheck` is clean. The four stub routes in `main.ts` are gone. Where the result differs from the list above:
+
+- Two defects in the Phase 1 validator, found by the route tests and fixed in `packages/engine`:
+    - An edge whose source node does not exist made `validate` (and `topologicalSort`) throw instead of reporting `INVALID_EDGE_SOURCE`. Through the route that was a `500`.
+    - Validation time grew with the cube of the chain length (`GraphPlanner.ancestors` scanned all edges at every node it visited, once per node): 0.9 s for a chain of 800 nodes and eight times more for every doubling, on the API's only thread, where a 1 MB body holds a chain of more than 3,000. The planner now indexes the edges once per walk, and the validator walks only for a node that refers to another one. 3,000 nodes take about 30 ms.
+- Only `parseBody` (in `http.ts`) turns a Zod error into `400 VALIDATION_FAILED`. The central handler does not: a `ZodError` raised anywhere else (stored data that no longer matches its schema) is not the caller's mistake and stays a `500`. `details` holds `{ path, message }` per issue, at most 100.
+- `createApp` takes `{ db, sessions, registry, secureCookies }`. `store` (the `DatabaseClient`) is added in step 3, with the first route that uses it.
+- Order under `/api`: session check, then content type, then body parsing. A caller without a session gets `401` for every path, known or not, and its body is not read.
+- The content-type rule and a JSON body parser also cover `/auth/*`; bodies there are limited to 10 KiB (before: Express's default of 100 KB).
+- Request body schemas are strict: an unknown top-level key is a `400`.
+- `configSchema` in the catalog is generated without `$ref` and without the `$schema` key, as in the example in §11.5.
+- `ApiErrorCodeSchema` lists the codes in use (eight so far) and types `ApiError.code`; it grows with the routes.
+
 ### Step 3 — Workflows and drafts
 
 - `DatabaseClient`: `createWorkflow`, `listWorkflows`, `getWorkflow`, `updateWorkflow`, `getDraft`, `saveDraft`. Each takes the owner's ID; there is no unscoped variant.
