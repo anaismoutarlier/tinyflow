@@ -1,6 +1,6 @@
 # Phase 2 — HTTP API: Implementation Plan
 
-**Status (2026-12-01): approved, in progress.** All decisions in [section 2](#2-decisions-needed-before-coding) (A1–A11, P1–P6, and the three cancellation readings) were approved as recommended on 2026-12-01. Progress per step is recorded in [section 3](#3-steps).
+**Status (2026-12-01): approved, in progress.** All decisions in [section 2](#2-decisions-needed-before-coding) (A1–A11, P1–P6, and the three cancellation readings) were approved as recommended on 2026-12-01. Progress per step is recorded in [section 3](#3-steps). The work is paused after step 2; what is known about steps 3 to 8 beyond this plan is in [PHASE_2_HANDOFF.md](PHASE_2_HANDOFF.md).
 
 **Scope:** [spec.md §8](spec.md#http-api) (endpoint list) and [system-design.md §11](system-design.md#11-api-surface) (behavior, conventions, data model). This document adds what those two leave open: the order of work, what each step touches, how it is tested, and the choices that only became visible when reading the code.
 

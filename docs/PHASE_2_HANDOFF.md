@@ -1,0 +1,223 @@
+# TinyFlow Phase 2 Handoff (steps 3 to 8)
+
+**Status (2026-12-02):** Phase 2 is paused after step 2 of 8. Steps 1 and 2 are implemented, tested, and committed. Step 3 was requested and then stopped before any code or test was written; the working tree is clean at `e4503e1`.
+
+This document is for whoever continues the phase. It says where the work stands, the rules it is done under, how to run things, and what is known about each remaining step beyond what the plan already says. When step 8 is reached, this file is replaced by the end-of-phase handoff the plan describes.
+
+| Document                                         | Use it for                                                                                        |
+| ------------------------------------------------ | ------------------------------------------------------------------------------------------------- |
+| [PHASE_2_PLAN.md](PHASE_2_PLAN.md)               | The approved decisions (A1–A11, P1–P6), the eight steps, and a "Done" note under each finished step |
+| [system-design.md §11](system-design.md#11-api-surface) | How every route behaves, the conventions (§11.2), and the data model changes (§11.6)        |
+| [spec.md §8](spec.md#http-api)                   | The endpoint list, one line per route                                                             |
+| [PHASE_1_HANDOFF.md](PHASE_1_HANDOFF.md)         | Phase 1 items that are still open (judgment-call review, Docker verification)                     |
+
+---
+
+## 1. Where the work stands
+
+| Step | Content                                                   | State                                    |
+| ---- | --------------------------------------------------------- | ---------------------------------------- |
+| 1    | Migration 004 and the queries that must keep working      | Done 2026-12-01, committed as `2c4702a`  |
+| 2    | API foundations, node catalog, stateless validation       | Done 2026-12-02, committed as `e4503e1`  |
+| 3    | Workflows and drafts                                      | **Next.** Not started                    |
+| 4    | Validating the saved draft, publishing, versions          | Not started                              |
+| 5    | Starting runs (manual start, test run, rerun)             | Not started                              |
+| 6    | Run inspection                                            | Not started                              |
+| 7    | Cancellation                                              | Not started                              |
+| 8    | `curl` proof and documentation                            | Not started                              |
+
+Test numbers, measured at the step 2 check-in on the tree that became `e4503e1` and not re-run since:
+
+- `pnpm test` with `TEST_DATABASE_URL`: 870 of 870 pass.
+- `pnpm test` without it: 796 pass, 74 database tests are skipped.
+- `pnpm typecheck`: clean.
+
+Routes that exist today: `POST /auth/login`, `POST /auth/logout`, `GET /auth/me`, `GET /health`, `GET /api/node-types`, `POST /api/workflows/validate`. Every other route in the endpoint list is still to be built.
+
+---
+
+## 2. Rules the work is done under
+
+These come from the plan and from the way the first two steps were run. They apply to the remaining steps unchanged.
+
+- **Decisions before code.** A1–A11, P1–P6, and the three cancellation readings were approved on 2026-12-01. Anything a step needs that they do not settle is raised and approved before it is coded. The points already known are collected per step in [section 5](#5-the-remaining-steps) under "To decide".
+- **Decided on 2026-12-02: no maximum number of nodes.** The 1 MB body limit is the only limit on the size of a definition. Do not add a node count check.
+- **Test first.** The failing tests are written before the code. Features are built completely; no stubs.
+- **One step at a time, with a check-in after each.** The check-in reports what was built and why, the test numbers, every judgment call, and what comes next. The next step starts only after a go-ahead.
+- **Each finished step gets a "Done <date>" note** under its heading in [PHASE_2_PLAN.md](PHASE_2_PLAN.md), listing where the result differs from the plan.
+- **Commits are made by Anaïs, not by the implementer.** Nothing is staged, unstaged, or committed on their behalf. Run `git status` and `git log` before saying anything about commit state, because commits and doc edits (including Prettier on save) happen in parallel. Re-read a file before editing it.
+- **All documentation goes in `docs/`.**
+- **The Docker stack is not touched.** The containers `tinyflow-api-1`, `tinyflow-worker-1`, and `tinyflow-postgres-1` (currently stopped) hold old images and a database without migrations 003 and 004. `TEST_DATABASE_URL` must never point at that database. Tests use a throwaway container that is stopped after each step.
+
+---
+
+## 3. How to run things
+
+From the repository root:
+
+```bash
+pnpm typecheck
+pnpm test                                   # database tests are skipped
+
+# with database tests, against a throwaway PostgreSQL:
+docker run -d --rm --name tinyflow-test-pg -e POSTGRES_PASSWORD=test -p 55432:5432 postgres:16-alpine
+docker exec tinyflow-test-pg pg_isready -U postgres      # repeat until it answers
+TEST_DATABASE_URL=postgres://postgres:test@localhost:55432/postgres CI=1 pnpm test
+docker stop tinyflow-test-pg
+```
+
+Things that cost time in steps 1 and 2:
+
+- `pnpm exec vitest` and `pnpm exec tsc` fail in this repository. For one package, run its binary directly: `cd <package> && CI=1 ./node_modules/.bin/vitest run`. For the type check of everything, `./node_modules/.bin/tsc -b` at the root.
+- `pnpm build` fails at `apps/web`. That is unrelated to Phase 2.
+- Do not pipe a test run straight into `grep` or `tail`. A run that hangs then shows nothing at all. Write the output to a file with a time limit, and read the file: `(CI=1 timeout 120 ./node_modules/.bin/vitest run > /tmp/run.log 2>&1; echo "exit $?" >> /tmp/run.log)`.
+- Each test file that needs PostgreSQL calls `createTestDatabase(url)` from `@tinyflow/database/testing`. It creates a schema of its own, so files run in parallel against one server, and `destroy()` drops it.
+- New files follow `.prettierrc` (tabs, double quotes, width 140). `apps/api/src/main.ts`, `auth.ts`, `auth.test.ts`, and parts of `packages/database` and `packages/engine` still use two spaces and single quotes; keep a file's style when only a few lines change.
+
+---
+
+## 4. What steps 3 to 8 build on
+
+| File                                   | What it provides                                                                                                                                                                                                 |
+| -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `apps/api/src/main.ts`                 | `createApp({ db, sessions, registry, secureCookies })`. Under `/api`: session check, then content-type check, then JSON parsing (1 MB), then the routers. Ends with the JSON `404` and the error handler.        |
+| `apps/api/src/errors.ts`               | `ApiError(status, code, message, details?)`, `sendError`, `errorHandler`. Anything that is not an `ApiError` or a body-parser error is logged and answered with `500 INTERNAL_ERROR`.                           |
+| `apps/api/src/http.ts`                 | `parseBody(schema, body)` (the only place a Zod error becomes a `400`), `uuidParam` for `router.param` (a non-UUID is a `404`), `asyncHandler` (needed for every async handler in Express 4), `notFound`.        |
+| `apps/api/src/workflows.ts`            | `createWorkflowsRouter({ registry })` with `POST /workflows/validate`. The workflow routes of steps 3 to 5 go here.                                                                                              |
+| `apps/api/src/nodeTypes.ts`            | The node catalog. Complete.                                                                                                                                                                                      |
+| `apps/api/src/test-helpers.ts`         | `makeTestApp()` (real registry, one signed-in user, a database that returns no rows), and the builders `id(n)`, `node`, `edge`, `definition`. Only for routes that never reach the database.                     |
+| `packages/schemas/src/api.ts`          | `ApiErrorCodeSchema` (eight codes; it types `ApiError.code`, so a new code must be added here first), the error response, the validate and catalog schemas. Request schemas are `.strict()`.                     |
+| `packages/database/src/queries.ts`     | `DatabaseClient`: `query`, `transaction`, and the queue methods (`createRun`, `claimJob`, `beginAttempt`, `loadStepContext`, `completeStep`, `failStep`). Nothing reads or writes workflows yet.                 |
+| `packages/database/src/testing.ts`     | `createTestDatabase`, `seedWorkflowVersion` (user, workflow, draft, version 1; the definition is stored as given, without validation), `expireLease`.                                                            |
+| `packages/database/migrations/004_http_api.sql` | Everything Phase 2 needs from the schema is already there: `workflow_drafts.revision`, `workflows.archived_at`, `draft_snapshots`, `runs.workflow_id`, `runs.draft_snapshot_id`, `runs.rerun_of_run_id`, and the two list indexes. No further migration is planned. |
+| `packages/engine` (`validateWorkflow`, `findJsonProblem`, `LIMITS`) | The structural validator, and the check that a value can be stored as JSONB within a size limit.                                                                                    |
+
+The judgment calls made in steps 1 and 2 are listed in the "Done" notes of the plan. They are part of the Phase 2 review and are not repeated here.
+
+---
+
+## 5. The remaining steps
+
+The scope of each step is in [PHASE_2_PLAN.md §3](PHASE_2_PLAN.md#3-steps) and is not copied here. What follows is what the plan does not say: facts found in the code while preparing, traps, and the points that still need a decision.
+
+### Step 3 — Workflows and drafts
+
+Found while preparing:
+
+- **`createApp` gains `store` (the `DatabaseClient`).** Four call sites change: the CLI entry in `main.ts`, `makeApp` in `auth.test.ts`, `makeTestApp` in `test-helpers.ts`, and one test in `nodeTypes.test.ts` ("follows the registry it was given").
+- **A database-backed test app is needed** next to `makeTestApp`: a real `DatabaseClient` from `createTestDatabase`, and at least two users inserted into `users` (`workflows.owner_id` references it), each with a session the fake session store accepts. Two users are what make "another user's workflow is answered exactly like a missing one" testable on every route.
+- **New error codes:** `DRAFT_CONFLICT` and `WORKFLOW_ARCHIVED`, added to `ApiErrorCodeSchema`.
+- **Nothing maintains `updated_at`.** `workflows.updated_at` and `workflow_drafts.updated_at` have a default and no trigger; a rename and a save must set them. Both columns are nullable.
+- **The empty draft** is `{ schemaVersion: 1, id: <workflow id>, version: 0, nodes: [], edges: [] }`, the same document migration 004 writes for a workflow without a draft.
+- **A definition can pass the shape check and still be refused by PostgreSQL.** `config` is `z.record(z.unknown())`, so a string inside it may contain a NUL character or an unpaired surrogate. JSONB stores neither (see [section 6](#6-what-postgresql-refuses)), and the route would answer `500`. `findJsonProblem` from `packages/engine` detects both and is what node outputs are already checked with. The workflow name has the same problem with a NUL character.
+- **`revision` in a request body needs an upper bound** (it is an `INTEGER` column). Without one, a value above 2,147,483,647 reaches PostgreSQL and comes back as a `500`.
+- **A query string needs its own parser.** `parseBody` says "Request body is not valid". `?limit=`, `?cursor=`, and `?archived=` in this step and the filters of step 6 need the same treatment with their own message.
+- **The cursor.** `pg` returns a `timestamptz` as a `Date` and drops the microseconds, so the cursor must be built from `created_at::text` selected in SQL, together with the ID. The decoded cursor comes from the client: check both parts before they reach a query, or a made-up cursor is a `500`. The page query is `WHERE (created_at, id) < ($1::timestamptz, $2::uuid) ORDER BY created_at DESC, id DESC`, which is the order of `idx_workflows_owner_created`.
+- **Telling the three refusals of a save apart.** `UPDATE … WHERE revision = $given` returns no row for a workflow that does not exist, one that is archived, and a stale revision alike. The method has to report which, without a window between the update and the follow-up read in which the answer can change. Two concurrent saves of the same revision need no extra lock: the second update waits for the first, re-checks its condition, and matches nothing.
+- **JSONB does not keep a document byte for byte.** Keys come back sorted and a repeated key keeps its last value. Tests compare definitions with `toEqual`, never as strings.
+- **Route order.** `POST /workflows/validate` is registered before any `/workflows/:id` route and must stay so.
+
+To decide (not covered by the approved decisions):
+
+| Question                                                                 | Suggestion                                                                                                      |
+| ------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------- |
+| Status for a draft save whose `definition.id` differs from the URL       | `400 VALIDATION_FAILED` with the path `["definition", "id"]`. The plan says "refuses" without a status.         |
+| Status for a definition or name PostgreSQL cannot store (NUL, surrogate) | `400 VALIDATION_FAILED`, with the location `findJsonProblem` reports.                                           |
+| What is stored for `definition.version` in a draft                       | Always `0`. The design says the field is ignored in a draft and set when publishing.                            |
+| A malformed `cursor` or `limit`                                          | `400 VALIDATION_FAILED`. A `limit` above 200 is refused rather than silently lowered.                           |
+| `PATCH` with an empty body                                               | `400`: there is nothing to change.                                                                              |
+| Renaming an archived workflow                                            | Allowed. The design lists runs, saves, and publishes as refused, and restoring must stay possible in any case.  |
+| Whether "last run" in the workflow list counts test runs                 | Yes, with its `mode`, so the list shows what happened last. The alternative is published runs only.             |
+| Shape of `details` in a `409 DRAFT_CONFLICT`                             | `[{ "revision": <current> }]`, because `details` is an array in the error format.                               |
+
+### Step 4 — Validating the saved draft, publishing, versions
+
+- New error code: `WORKFLOW_INVALID` (`422`, with the validator's errors in `details`).
+- `publishDraft` receives the validator as a function, so `packages/database` keeps not depending on `packages/engine`. It may use `@tinyflow/schemas`, which it already depends on.
+- Publish, cancel, and logout are sent without a body and then need no content type; `req.body` is `{}` in that case.
+- `:version` in the path must be checked as a positive integer within the `INTEGER` range before it reaches a query, and anything else answered with `404`, as `uuidParam` does for IDs.
+- A stored draft is not guaranteed to match `WorkflowDefinitionSchema`. Drafts written by the API do. Rows written by `seedWorkflowVersion` in tests, or present before the API existed, may not. By the rule from step 2, a stored document that fails its schema is a `500`, not a `400`; if that is not wanted for the validate and publish routes, it needs a decision.
+- The test "a published version does not change when the draft is saved again" depends on step 3's save.
+
+To decide: the `Location` header of a created version (suggestion: `/api/workflows/:id/versions/:version`).
+
+### Step 5 — Starting runs
+
+- New error codes: `NOT_PUBLISHED`, `TRIGGER_NOT_MANUAL`, `RUN_NOT_FINISHED` (rerun of a run that is still active, P4). `WORKFLOW_ARCHIVED` and `WORKFLOW_INVALID` exist by then.
+- The existing `createRun({ workflowVersionId, triggerNodeId, triggerPayload })` is called by `queries.test.ts` and `worker.integration.test.ts` and keeps its signature. The three new methods share its insert.
+- The trigger node ID is not stored anywhere; the start has to find the trigger node in the definition it is about to run.
+- **The payload must be typed `z.unknown()` in the request schema.** Zod drops a `__proto__` key inside `z.record`, and the refusal the design asks for would then never be reached. `findJsonProblem(payload, { maxBytes: LIMITS.nodeOutputBytes })` reports that key, NUL characters, and the size.
+- A missing payload is stored as SQL `NULL`; `manualTrigger` then falls back to its `defaultPayload`, and to `{}` after that (`input ?? config.defaultPayload ?? {}`).
+- `Idempotency-Key`: `trigger_deliveries` has `UNIQUE (workflow_id, source, delivery_id)` and `delivery_id VARCHAR(255)`. With `source = 'api'`, an insert with `ON CONFLICT DO NOTHING` inside the run's transaction makes the second of two concurrent starts wait for the first and then find its run.
+- **"One test per start route runs a real worker to the end" needs `WorkflowWorker` in an API test.** `apps/api` does not depend on `apps/worker` today, and `@tinyflow/worker` declares no exports. Either direction adds a dependency between the two apps and changes `pnpm-lock.yaml`.
+
+To decide:
+
+| Question                                               | Suggestion                                                                                                             |
+| ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
+| Where the tests with a real worker live                | In `apps/api`, with `@tinyflow/worker` as a dev dependency and an export for `WorkflowWorker`.                         |
+| Status for a payload that is refused                   | `413 PAYLOAD_TOO_LARGE` for size, `400 VALIDATION_FAILED` for everything else.                                         |
+| Status for an `Idempotency-Key` longer than 255 characters | `400 VALIDATION_FAILED`.                                                                                           |
+
+### Step 6 — Run inspection
+
+- `mode` is `test` when `draft_snapshot_id` is set, otherwise the run is one of a published version. The version number comes from a join and is `null` for a test run.
+- The pagination helper and the query-string parser from step 3 are reused. The run list of an owner joins `runs` to `workflows`; `idx_runs_workflow_created` serves the list of one workflow.
+- `outputs` (P3) has one entry per End step that succeeded. `nodeName` comes from the definition the run executed (version or snapshot), where `name` is optional.
+- `stepId` in the path is `step_executions.id`, a UUID. `step_executions.node_id` is a `VARCHAR`.
+- Errors are sanitized by the worker before they are stored (`sanitizeErrorMessage` in `apps/worker/src/worker.ts`), and `step_attempts.error` is cut at 1,000 characters.
+
+To decide: which step is "the step that failed" when more than one is `failed_terminal`. `settleUnfinishedSteps` closes steps that were abandoned or waiting for a retry as `failed_terminal` when a run ends, so a failed run can hold several. Suggestion: the one whose last attempt finished first, which is the failure that ended the run.
+
+### Step 7 — Cancellation
+
+This is the only step that changes the Phase 1 state machine. The three readings from [PHASE_2_PLAN.md §2.2](PHASE_2_PLAN.md#22-new-choices-the-design-does-not-settle) were approved and **are to be repeated at this step's check-in before coding**:
+
+1. A job that is claimed but whose attempt has not begun: `beginAttempt` refuses, the step becomes `skipped`, the run `canceled`.
+2. A step waiting for a retry: its job is removed and the step becomes `failed_terminal`.
+3. A step in flight that fails after the cancel: the step records its real error as `failed_terminal`; the run becomes `canceled`, not `failed`.
+
+What the code does today, in `packages/database/src/queries.ts`:
+
+- New error code: `RUN_FINISHED`.
+- `lockRun` selects only `id` and `status`. It has to return `cancellation_requested_at` as well.
+- `settleUnfinishedSteps` already removes the jobs nobody holds, turns `pending` steps into `skipped` and steps that ran without succeeding into `failed_terminal`, and leaves a job with a live lease alone. That is what readings 1 and 2 ask for, so `cancelRun` can call it.
+- `beginAttempt` returns `null` and removes the job when the run is finished, and the worker already drops the job in that case (`if (!attempt) return`). A run with a cancellation requested is not finished yet, so the check has to cover it too.
+- `completeStep` stops after recording the result when the run is not `running`. `failStep` decides between retry and terminal with `isFinished(run.status)`. Both need the cancellation case.
+- The lock order stays run, then job.
+
+To decide: with two branches in flight when the cancel arrives, whether the run becomes `canceled` when the first of them finishes or when the last one does. Suggestion: when the last one does, so that a `canceled` run never has a step still executing.
+
+### Step 8 — Proof and documentation
+
+As in the plan. Two additions:
+
+- This file is replaced by the end-of-phase handoff (what to review, every judgment call, starting points for Phase 3).
+- Rebuilding the Docker stack stays a reviewer action. It needs migrations 003 and 004, and the Phase 1 Docker verification is still open ([PHASE_1_HANDOFF.md](PHASE_1_HANDOFF.md#1-verify-the-docker-stack-the-one-open-success-criterion)).
+
+---
+
+## 6. What PostgreSQL refuses
+
+Checked on 2026-12-02 against `postgres:16-alpine` through `pg`. Each of these reaches the central error handler as a `500` unless the route checks the value first.
+
+| Value sent to a query                                  | Result                                                         |
+| ------------------------------------------------------ | -------------------------------------------------------------- |
+| A string with a NUL character, inside a JSONB document | Error `22P05`, unsupported Unicode escape sequence             |
+| A string with an unpaired surrogate, inside JSONB      | Error `22P02`, invalid input syntax for type json              |
+| A string with a NUL character, as `VARCHAR`            | Error `22021`, invalid byte sequence for encoding UTF8         |
+| `2147483648` as `INTEGER`                              | Error `22003`, out of range                                    |
+| `wf-1` as `UUID`                                       | Error `22P02`, invalid input syntax for type uuid              |
+
+Also observed: `now()` comes back from `pg` as `2026-12-03T03:25:28.463Z`, while `now()::text` is `2026-12-03 03:25:28.463401+00`. The three digits that are lost are why a cursor built from a `Date` skips or repeats rows.
+
+Not probed, from the PostgreSQL documentation: inserting a name longer than 255 characters into `workflows.name` (`VARCHAR(255)`) is an error, not a truncation. The plan already limits names to 255 characters after trimming.
+
+---
+
+## 7. Still open from Phase 1
+
+Not blocking, unchanged since [PHASE_1_HANDOFF.md](PHASE_1_HANDOFF.md):
+
+- The review of the Phase 1 judgment calls ([PHASE_1_NODE_HARDENING.md §4](PHASE_1_NODE_HARDENING.md#4-implementation-notes)).
+- The Docker verification.
