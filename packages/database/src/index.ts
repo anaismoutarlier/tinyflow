@@ -13,7 +13,17 @@ export {
   type CreateRunParams,
   type CompleteStepParams,
   type FailStepParams,
-  type StepContext
+  type StepContext,
+  type WorkflowRecord,
+  type CreateWorkflowParams,
+  type UpdateWorkflowParams,
+  type PageCursor,
+  type ListWorkflowsParams,
+  type WorkflowListEntry,
+  type WorkflowPage,
+  type DraftRecord,
+  type SaveDraftParams,
+  type SaveDraftResult
 } from './queries.js';
 export { runMigrations, listMigrationFiles, defaultMigrationsDir, type MigrationResult } from './migrator.js';
 

@@ -54,7 +54,7 @@ function makeApp(options: { secureCookies?: boolean } = {}) {
   const sessions = createFakeSessions();
   const db = createFakeDb([{ id: 'user-1', username: 'admin', password_hash: adminHash }]);
   const registry = registerBuiltinNodes(new NodeRegistry());
-  const app = createApp({ db, sessions, registry, secureCookies: options.secureCookies ?? false });
+  const app = createApp({ db, store: {} as never, sessions, registry, secureCookies: options.secureCookies ?? false });
   return { app, sessions };
 }
 

@@ -48,18 +48,22 @@ export async function createTestDatabase(connectionString: string, options: Test
 	};
 }
 
+/** Inserts a user that owns things in a test and returns its id. Nobody can log in as it. */
+export async function seedUser(pool: Pool): Promise<string> {
+	const user = await pool.query<{ id: string }>("INSERT INTO users (username, password_hash) VALUES ($1, 'not-a-real-hash') RETURNING id", [
+		`test-${randomBytes(6).toString("hex")}`,
+	]);
+	return user.rows[0].id;
+}
+
 /**
  * Inserts the rows a run hangs off (user, workflow with its draft, published
  * version) and returns the workflow version id. The definition is stored as
  * given, as both the draft and version 1; it is not validated here.
  */
 export async function seedWorkflowVersion(pool: Pool, definition: unknown): Promise<string> {
-	const user = await pool.query<{ id: string }>("INSERT INTO users (username, password_hash) VALUES ($1, 'not-a-real-hash') RETURNING id", [
-		`test-${randomBytes(6).toString("hex")}`,
-	]);
-	const workflow = await pool.query<{ id: string }>("INSERT INTO workflows (owner_id, name) VALUES ($1, 'test workflow') RETURNING id", [
-		user.rows[0].id,
-	]);
+	const userId = await seedUser(pool);
+	const workflow = await pool.query<{ id: string }>("INSERT INTO workflows (owner_id, name) VALUES ($1, 'test workflow') RETURNING id", [userId]);
 	await pool.query("INSERT INTO workflow_drafts (workflow_id, definition_json) VALUES ($1, $2::jsonb)", [workflow.rows[0].id, JSON.stringify(definition)]);
 	const version = await pool.query<{ id: string }>(
 		"INSERT INTO workflow_versions (workflow_id, version, definition_json) VALUES ($1, 1, $2::jsonb) RETURNING id",

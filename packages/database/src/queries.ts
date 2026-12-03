@@ -59,6 +59,105 @@ export interface StepContext {
 	outputs: Array<{ nodeId: string; output: unknown }>;
 }
 
+/** A workflow without its definition. */
+export interface WorkflowRecord {
+	id: string;
+	name: string;
+	createdAt: Date;
+	/** Last change of the name or the archive state. Saving the draft does not count. */
+	updatedAt: Date;
+	archivedAt: Date | null;
+	/** Number of the latest published version; null for a workflow that was never published. */
+	latestVersion: number | null;
+	draftRevision: number;
+}
+
+export interface CreateWorkflowParams {
+	name: string;
+	/** Stored as the first draft, under the new workflow's id. Default: a definition without nodes. */
+	definition?: Record<string, unknown>;
+}
+
+export interface UpdateWorkflowParams {
+	name?: string;
+	/** true archives the workflow, false restores it. */
+	archived?: boolean;
+}
+
+/**
+ * Where a page of a list ended: the sort key of its last row. `createdAt` is
+ * text (`2026-12-03T03:25:28.463401Z`) because a Date holds milliseconds and
+ * the column holds microseconds; a cursor that lost them would skip or repeat rows.
+ */
+export interface PageCursor {
+	createdAt: string;
+	id: string;
+}
+
+export interface ListWorkflowsParams {
+	/** true lists the archived workflows, false the others. */
+	archived: boolean;
+	limit: number;
+	/** The `next` of the page before. Omit for the first page. */
+	after?: PageCursor;
+}
+
+export interface WorkflowListEntry {
+	id: string;
+	name: string;
+	createdAt: Date;
+	archivedAt: Date | null;
+	latestVersion: number | null;
+	draftUpdatedAt: Date;
+	/** The run created last, test runs included. */
+	lastRun: { id: string; status: Run["status"]; mode: "published" | "test"; createdAt: Date } | null;
+}
+
+export interface WorkflowPage {
+	/** Newest first. */
+	workflows: WorkflowListEntry[];
+	/** null on the last page. */
+	next: PageCursor | null;
+}
+
+export interface DraftRecord {
+	/** As stored. Written through `createWorkflow` or `saveDraft` it carries the workflow's id and version 0. */
+	definition: unknown;
+	revision: number;
+	updatedAt: Date;
+}
+
+export interface SaveDraftParams {
+	definition: Record<string, unknown>;
+	/** The revision the definition was edited from. */
+	revision: number;
+}
+
+export type SaveDraftResult =
+	| { status: "saved"; revision: number; updatedAt: Date }
+	/** No such workflow, or it belongs to someone else. */
+	| { status: "not_found" }
+	| { status: "archived" }
+	/** The draft is not at the revision the save was based on. */
+	| { status: "conflict"; currentRevision: number };
+
+/** The columns of a WorkflowRecord, for a query that has the workflow as `w` and its draft as `d`. */
+const WORKFLOW_RECORD_COLUMNS = `
+	w.id, w.name, w.created_at, COALESCE(w.updated_at, w.created_at) AS updated_at, w.archived_at,
+	d.revision AS draft_revision,
+	(SELECT MAX(v.version) FROM workflow_versions v WHERE v.workflow_id = w.id) AS latest_version
+`;
+
+interface WorkflowRecordRow {
+	id: string;
+	name: string;
+	created_at: Date;
+	updated_at: Date;
+	archived_at: Date | null;
+	draft_revision: number;
+	latest_version: number | null;
+}
+
 /**
  * A worker tried to write on behalf of a job it no longer holds: its lease
  * expired and another worker claimed the job, or the job is already finished.
@@ -386,6 +485,223 @@ export class DatabaseClient {
 		});
 	}
 
+	// --- Workflows and drafts ---
+	//
+	// A workflow belongs to one user. Every method below takes that user's id
+	// first and treats a workflow of someone else as one that does not exist.
+	// There is no unscoped variant.
+	//
+	// A stored draft always carries its workflow's id and version 0. Both are
+	// written here, in SQL, whatever the definition that was handed in says.
+
+	/** Creates a workflow and its draft (revision 1). One statement, so there is never one without the other. */
+	async createWorkflow(ownerId: string, params: CreateWorkflowParams): Promise<WorkflowRecord> {
+		const definition = params.definition ?? { schemaVersion: 1, nodes: [], edges: [] };
+
+		const result = await this.pool.query<WorkflowRecordRow>(
+			`
+			WITH w AS (
+				INSERT INTO workflows (owner_id, name) VALUES ($1, $2)
+				RETURNING *
+			), d AS (
+				INSERT INTO workflow_drafts (workflow_id, definition_json)
+				SELECT w.id, $3::jsonb || jsonb_build_object('id', w.id, 'version', 0) FROM w
+				RETURNING revision
+			)
+			SELECT ${WORKFLOW_RECORD_COLUMNS}
+			FROM w, d
+			`,
+			[ownerId, params.name, toJson(definition)],
+		);
+
+		return toWorkflowRecord(result.rows[0]);
+	}
+
+	/**
+	 * One page of a user's workflows, newest first, either the archived ones or
+	 * the others.
+	 *
+	 * Paged by keyset on (created_at, id), the order of
+	 * idx_workflows_owner_created: the next page starts after the last row of
+	 * this one, so a workflow created in the meantime neither repeats a row nor
+	 * hides one.
+	 */
+	async listWorkflows(ownerId: string, params: ListWorkflowsParams): Promise<WorkflowPage> {
+		if (!Number.isInteger(params.limit) || params.limit < 1) {
+			throw new RangeError(`limit must be a positive integer, got ${params.limit}`);
+		}
+
+		// One row more than asked for tells whether there is a next page.
+		const values: unknown[] = [ownerId, params.archived, params.limit + 1];
+		let afterCursor = "";
+		if (params.after) {
+			values.push(params.after.createdAt, params.after.id);
+			afterCursor = "AND (created_at, id) < ($4::timestamptz, $5::uuid)";
+		}
+
+		const result = await this.pool.query<{
+			id: string;
+			name: string;
+			created_at: Date;
+			cursor_created_at: string;
+			archived_at: Date | null;
+			latest_version: number | null;
+			draft_updated_at: Date;
+			last_run_id: string | null;
+			last_run_status: Run["status"];
+			last_run_is_test: boolean;
+			last_run_created_at: Date;
+		}>(
+			`
+			SELECT w.id, w.name, w.created_at, w.archived_at,
+				to_char(w.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_created_at,
+				(SELECT MAX(v.version) FROM workflow_versions v WHERE v.workflow_id = w.id) AS latest_version,
+				COALESCE(d.updated_at, w.created_at) AS draft_updated_at,
+				r.id AS last_run_id, r.status AS last_run_status, r.created_at AS last_run_created_at,
+				r.draft_snapshot_id IS NOT NULL AS last_run_is_test
+			FROM (
+				SELECT id, name, created_at, archived_at
+				FROM workflows
+				WHERE owner_id = $1 AND (archived_at IS NOT NULL) = $2 ${afterCursor}
+				ORDER BY created_at DESC, id DESC
+				LIMIT $3
+			) w
+			JOIN workflow_drafts d ON d.workflow_id = w.id
+			LEFT JOIN LATERAL (
+				SELECT id, status, created_at, draft_snapshot_id
+				FROM runs
+				WHERE workflow_id = w.id
+				ORDER BY created_at DESC, id DESC
+				LIMIT 1
+			) r ON true
+			ORDER BY w.created_at DESC, w.id DESC
+			`,
+			values,
+		);
+
+		const rows = result.rows.slice(0, params.limit);
+		const last = rows[rows.length - 1];
+
+		return {
+			workflows: rows.map((row) => ({
+				id: row.id,
+				name: row.name,
+				createdAt: row.created_at,
+				archivedAt: row.archived_at,
+				latestVersion: row.latest_version,
+				draftUpdatedAt: row.draft_updated_at,
+				lastRun:
+					row.last_run_id === null
+						? null
+						: { id: row.last_run_id, status: row.last_run_status, mode: row.last_run_is_test ? "test" : "published", createdAt: row.last_run_created_at },
+			})),
+			next: result.rows.length > params.limit ? { createdAt: last.cursor_created_at, id: last.id } : null,
+		};
+	}
+
+	async getWorkflow(ownerId: string, workflowId: string): Promise<WorkflowRecord | null> {
+		const result = await this.pool.query<WorkflowRecordRow>(
+			`
+			SELECT ${WORKFLOW_RECORD_COLUMNS}
+			FROM workflows w
+			JOIN workflow_drafts d ON d.workflow_id = w.id
+			WHERE w.id = $2 AND w.owner_id = $1
+			`,
+			[ownerId, workflowId],
+		);
+
+		return result.rows[0] ? toWorkflowRecord(result.rows[0]) : null;
+	}
+
+	/**
+	 * Renames a workflow, archives it, or restores it. What is not given stays
+	 * as it is. Archiving a workflow that is archived keeps the time it was
+	 * first archived. Returns null if the user has no such workflow.
+	 */
+	async updateWorkflow(ownerId: string, workflowId: string, params: UpdateWorkflowParams): Promise<WorkflowRecord | null> {
+		const result = await this.pool.query<WorkflowRecordRow>(
+			`
+			WITH w AS (
+				UPDATE workflows
+				SET name = COALESCE($3, name),
+					archived_at = CASE
+						WHEN $4::boolean IS NULL THEN archived_at
+						WHEN $4::boolean THEN COALESCE(archived_at, NOW())
+					END,
+					updated_at = NOW()
+				WHERE id = $2 AND owner_id = $1
+				RETURNING *
+			)
+			SELECT ${WORKFLOW_RECORD_COLUMNS}
+			FROM w
+			JOIN workflow_drafts d ON d.workflow_id = w.id
+			`,
+			[ownerId, workflowId, params.name ?? null, params.archived ?? null],
+		);
+
+		return result.rows[0] ? toWorkflowRecord(result.rows[0]) : null;
+	}
+
+	/** The draft of a workflow, archived or not. Returns null if the user has no such workflow. */
+	async getDraft(ownerId: string, workflowId: string): Promise<DraftRecord | null> {
+		const result = await this.pool.query<{ definition_json: unknown; revision: number; updated_at: Date }>(
+			`
+			SELECT d.definition_json, d.revision, COALESCE(d.updated_at, w.created_at) AS updated_at
+			FROM workflow_drafts d
+			JOIN workflows w ON w.id = d.workflow_id
+			WHERE w.id = $2 AND w.owner_id = $1
+			`,
+			[ownerId, workflowId],
+		);
+
+		const row = result.rows[0];
+		return row ? { definition: row.definition_json, revision: row.revision, updatedAt: row.updated_at } : null;
+	}
+
+	/**
+	 * Replaces the draft, provided it is still at the revision the caller
+	 * edited. Nothing is written otherwise, and the result says why.
+	 *
+	 * Two saves based on the same revision cannot both win: the second update
+	 * waits for the first, then finds the revision changed and matches no row.
+	 * The lock on the workflow row is shared, so saves do not wait for each
+	 * other there; it makes an archive wait until the save is through, and a
+	 * save wait for an archive that is in progress. The workflow's own
+	 * updated_at is not touched: that would need the row exclusively.
+	 */
+	async saveDraft(ownerId: string, workflowId: string, params: SaveDraftParams): Promise<SaveDraftResult> {
+		return this.transaction(async (client) => {
+			const workflow = await client.query<{ archived_at: Date | null }>("SELECT archived_at FROM workflows WHERE id = $2 AND owner_id = $1 FOR SHARE", [
+				ownerId,
+				workflowId,
+			]);
+			if (workflow.rows.length === 0) return { status: "not_found" };
+			if (workflow.rows[0].archived_at !== null) return { status: "archived" };
+
+			const saved = await client.query<{ revision: number; updated_at: Date }>(
+				`
+				UPDATE workflow_drafts
+				SET definition_json = $2::jsonb || jsonb_build_object('id', workflow_id, 'version', 0),
+					revision = revision + 1,
+					updated_at = NOW()
+				WHERE workflow_id = $1 AND revision = $3
+				RETURNING revision, updated_at
+				`,
+				[workflowId, toJson(params.definition), params.revision],
+			);
+			if (saved.rows.length > 0) {
+				return { status: "saved", revision: saved.rows[0].revision, updatedAt: saved.rows[0].updated_at };
+			}
+
+			// A new statement, so it sees a save that committed while the update above was waiting for it.
+			const current = await client.query<{ revision: number }>("SELECT revision FROM workflow_drafts WHERE workflow_id = $1", [workflowId]);
+			if (current.rows.length === 0) {
+				throw new Error(`Workflow ${workflowId} has no draft`);
+			}
+			return { status: "conflict", currentRevision: current.rows[0].revision };
+		});
+	}
+
 	async close(): Promise<void> {
 		await this.pool.end();
 	}
@@ -504,6 +820,18 @@ export class DatabaseClient {
 
 function isFinished(runStatus: string): boolean {
 	return runStatus === "succeeded" || runStatus === "failed" || runStatus === "canceled";
+}
+
+function toWorkflowRecord(row: WorkflowRecordRow): WorkflowRecord {
+	return {
+		id: row.id,
+		name: row.name,
+		createdAt: row.created_at,
+		updatedAt: row.updated_at,
+		archivedAt: row.archived_at,
+		latestVersion: row.latest_version,
+		draftRevision: row.draft_revision,
+	};
 }
 
 // Always serialized here and cast to jsonb in the query. Left to the driver, an

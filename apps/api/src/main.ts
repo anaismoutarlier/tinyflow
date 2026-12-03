@@ -3,6 +3,7 @@ import cookieParser from 'cookie-parser';
 import { Pool } from 'pg';
 import { pathToFileURL } from 'node:url';
 import { SessionStore } from '@tinyflow/auth';
+import { DatabaseClient } from '@tinyflow/database';
 import { NodeRegistry } from '@tinyflow/engine';
 import { registerBuiltinNodes } from '@tinyflow/nodes';
 import { createAuthRouter, requireAuth, SessionLike } from './auth.js';
@@ -13,6 +14,8 @@ import { createWorkflowsRouter } from './workflows.js';
 
 export interface AppOptions {
   db: Pool;
+  /** Workflows, drafts and runs are read and written through this. */
+  store: DatabaseClient;
   sessions: SessionLike;
   /** The node implementations workflows are validated against and the catalog is built from. */
   registry: NodeRegistry;
@@ -27,7 +30,7 @@ const AUTH_BODY_LIMIT_BYTES = 10 * 1024;
  * Handles workflow management, run execution, and inspection.
  * Admin creation happens in the setup wizard (apps/cli), not over HTTP.
  */
-export function createApp({ db, sessions, registry, secureCookies = false }: AppOptions): Express {
+export function createApp({ db, store, sessions, registry, secureCookies = false }: AppOptions): Express {
   const app = express();
 
   app.use(cookieParser());
@@ -45,7 +48,7 @@ export function createApp({ db, sessions, registry, secureCookies = false }: App
   api.use(requireJsonBody);
   api.use(jsonBody());
   api.use(createNodeTypesRouter(registry));
-  api.use(createWorkflowsRouter({ registry }));
+  api.use(createWorkflowsRouter({ registry, store }));
   app.use('/api', api);
 
   app.use('/auth', requireJsonBody, jsonBody(AUTH_BODY_LIMIT_BYTES));
@@ -73,7 +76,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 
   const registry = registerBuiltinNodes(new NodeRegistry());
 
-  const app = createApp({ db, sessions, registry, secureCookies });
+  const app = createApp({ db, store: new DatabaseClient(db), sessions, registry, secureCookies });
   const port = parseInt(process.env.PORT || '3000', 10);
 
   app.listen(port, () => {

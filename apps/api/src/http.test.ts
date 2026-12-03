@@ -4,7 +4,7 @@ import request from "supertest";
 import { z } from "zod";
 import { ApiErrorResponseSchema } from "@tinyflow/schemas";
 import { ApiError, errorHandler } from "./errors.js";
-import { JSON_BODY_LIMIT_BYTES, asyncHandler, notFound, parseBody, uuidParam } from "./http.js";
+import { JSON_BODY_LIMIT_BYTES, assertStorable, asyncHandler, notFound, parseBody, parseQuery, uuidParam } from "./http.js";
 import { SESSION, definition, id, makeTestApp, node } from "./test-helpers.js";
 
 const VALIDATE = "/api/workflows/validate";
@@ -247,6 +247,13 @@ describe("route helpers", () => {
 		router.post("/parse", (req, res) => {
 			res.json(parseBody(z.object({ name: z.string().min(1), tags: z.array(z.string()).optional() }).strict(), req.body));
 		});
+		router.get("/query", (req, res) => {
+			res.json(parseQuery(z.object({ q: z.string().min(2).optional(), page: z.string().optional() }).strict(), req.query));
+		});
+		router.post("/storable", (req, res) => {
+			assertStorable(req.body.value, ["value"]);
+			res.json({ ok: true });
+		});
 		router.get("/stored", () => {
 			// Data of our own that does not match a schema is not the caller's mistake.
 			z.object({ definition: z.string() }).parse({ definition: 42 });
@@ -349,6 +356,68 @@ describe("route helpers", () => {
 
 			expect(res.status).toBe(400);
 			expect(res.body.details).toHaveLength(100);
+		});
+	});
+
+	describe("parseQuery", () => {
+		it("returns the parsed query string", async () => {
+			const res = await request(miniApp()).get("/query?q=abc&page=2");
+
+			expect(res.status).toBe(200);
+			expect(res.body).toEqual({ q: "abc", page: "2" });
+		});
+
+		it("answers a query string of the wrong shape with 400 and says it is the query string", async () => {
+			const res = await request(miniApp()).get("/query?q=a&sort=name");
+
+			expect(res.status).toBe(400);
+			expect(ApiErrorResponseSchema.strict().safeParse(res.body).success).toBe(true);
+			expect(res.body).toMatchObject({ error: "Query string is not valid", code: "VALIDATION_FAILED" });
+			expect(res.body.details).toEqual(
+				expect.arrayContaining([
+					{ path: ["q"], message: expect.any(String) },
+					{ path: [], message: expect.stringContaining("sort") },
+				]),
+			);
+		});
+
+		it.each(["q=ab&q=cd", "q[a]=b", "q[]=ab"])("refuses the parameter in %s, which does not arrive as text", async (query) => {
+			const res = await request(miniApp()).get(`/query?${query}`);
+
+			expect(res.status).toBe(400);
+			expect(res.body.details).toEqual([{ path: ["q"], message: expect.any(String) }]);
+		});
+	});
+
+	describe("assertStorable", () => {
+		const store = (value: unknown) => request(miniApp()).post("/storable").send({ value });
+
+		it.each([
+			["text with an emoji and a line break", "done 🎉\n"],
+			["a nested document", { list: [1, "two", null, { deep: [true] }], empty: {} }],
+			["a number", 12.5],
+			["null", null],
+		])("lets %s through", async (_label, value) => {
+			expect((await store(value)).status).toBe(200);
+		});
+
+		it.each([
+			["a NUL character in a string", "a\u0000b", "$: string contains a NUL character"],
+			["a NUL character deep inside", { nodes: [{ config: { text: "a\u0000b" } }] }, "$.nodes[0].config.text: string contains a NUL character"],
+			["an unpaired surrogate", { items: ["fine", "broken \ud83d"] }, "$.items[1]: string contains an unpaired surrogate"],
+			["a NUL character in a key", { "a\u0000b": 1 }, "$: key"],
+		])("refuses %s with a 400 that says where it is", async (_label, value, message) => {
+			const res = await store(value);
+
+			expect(res.status).toBe(400);
+			expect(res.body).toEqual({ error: "Request body is not valid", code: "VALIDATION_FAILED", details: [{ path: ["value"], message: expect.stringContaining(message) }] });
+		});
+
+		it("refuses a __proto__ key", async () => {
+			const res = await request(miniApp()).post("/storable").set("Content-Type", "application/json").send('{"value":{"config":{"__proto__":{"admin":true}}}}');
+
+			expect(res.status).toBe(400);
+			expect(res.body.details).toEqual([{ path: ["value"], message: '$.config: key "__proto__" is not allowed' }]);
 		});
 	});
 

@@ -55,7 +55,7 @@ describe("GET /api/node-types", () => {
 		const registry = new NodeRegistry();
 		registry.register(builtinNodes[0]);
 		const sessions = { create: async () => ({ token: "t", expiresAt: new Date() }), validate: async () => "user-1", destroy: async () => {} };
-		const app = createApp({ db: {} as never, sessions, registry });
+		const app = createApp({ db: {} as never, store: {} as never, sessions, registry });
 
 		const res = await request(app).get("/api/node-types").set("Cookie", "tinyflow_session=t");
 

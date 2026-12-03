@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { NodeCategorySchema, NodeKindSchema, WorkflowDefinitionSchema } from "./workflow.js";
+import { NodeCategorySchema, NodeKindSchema, RunStatusSchema, WorkflowDefinitionSchema } from "./workflow.js";
 
 // Request and response bodies of the HTTP API (system-design §11). They live
 // here rather than in apps/api so that the web app can parse the same shapes.
@@ -14,6 +14,8 @@ export const ApiErrorCodeSchema = z.enum([
 	"UNAUTHENTICATED", // 401: no session
 	"INVALID_CREDENTIALS", // 401: login refused
 	"NOT_FOUND", // 404: unknown route or resource, or a resource of another user
+	"DRAFT_CONFLICT", // 409: the draft was saved by someone else since the revision the request names
+	"WORKFLOW_ARCHIVED", // 409: the workflow is archived and takes no saves
 	"PAYLOAD_TOO_LARGE", // 413
 	"UNSUPPORTED_MEDIA_TYPE", // 415: a body that is not application/json
 	"INTERNAL_ERROR", // 500
@@ -37,6 +39,108 @@ export const ValidationIssueSchema = z.object({
 });
 
 export type ValidationIssue = z.infer<typeof ValidationIssueSchema>;
+
+// --- Workflows and drafts ---
+
+// Trimmed, then 1 to 255 characters (the column is VARCHAR(255)). Names need not be unique.
+export const WorkflowNameSchema = z.string().trim().min(1, "Name must not be empty").max(255, "Name must be at most 255 characters");
+
+// `workflow_drafts.revision` is an INTEGER; a larger number would be an error in the query.
+const MAX_REVISION = 2_147_483_647;
+
+export const DraftRevisionSchema = z.number().int().min(1).max(MAX_REVISION);
+
+// Without a definition the workflow starts with an empty draft. With one, the
+// server stores a copy under the new workflow's ID: `definition.id` must be a
+// UUID, and its value is not used.
+export const CreateWorkflowRequestSchema = z.object({ name: WorkflowNameSchema, definition: WorkflowDefinitionSchema.optional() }).strict();
+
+export type CreateWorkflowRequest = z.infer<typeof CreateWorkflowRequestSchema>;
+
+export const UpdateWorkflowRequestSchema = z
+	.object({ name: WorkflowNameSchema.optional(), archived: z.boolean().optional() })
+	.strict()
+	.refine((body) => body.name !== undefined || body.archived !== undefined, "Nothing to change: send name, archived, or both");
+
+export type UpdateWorkflowRequest = z.infer<typeof UpdateWorkflowRequestSchema>;
+
+// `revision` is the revision the client loaded and edited. The save is refused if the draft has moved on.
+export const SaveDraftRequestSchema = z.object({ definition: WorkflowDefinitionSchema, revision: DraftRevisionSchema }).strict();
+
+export type SaveDraftRequest = z.infer<typeof SaveDraftRequestSchema>;
+
+// A test run executes a snapshot of the draft; every other run executes a published version.
+export const RunModeSchema = z.enum(["published", "test"]);
+
+export type RunMode = z.infer<typeof RunModeSchema>;
+
+const TimestampSchema = z.string().datetime();
+
+// What `GET /api/workflows/:id` answers, and what create and update return.
+// The definition is not part of it: it can be large and is read through the draft.
+export const WorkflowMetadataSchema = z.object({
+	id: z.string().uuid(),
+	name: z.string(),
+	createdAt: TimestampSchema,
+	// Last change of the name or the archive state. A draft save does not count; see `updatedAt` of the draft.
+	updatedAt: TimestampSchema,
+	archivedAt: TimestampSchema.nullable(),
+	// Number of the latest published version; null for a workflow that was never published.
+	latestVersion: z.number().int().positive().nullable(),
+	draftRevision: DraftRevisionSchema,
+});
+
+export type WorkflowMetadata = z.infer<typeof WorkflowMetadataSchema>;
+
+// One entry of the workflow list.
+export const WorkflowSummarySchema = z.object({
+	id: z.string().uuid(),
+	name: z.string(),
+	createdAt: TimestampSchema,
+	archivedAt: TimestampSchema.nullable(),
+	latestVersion: z.number().int().positive().nullable(),
+	draftUpdatedAt: TimestampSchema,
+	// The run created last, test runs included; null for a workflow that never ran.
+	lastRun: z
+		.object({
+			id: z.string().uuid(),
+			status: RunStatusSchema,
+			mode: RunModeSchema,
+			createdAt: TimestampSchema,
+		})
+		.nullable(),
+});
+
+export type WorkflowSummary = z.infer<typeof WorkflowSummarySchema>;
+
+// Newest first. `nextCursor` goes into `?cursor=` to read the following page; null on the last one.
+export const WorkflowListResponseSchema = z.object({
+	workflows: z.array(WorkflowSummarySchema),
+	nextCursor: z.string().nullable(),
+});
+
+export type WorkflowListResponse = z.infer<typeof WorkflowListResponseSchema>;
+
+export const DraftResponseSchema = z.object({
+	definition: WorkflowDefinitionSchema,
+	revision: DraftRevisionSchema,
+	updatedAt: TimestampSchema,
+});
+
+export type DraftResponse = z.infer<typeof DraftResponseSchema>;
+
+// The revision the draft has now: the one to send with the next save.
+export const SaveDraftResponseSchema = z.object({
+	revision: DraftRevisionSchema,
+	updatedAt: TimestampSchema,
+});
+
+export type SaveDraftResponse = z.infer<typeof SaveDraftResponseSchema>;
+
+// The only entry of `details` in a 409 DRAFT_CONFLICT: the revision the draft has now.
+export const DraftConflictDetailSchema = z.object({ revision: DraftRevisionSchema });
+
+export type DraftConflictDetail = z.infer<typeof DraftConflictDetailSchema>;
 
 // --- Workflow validation ---
 

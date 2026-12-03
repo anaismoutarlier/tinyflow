@@ -311,7 +311,11 @@ The HTTP API is the only way to manage and start workflows. The visual editor, `
 
 Notes:
 
-- **The server owns `id` and `version` inside a definition.** `definition.id` must equal the workflow ID in the URL; on create, the server writes the new ID into the definition, which is what makes import and duplication work. `definition.version` in a draft is ignored and set when publishing.
+- **The server owns `id` and `version` inside a definition.** `definition.id` must equal the workflow ID in the URL (`400 VALIDATION_FAILED` at `["definition", "id"]` otherwise); on create, the server writes the new ID into the definition, which is what makes import and duplication work. `definition.version` in a draft is ignored: a draft is always stored with version `0`, and the number is set when publishing.
+- **Unknown keys inside a definition are dropped, not refused.** The request body itself is strict (an unknown top-level key is a `400`). A key the schema does not know inside the definition, a node, a node's `position`, or an edge is left out of what is stored. A node's `config` is kept as sent.
+- **What PostgreSQL cannot store is a `400 VALIDATION_FAILED`:** a NUL character or an unpaired surrogate in the name or anywhere in the definition, a `__proto__` key, nesting deeper than 64 levels. The issue names the body field, and its message says where inside it the problem is.
+- **Saving.** A conflict carries the current revision as `details: [{ "revision": n }]`. An archived workflow answers `409 WORKFLOW_ARCHIVED` whatever the revision. An archived workflow can still be renamed and restored. A `PATCH` that changes nothing (`{}`) is a `400`.
+- **The list.** `?archived=true` returns only the archived workflows; without it, only the others. The last run includes test runs and is `{ id, status, mode, createdAt }` with `mode` `published` or `test`. A `limit` outside 1 to 200, a `cursor` the API did not hand out, and an unknown query parameter are a `400`.
 - **The draft stays after publishing.** It remains the editable copy. Publishing an unchanged draft creates another version; this is not deduplicated.
 - **The unique key `(workflow_id, version)` is the backstop** for two publishes at the same moment; the row lock is what normally prevents them.
 - **The database package does not depend on the engine.** The publish route passes the validator in, or runs the transaction itself through `DatabaseClient.transaction`.

@@ -1,5 +1,6 @@
 import express, { type NextFunction, type Request, type RequestHandler, type RequestParamHandler, type Response } from "express";
 import { z } from "zod";
+import { findJsonProblem } from "@tinyflow/engine";
 import type { ValidationIssue } from "@tinyflow/schemas";
 import { ApiError } from "./errors.js";
 
@@ -61,8 +62,41 @@ export function parseBody<TSchema extends z.ZodTypeAny>(schema: TSchema, body: u
 		return parsed.data;
 	}
 
-	const details: ValidationIssue[] = parsed.error.issues.slice(0, MAX_REPORTED_ISSUES).map((issue) => ({ path: issue.path, message: issue.message }));
-	throw new ApiError(400, "VALIDATION_FAILED", "Request body is not valid", details);
+	throw new ApiError(400, "VALIDATION_FAILED", "Request body is not valid", reportedIssues(parsed.error));
+}
+
+/**
+ * Parses a query string (`req.query`) with its schema, like `parseBody` does
+ * a body. Every value arrives as text; a parameter given twice or written as
+ * `a[b]=c` arrives as an array or an object and fails a schema that expects text.
+ */
+export function parseQuery<TSchema extends z.ZodTypeAny>(schema: TSchema, query: unknown): z.output<TSchema> {
+	const parsed = schema.safeParse(query);
+	if (parsed.success) {
+		return parsed.data;
+	}
+
+	throw new ApiError(400, "VALIDATION_FAILED", "Query string is not valid", reportedIssues(parsed.error));
+}
+
+function reportedIssues(error: z.ZodError): ValidationIssue[] {
+	return error.issues.slice(0, MAX_REPORTED_ISSUES).map((issue) => ({ path: issue.path, message: issue.message }));
+}
+
+/**
+ * Refuses a part of a request body that PostgreSQL cannot store: a NUL
+ * character or an unpaired surrogate in a string or a key. Without this check
+ * the database refuses the statement and the caller gets a 500.
+ *
+ * `path` is where the value sits in the body. The message says where inside
+ * the value the problem is (`$.nodes[0].config.text: …`).
+ */
+export function assertStorable(value: unknown, path: (string | number)[]): void {
+	// The size is not checked here: the body parser has already limited it.
+	const problem = findJsonProblem(value, { maxBytes: Infinity });
+	if (problem) {
+		throw new ApiError(400, "VALIDATION_FAILED", "Request body is not valid", [{ path, message: problem } satisfies ValidationIssue]);
+	}
 }
 
 /**

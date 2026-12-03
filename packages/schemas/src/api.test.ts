@@ -1,0 +1,154 @@
+import { describe, it, expect } from "vitest";
+import {
+	ApiErrorCodeSchema,
+	CreateWorkflowRequestSchema,
+	DraftResponseSchema,
+	SaveDraftRequestSchema,
+	SaveDraftResponseSchema,
+	UpdateWorkflowRequestSchema,
+	WorkflowListResponseSchema,
+	WorkflowMetadataSchema,
+	WorkflowNameSchema,
+} from "./api.js";
+
+const WORKFLOW_ID = "00000000-0000-4000-8000-000000000900";
+const NODE_ID = "00000000-0000-4000-8000-000000000001";
+
+const empty = { schemaVersion: 1, id: WORKFLOW_ID, version: 0, nodes: [], edges: [] };
+
+/** The paths of the issues a schema reports for a value; empty when the value is accepted. */
+function issuePaths(schema: { safeParse(value: unknown): unknown }, value: unknown): string[] {
+	const parsed = schema.safeParse(value) as { success: boolean; error?: { issues: Array<{ path: Array<string | number> }> } };
+	return parsed.success ? [] : parsed.error!.issues.map((issue) => issue.path.join("."));
+}
+
+describe("ApiErrorCodeSchema", () => {
+	it.each(["DRAFT_CONFLICT", "WORKFLOW_ARCHIVED"])("knows %s", (code) => {
+		expect(ApiErrorCodeSchema.safeParse(code).success).toBe(true);
+	});
+});
+
+describe("WorkflowNameSchema", () => {
+	it("trims the name", () => {
+		expect(WorkflowNameSchema.parse("  Invoices \n")).toBe("Invoices");
+	});
+
+	it.each([
+		["one character", "a"],
+		["255 characters", "n".repeat(255)],
+		["255 characters once trimmed", `  ${"n".repeat(255)}  `],
+	])("accepts %s", (_label, name) => {
+		expect(WorkflowNameSchema.safeParse(name).success).toBe(true);
+	});
+
+	it.each([
+		["an empty name", ""],
+		["a name of spaces only", "   \t "],
+		["256 characters", "n".repeat(256)],
+		["a number", 5],
+		["null", null],
+	])("refuses %s", (_label, name) => {
+		expect(WorkflowNameSchema.safeParse(name).success).toBe(false);
+	});
+});
+
+describe("CreateWorkflowRequestSchema", () => {
+	it("needs only a name", () => {
+		expect(CreateWorkflowRequestSchema.parse({ name: " Invoices " })).toEqual({ name: "Invoices" });
+	});
+
+	it("accepts a definition", () => {
+		expect(CreateWorkflowRequestSchema.parse({ name: "Invoices", definition: empty })).toEqual({ name: "Invoices", definition: empty });
+	});
+
+	it.each([
+		["a missing name", {}, ["name"]],
+		["a definition of the wrong shape", { name: "Invoices", definition: { ...empty, schemaVersion: 2 } }, ["definition.schemaVersion"]],
+		["a definition that is null", { name: "Invoices", definition: null }, ["definition"]],
+		["an unknown key", { name: "Invoices", owner: "someone" }, [""]],
+	])("refuses %s", (_label, body, paths) => {
+		expect(issuePaths(CreateWorkflowRequestSchema, body)).toEqual(paths);
+	});
+});
+
+describe("UpdateWorkflowRequestSchema", () => {
+	it.each([
+		["a name", { name: " Renamed " }, { name: "Renamed" }],
+		["archived", { archived: true }, { archived: true }],
+		["both", { name: "Renamed", archived: false }, { name: "Renamed", archived: false }],
+	])("accepts %s", (_label, body, parsed) => {
+		expect(UpdateWorkflowRequestSchema.parse(body)).toEqual(parsed);
+	});
+
+	it.each([
+		["an empty body: there is nothing to change", {}, [""]],
+		["an empty name", { name: " " }, ["name"]],
+		["archived that is not a boolean", { archived: "true" }, ["archived"]],
+		["archived that is null", { archived: null }, ["archived"]],
+		["an unknown key", { name: "Renamed", ownerId: WORKFLOW_ID }, [""]],
+	])("refuses %s", (_label, body, paths) => {
+		expect(issuePaths(UpdateWorkflowRequestSchema, body)).toEqual(paths);
+	});
+});
+
+describe("SaveDraftRequestSchema", () => {
+	it("accepts a definition and the revision it was based on", () => {
+		expect(SaveDraftRequestSchema.parse({ definition: empty, revision: 1 })).toEqual({ definition: empty, revision: 1 });
+	});
+
+	it("accepts the largest revision the column holds", () => {
+		expect(SaveDraftRequestSchema.safeParse({ definition: empty, revision: 2_147_483_647 }).success).toBe(true);
+	});
+
+	it.each([
+		["a missing revision", { definition: empty }, ["revision"]],
+		["a missing definition", { revision: 1 }, ["definition"]],
+		["revision 0", { definition: empty, revision: 0 }, ["revision"]],
+		["a negative revision", { definition: empty, revision: -1 }, ["revision"]],
+		["a fractional revision", { definition: empty, revision: 1.5 }, ["revision"]],
+		["a revision as a string", { definition: empty, revision: "1" }, ["revision"]],
+		["a revision above the INTEGER range", { definition: empty, revision: 2_147_483_648 }, ["revision"]],
+		["an unknown key", { definition: empty, revision: 1, force: true }, [""]],
+	])("refuses %s", (_label, body, paths) => {
+		expect(issuePaths(SaveDraftRequestSchema, body)).toEqual(paths);
+	});
+
+	// Decision 9 (2026-12-02): the definition schema is not strict.
+	it("drops keys it does not know inside a definition, a node and an edge", () => {
+		const node = { id: NODE_ID, kind: "manualTrigger", config: { keep: { any: "thing" } }, position: { x: 0, y: 0 } };
+		const edge = { id: WORKFLOW_ID, from: { nodeId: NODE_ID, port: "default" }, to: { nodeId: NODE_ID, port: "default" } };
+
+		const parsed = SaveDraftRequestSchema.parse({
+			definition: { ...empty, viewport: { zoom: 2 }, nodes: [{ ...node, selected: true }], edges: [{ ...edge, label: "then" }] },
+			revision: 1,
+		});
+
+		expect(parsed.definition).toEqual({ ...empty, nodes: [node], edges: [edge] });
+	});
+});
+
+describe("response schemas", () => {
+	const at = "2026-12-02T10:00:00.000Z";
+
+	it("WorkflowMetadataSchema describes a workflow that was never published", () => {
+		const workflow = { id: WORKFLOW_ID, name: "Invoices", createdAt: at, updatedAt: at, archivedAt: null, latestVersion: null, draftRevision: 1 };
+
+		expect(WorkflowMetadataSchema.strict().safeParse(workflow).success).toBe(true);
+		expect(WorkflowMetadataSchema.safeParse({ ...workflow, createdAt: "yesterday" }).success).toBe(false);
+	});
+
+	it("WorkflowListResponseSchema describes a page", () => {
+		const summary = { id: WORKFLOW_ID, name: "Invoices", createdAt: at, archivedAt: null, latestVersion: 3, draftUpdatedAt: at, lastRun: null };
+		const lastRun = { id: NODE_ID, status: "succeeded", mode: "test", createdAt: at };
+
+		expect(WorkflowListResponseSchema.strict().safeParse({ workflows: [summary, { ...summary, lastRun }], nextCursor: null }).success).toBe(true);
+		expect(WorkflowListResponseSchema.safeParse({ workflows: [], nextCursor: "b3BhcXVl" }).success).toBe(true);
+		expect(WorkflowListResponseSchema.safeParse({ workflows: [] }).success).toBe(false);
+		expect(WorkflowListResponseSchema.safeParse({ workflows: [{ ...summary, lastRun: { ...lastRun, mode: "dry" } }], nextCursor: null }).success).toBe(false);
+	});
+
+	it("DraftResponseSchema and SaveDraftResponseSchema describe a draft and a save", () => {
+		expect(DraftResponseSchema.strict().safeParse({ definition: empty, revision: 4, updatedAt: at }).success).toBe(true);
+		expect(SaveDraftResponseSchema.strict().safeParse({ revision: 5, updatedAt: at }).success).toBe(true);
+	});
+});

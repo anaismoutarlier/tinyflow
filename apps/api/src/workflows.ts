@@ -1,15 +1,75 @@
-import { Router } from "express";
+import { Router, type Request } from "express";
+import { z } from "zod";
+import type { DatabaseClient, WorkflowListEntry, WorkflowRecord } from "@tinyflow/database";
 import { validateWorkflow, type NodeRegistry } from "@tinyflow/engine";
-import { ValidateWorkflowRequestSchema, type ValidateWorkflowResponse } from "@tinyflow/schemas";
-import { parseBody } from "./http.js";
+import {
+	CreateWorkflowRequestSchema,
+	SaveDraftRequestSchema,
+	UpdateWorkflowRequestSchema,
+	ValidateWorkflowRequestSchema,
+	type DraftConflictDetail,
+	type SaveDraftResponse,
+	type ValidateWorkflowResponse,
+	type ValidationIssue,
+	type WorkflowListResponse,
+	type WorkflowMetadata,
+	type WorkflowSummary,
+} from "@tinyflow/schemas";
+import type { AuthenticatedRequest } from "./auth.js";
+import { ApiError } from "./errors.js";
+import { assertStorable, asyncHandler, parseBody, parseQuery, uuidParam } from "./http.js";
+import { encodeCursor, pageQuery } from "./pagination.js";
 
 export interface WorkflowsRouterOptions {
 	registry: NodeRegistry;
+	store: DatabaseClient;
+}
+
+// `archived=true` lists the archived workflows, `archived=false` (the default) the others.
+const ListWorkflowsQuerySchema = z
+	.object({
+		...pageQuery,
+		archived: z
+			.enum(["true", "false"])
+			.default("false")
+			.transform((text) => text === "true"),
+	})
+	.strict();
+
+const userOf = (req: Request): string => (req as AuthenticatedRequest).userId;
+
+/** A workflow that does not exist and one that belongs to someone else get this same answer. */
+const workflowNotFound = (): ApiError => new ApiError(404, "NOT_FOUND", "Workflow not found");
+
+function toMetadata(workflow: WorkflowRecord): WorkflowMetadata {
+	return {
+		id: workflow.id,
+		name: workflow.name,
+		createdAt: workflow.createdAt.toISOString(),
+		updatedAt: workflow.updatedAt.toISOString(),
+		archivedAt: workflow.archivedAt?.toISOString() ?? null,
+		latestVersion: workflow.latestVersion,
+		draftRevision: workflow.draftRevision,
+	};
+}
+
+function toSummary(workflow: WorkflowListEntry): WorkflowSummary {
+	return {
+		id: workflow.id,
+		name: workflow.name,
+		createdAt: workflow.createdAt.toISOString(),
+		archivedAt: workflow.archivedAt?.toISOString() ?? null,
+		latestVersion: workflow.latestVersion,
+		draftUpdatedAt: workflow.draftUpdatedAt.toISOString(),
+		lastRun: workflow.lastRun && { ...workflow.lastRun, createdAt: workflow.lastRun.createdAt.toISOString() },
+	};
 }
 
 /** Workflow routes (system-design §11.3). */
-export function createWorkflowsRouter({ registry }: WorkflowsRouterOptions): Router {
+export function createWorkflowsRouter({ registry, store }: WorkflowsRouterOptions): Router {
 	const router = Router();
+
+	router.param("id", uuidParam);
 
 	// Validates a definition that is not saved anywhere. A body of the wrong
 	// shape is a 400; structural errors are the answer, so they come with a 200.
@@ -18,6 +78,105 @@ export function createWorkflowsRouter({ registry }: WorkflowsRouterOptions): Rou
 		const result: ValidateWorkflowResponse = validateWorkflow(definition, registry);
 		res.json(result);
 	});
+
+	router.get(
+		"/workflows",
+		asyncHandler(async (req, res) => {
+			const { limit, cursor, archived } = parseQuery(ListWorkflowsQuerySchema, req.query);
+
+			const page = await store.listWorkflows(userOf(req), { archived, limit, after: cursor });
+
+			const body: WorkflowListResponse = { workflows: page.workflows.map(toSummary), nextCursor: page.next && encodeCursor(page.next) };
+			res.json(body);
+		}),
+	);
+
+	// The new workflow gets a draft at once: an empty one, or a copy of the
+	// definition in the body (an import, a duplicate) under the new workflow's id.
+	router.post(
+		"/workflows",
+		asyncHandler(async (req, res) => {
+			const { name, definition } = parseBody(CreateWorkflowRequestSchema, req.body);
+			assertStorable(name, ["name"]);
+			// The definition is checked as it was sent: parsing drops a `__proto__` key
+			// of a config without a word, and a caller should hear that it cannot be kept.
+			if (definition !== undefined) assertStorable(req.body.definition, ["definition"]);
+
+			const workflow = await store.createWorkflow(userOf(req), { name, definition });
+
+			res.status(201).location(`/api/workflows/${workflow.id}`).json(toMetadata(workflow));
+		}),
+	);
+
+	router.get(
+		"/workflows/:id",
+		asyncHandler(async (req, res) => {
+			const workflow = await store.getWorkflow(userOf(req), req.params.id);
+			if (!workflow) throw workflowNotFound();
+
+			res.json(toMetadata(workflow));
+		}),
+	);
+
+	// Renames, archives (`archived: true`) or restores (`archived: false`).
+	// An archived workflow can still be renamed.
+	router.patch(
+		"/workflows/:id",
+		asyncHandler(async (req, res) => {
+			const changes = parseBody(UpdateWorkflowRequestSchema, req.body);
+			if (changes.name !== undefined) assertStorable(changes.name, ["name"]);
+
+			const workflow = await store.updateWorkflow(userOf(req), req.params.id, changes);
+			if (!workflow) throw workflowNotFound();
+
+			res.json(toMetadata(workflow));
+		}),
+	);
+
+	router.get(
+		"/workflows/:id/draft",
+		asyncHandler(async (req, res) => {
+			const draft = await store.getDraft(userOf(req), req.params.id);
+			if (!draft) throw workflowNotFound();
+
+			// The definition goes out as it is stored. It was parsed when it was saved.
+			res.json({ definition: draft.definition, revision: draft.revision, updatedAt: draft.updatedAt.toISOString() });
+		}),
+	);
+
+	// Saves the draft as it is: a graph that is not finished does not have to
+	// pass validation. `revision` is the one the client loaded; if the draft
+	// has moved on since, nothing is saved and the answer names the current one.
+	router.put(
+		"/workflows/:id/draft",
+		asyncHandler(async (req, res) => {
+			const { definition, revision } = parseBody(SaveDraftRequestSchema, req.body);
+			if (definition.id.toLowerCase() !== req.params.id.toLowerCase()) {
+				const issue: ValidationIssue = { path: ["definition", "id"], message: `Definition id must be the id of the workflow it is saved to (${req.params.id})` };
+				throw new ApiError(400, "VALIDATION_FAILED", "Request body is not valid", [issue]);
+			}
+			// As sent, like on create.
+			assertStorable(req.body.definition, ["definition"]);
+
+			const result = await store.saveDraft(userOf(req), req.params.id, { definition, revision });
+
+			switch (result.status) {
+				case "saved": {
+					const body: SaveDraftResponse = { revision: result.revision, updatedAt: result.updatedAt.toISOString() };
+					res.json(body);
+					return;
+				}
+				case "not_found":
+					throw workflowNotFound();
+				case "archived":
+					throw new ApiError(409, "WORKFLOW_ARCHIVED", "Workflow is archived. Restore it to save its draft");
+				case "conflict": {
+					const current: DraftConflictDetail = { revision: result.currentRevision };
+					throw new ApiError(409, "DRAFT_CONFLICT", "Draft has changed since the revision this save is based on", [current]);
+				}
+			}
+		}),
+	);
 
 	return router;
 }

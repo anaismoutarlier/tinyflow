@@ -1,4 +1,5 @@
 import type { Express } from "express";
+import { seedUser, type TestDatabase } from "@tinyflow/database/testing";
 import { NodeRegistry } from "@tinyflow/engine";
 import { registerBuiltinNodes } from "@tinyflow/nodes";
 import type { NodeKind, WorkflowDefinition, WorkflowEdge, WorkflowNode } from "@tinyflow/schemas";
@@ -20,8 +21,8 @@ export interface TestApp {
 
 /**
  * The app as `main.ts` builds it, with the real node registry, one signed-in
- * user, and a database that answers every query with no rows. For routes
- * that never reach the database.
+ * user, and a database that answers every query with no rows. For requests
+ * that are answered before a workflow or a run is looked up.
  */
 export function makeTestApp(): TestApp {
 	const registry = registerBuiltinNodes(new NodeRegistry());
@@ -35,8 +36,51 @@ export function makeTestApp(): TestApp {
 		async destroy() {},
 	};
 	const db = { query: async () => ({ rows: [] }) } as never;
+	// A request that gets as far as the store fails (500), which is what a test using this app should see.
+	const store = {} as never;
 
-	return { app: createApp({ db, sessions, registry }), registry };
+	return { app: createApp({ db, store, sessions, registry }), registry };
+}
+
+export interface TestUser {
+	id: string;
+	/** `Cookie` header of this user's session. */
+	cookie: string;
+}
+
+export interface DatabaseTestApp extends TestApp {
+	alice: TestUser;
+	bob: TestUser;
+}
+
+/**
+ * The app on a real database (decision P1), with two signed-in users, so that
+ * a test can ask for one user's workflow as the other. Each call adds two
+ * users to the test database.
+ */
+export async function makeDatabaseTestApp(t: TestDatabase): Promise<DatabaseTestApp> {
+	const registry = registerBuiltinNodes(new NodeRegistry());
+	const users = new Map<string, string>();
+	const signIn = async (name: string): Promise<TestUser> => {
+		const token = `session-of-${name}`;
+		const userId = await seedUser(t.pool);
+		users.set(token, userId);
+		return { id: userId, cookie: `${SESSION_COOKIE}=${token}` };
+	};
+	const sessions: SessionLike = {
+		async create() {
+			throw new Error("The test app signs its users in itself");
+		},
+		async validate(token) {
+			return users.get(token) ?? null;
+		},
+		async destroy() {},
+	};
+
+	const alice = await signIn("alice");
+	const bob = await signIn("bob");
+
+	return { app: createApp({ db: t.pool, store: t.db, sessions, registry }), registry, alice, bob };
 }
 
 /** A node with the id `id(n)`. The default config is one every built-in node accepts except `set` and `ifElse`. */
