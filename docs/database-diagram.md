@@ -1,0 +1,231 @@
+---
+name: tinyflow-database
+title: TinyFlow — Database Tables and Relations
+---
+
+# TinyFlow Database Diagram
+
+Every table of the PostgreSQL database and every foreign key between them, as the database stands after migrations `001_initial.sql` to `004_http_api.sql` (`packages/database/migrations/`).
+
+> **Keep this file current.** Any change to the database (a new migration, a table, a column, a foreign key, a unique key, a check, an index) updates this diagram and the tables below it in the same piece of work. The line above names the last migration the file reflects.
+
+The meaning of the tables is described in [system-design.md](system-design.md) §7 (data model), §8 (claims, leases, fencing) and §11.6 (what the HTTP API added).
+
+## Diagram
+
+A column is `NOT NULL` unless its comment says "nullable". `PK` is the primary key, `FK` a foreign key, `UK` a unique key on that single column. Unique keys over several columns are in the comments and listed under [Constraints](#constraints).
+
+```mermaid
+erDiagram
+    users {
+        uuid id PK
+        uuid owner_id FK "nullable; the user this account belongs to"
+        varchar(255) username UK
+        varchar(255) password_hash
+        timestamptz created_at "nullable"
+    }
+
+    sessions {
+        uuid id PK
+        uuid owner_id FK
+        uuid user_id FK
+        char(64) token_hash UK "SHA-256 of the cookie token"
+        timestamptz created_at
+        timestamptz expires_at
+        timestamptz last_seen_at "nullable"
+    }
+
+    credentials {
+        uuid id PK
+        uuid owner_id FK
+        varchar(255) provider
+        bytea encrypted_secret
+        timestamptz created_at "nullable"
+    }
+
+    workflows {
+        uuid id PK
+        uuid owner_id FK
+        varchar(255) name
+        timestamptz created_at
+        timestamptz updated_at "nullable"
+        timestamptz archived_at "nullable; set while archived"
+    }
+
+    workflow_drafts {
+        uuid workflow_id PK, FK "one draft per workflow"
+        jsonb definition_json
+        integer revision "starts at 1, +1 on every save"
+        timestamptz updated_at "nullable"
+    }
+
+    workflow_versions {
+        uuid id PK
+        uuid workflow_id FK
+        integer version "unique per workflow"
+        jsonb definition_json "never changed after publishing"
+        timestamptz published_at "nullable"
+    }
+
+    draft_snapshots {
+        uuid id PK
+        uuid workflow_id FK
+        jsonb definition_json "copy of the draft a test run executes"
+        timestamptz created_at
+    }
+
+    runs {
+        uuid id PK
+        uuid workflow_id FK
+        uuid workflow_version_id FK "nullable; set for a published run"
+        uuid draft_snapshot_id FK "nullable; set for a test run"
+        uuid rerun_of_run_id FK "nullable"
+        varchar(50) status "default queued"
+        jsonb trigger_payload_json "nullable"
+        timestamptz created_at
+        timestamptz started_at "nullable"
+        timestamptz finished_at "nullable"
+        timestamptz cancellation_requested_at "nullable"
+    }
+
+    step_executions {
+        uuid id PK
+        uuid run_id FK
+        varchar(255) node_id "unique per run"
+        varchar(50) status "default pending"
+        jsonb input_json "nullable"
+        jsonb output_json "nullable"
+        timestamptz created_at "nullable"
+        timestamptz updated_at "nullable"
+    }
+
+    step_attempts {
+        uuid id PK
+        uuid step_execution_id FK
+        integer attempt_no "unique per step"
+        varchar(50) status "default pending"
+        varchar(1000) error "nullable"
+        varchar(100) error_code "nullable"
+        timestamptz started_at "nullable"
+        timestamptz finished_at "nullable"
+        integer lease_token "nullable; default 0"
+        timestamptz created_at "nullable"
+    }
+
+    jobs {
+        uuid id PK
+        uuid step_execution_id FK, UK "one job per step"
+        timestamptz available_at "nullable; default now"
+        varchar(255) claimed_by "nullable"
+        timestamptz lease_expires_at "nullable"
+        integer lease_token "nullable; default 0"
+        timestamptz created_at "nullable"
+    }
+
+    trigger_deliveries {
+        uuid id PK
+        uuid workflow_id FK
+        varchar(255) source
+        varchar(255) delivery_id "unique per workflow and source"
+        uuid run_id FK "nullable"
+        timestamptz created_at "nullable"
+    }
+
+    schema_migrations {
+        text filename PK
+        timestamptz applied_at
+    }
+
+    users |o--o{ users : "owner_id"
+    users ||--o{ sessions : "user_id, owner_id"
+    users ||--o{ credentials : "owner_id"
+    users ||--o{ workflows : "owner_id"
+
+    workflows ||--o| workflow_drafts : "workflow_id"
+    workflows ||--o{ workflow_versions : "workflow_id"
+    workflows ||--o{ draft_snapshots : "workflow_id"
+    workflows ||--o{ runs : "workflow_id"
+    workflows ||--o{ trigger_deliveries : "workflow_id"
+
+    workflow_versions |o--o{ runs : "workflow_version_id"
+    draft_snapshots |o--o{ runs : "draft_snapshot_id"
+    runs |o--o{ runs : "rerun_of_run_id"
+
+    runs ||--o{ step_executions : "run_id"
+    runs |o--o{ trigger_deliveries : "run_id"
+    step_executions ||--o{ step_attempts : "step_execution_id"
+    step_executions ||--o| jobs : "step_execution_id"
+```
+
+`schema_migrations` is created by the migrator (`packages/database/src/migrator.ts`), not by a migration file, and has no relation to any other table.
+
+## Foreign keys
+
+| From | To | On delete | Notes |
+| --- | --- | --- | --- |
+| `users.owner_id` | `users.id` | refused | Nullable. |
+| `sessions.user_id` | `users.id` | cascade | |
+| `sessions.owner_id` | `users.id` | cascade | |
+| `credentials.owner_id` | `users.id` | refused | |
+| `workflows.owner_id` | `users.id` | refused | |
+| `workflow_drafts.workflow_id` | `workflows.id` | cascade | Also the primary key, so a workflow has at most one draft. |
+| `workflow_versions.workflow_id` | `workflows.id` | cascade | |
+| `draft_snapshots.workflow_id` | `workflows.id` | cascade | |
+| `runs.workflow_id` | `workflows.id` | refused | |
+| `runs.workflow_version_id` | `workflow_versions.id` | refused | Nullable. |
+| `runs (workflow_version_id, workflow_id)` | `workflow_versions (id, workflow_id)` | refused | `runs_version_same_workflow`: the version belongs to the run's workflow. |
+| `runs (draft_snapshot_id, workflow_id)` | `draft_snapshots (id, workflow_id)` | refused | `runs_snapshot_same_workflow`: the snapshot belongs to the run's workflow. The only foreign key on `draft_snapshot_id`. |
+| `runs.rerun_of_run_id` | `runs.id` | set null | Nullable. |
+| `step_executions.run_id` | `runs.id` | cascade | |
+| `step_attempts.step_execution_id` | `step_executions.id` | cascade | |
+| `jobs.step_execution_id` | `step_executions.id` | cascade | |
+| `trigger_deliveries.workflow_id` | `workflows.id` | cascade | |
+| `trigger_deliveries.run_id` | `runs.id` | refused | Nullable. |
+
+"Refused" is PostgreSQL's default (`NO ACTION`): the referenced row cannot be deleted while a row still points at it.
+
+What follows from the table:
+
+- A workflow that has a run cannot be deleted. The delete would cascade to its versions and snapshots, and `runs` refuses to lose any of the three. The API archives workflows (`workflows.archived_at`) and has no delete.
+- A run cannot be deleted while a trigger delivery names it. Deleting a run removes its steps, their attempts and their jobs, and clears `rerun_of_run_id` on its reruns.
+- A user who owns a workflow, a credential or another user cannot be deleted. Deleting a user removes that user's sessions.
+
+## Constraints
+
+Unique keys over several columns, and checks. A diagram cannot show these.
+
+| Table | Constraint | Purpose |
+| --- | --- | --- |
+| `workflow_versions` | `UNIQUE (workflow_id, version)` | Version numbers are a sequence per workflow. Two publishes at once cannot both get the same number. |
+| `workflow_versions` | `uq_workflow_versions_id_workflow UNIQUE (id, workflow_id)` | Target of `runs_version_same_workflow`. |
+| `draft_snapshots` | `uq_draft_snapshots_id_workflow UNIQUE (id, workflow_id)` | Target of `runs_snapshot_same_workflow`. |
+| `runs` | `runs_version_xor_snapshot CHECK (num_nonnulls(workflow_version_id, draft_snapshot_id) = 1)` | A run executes a published version or a draft snapshot, never both and never neither. Which one is set tells a published run from a test run. |
+| `step_executions` | `uq_step_executions_run_node UNIQUE (run_id, node_id)` | One step per node per run. |
+| `step_attempts` | `uq_step_attempts_execution_attempt UNIQUE (step_execution_id, attempt_no)` | Attempt numbers are a sequence per step. |
+| `jobs` | `uq_jobs_step_execution UNIQUE (step_execution_id)` | One job per step. |
+| `trigger_deliveries` | `UNIQUE (workflow_id, source, delivery_id)` | A delivery that arrives twice starts one run. |
+| `users` | `UNIQUE (username)` | |
+| `sessions` | `UNIQUE (token_hash)` | |
+
+Not enforced by the database: the values of the `status` columns (plain `varchar`), and that every workflow has a draft (migration 004 added the missing ones, and the application creates the draft together with the workflow).
+
+## Other indexes
+
+| Table | Index | Columns |
+| --- | --- | --- |
+| `workflows` | `idx_workflows_owner_created` | `owner_id, created_at DESC, id DESC` |
+| `workflow_versions` | `idx_workflow_versions_workflow_id` | `workflow_id` |
+| `draft_snapshots` | `idx_draft_snapshots_workflow_id` | `workflow_id` |
+| `runs` | `idx_runs_workflow_created` | `workflow_id, created_at DESC, id DESC` |
+| `runs` | `idx_runs_workflow_version_id` | `workflow_version_id` |
+| `runs` | `idx_runs_draft_snapshot_id` | `draft_snapshot_id` |
+| `runs` | `idx_runs_status` | `status` |
+| `step_executions` | `idx_step_executions_run_id` | `run_id` |
+| `step_attempts` | `idx_step_attempts_step_execution_id` | `step_execution_id` |
+| `step_attempts` | `idx_step_attempts_status` | `status` |
+| `jobs` | `idx_jobs_available_lease` | `available_at, lease_expires_at` |
+| `jobs` | `idx_jobs_claimed_by` | `claimed_by` |
+| `trigger_deliveries` | `idx_trigger_deliveries_workflow` | `workflow_id` |
+| `credentials` | `idx_credentials_owner` | `owner_id` |
+| `sessions` | `idx_sessions_user_id` | `user_id` |
+| `sessions` | `idx_sessions_expires_at` | `expires_at` |
