@@ -5,11 +5,11 @@ title: TinyFlow — Database Tables and Relations
 
 # TinyFlow Database Diagram
 
-Every table of the PostgreSQL database and every foreign key between them, as the database stands after migrations `001_initial.sql` to `004_http_api.sql` (`packages/database/migrations/`).
+Every table of the PostgreSQL database and every foreign key between them, as the database stands after migrations `001_initial.sql` to `005_access_hardening.sql` (`packages/database/migrations/`).
 
 > **Keep this file current.** Any change to the database (a new migration, a table, a column, a foreign key, a unique key, a check, an index) updates this diagram and the tables below it in the same piece of work. The line above names the last migration the file reflects.
 
-The meaning of the tables is described in [system-design.md](system-design.md) §7 (data model), §8 (claims, leases, fencing) and §11.6 (what the HTTP API added).
+The meaning of the tables is described in [system-design.md](system-design.md) §7 (data model), §8 (claims, leases, fencing), §11.6 (what the HTTP API added) and §12.1 (the failed-login table, and which database role may do what on each table).
 
 ## Diagram
 
@@ -131,6 +131,12 @@ erDiagram
         timestamptz created_at "nullable"
     }
 
+    login_failures {
+        uuid id PK
+        text address "client address of a failed login"
+        timestamptz failed_at "default now"
+    }
+
     schema_migrations {
         text filename PK
         timestamptz applied_at
@@ -158,6 +164,10 @@ erDiagram
 ```
 
 `schema_migrations` is created by the migrator (`packages/database/src/migrator.ts`), not by a migration file, and has no relation to any other table.
+
+`login_failures` (migration 005) has no relation to any other table either. It holds one row per failed login, counted per client address by the limit on failed logins; a row is deleted when a login from its address succeeds or when it is older than the window. It is not user data and has no `owner_id`.
+
+Migration 005 also creates the database roles `tinyflow_api` and `tinyflow_worker` and grants each its privileges table by table. Roles and grants are not drawn here; the table of privileges is in [system-design.md §12.1](system-design.md#121-database-access). A migration that adds a table must grant on it.
 
 ## Foreign keys
 
@@ -229,3 +239,4 @@ Not enforced by the database: the values of the `status` columns (plain `varchar
 | `credentials` | `idx_credentials_owner` | `owner_id` |
 | `sessions` | `idx_sessions_user_id` | `user_id` |
 | `sessions` | `idx_sessions_expires_at` | `expires_at` |
+| `login_failures` | `idx_login_failures_address_failed_at` | `address, failed_at` |

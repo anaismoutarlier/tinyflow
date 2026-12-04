@@ -7,7 +7,7 @@ TinyFlow lets you describe a workflow as a graph of nodes, run it, and see exact
 > Build a small workflow, run it reliably, and understand exactly what happened.
 
 > [!WARNING]
-> **TinyFlow is an educational project in early development.** The engine can run a multi-step workflow reliably, but workflows cannot yet be created or started through the API, and there is no visual editor. See [Project status](#project-status) for what works today.
+> **TinyFlow is an educational project in early development.** The engine runs a multi-step workflow reliably, and workflows are created, published, and started through an HTTP API, but there is no visual editor yet: a workflow is written as JSON. See [Project status](#project-status) for what works today.
 
 ## Why TinyFlow
 
@@ -26,7 +26,7 @@ TinyFlow gives you **at-least-once** execution. It does not, and cannot, guarant
 
 ## Project status
 
-TinyFlow is being built in phases. Phase 1 (the engine, without a UI) is implemented and under review.
+TinyFlow is being built in phases. Phase 1 (the engine, without a UI) and Phase 2 (the HTTP API) are implemented and under review.
 
 | Area | State |
 | --- | --- |
@@ -38,14 +38,15 @@ TinyFlow is being built in phases. Phase 1 (the engine, without a UI) is impleme
 | Worker: multi-step runs, branching, retries, recovery after a crash | ✅ Working |
 | Setup wizard, admin login, database-backed sessions | ✅ Working |
 | Separate database roles for the API and the worker, a limit on failed logins, `Secure` session cookies | ✅ Working |
-| Docker Compose stack (Postgres, API, worker) | ✅ Working before the worker rewrite; not yet re-checked with it |
-| Workflow and run REST endpoints | 🚧 Stubs that return placeholder data; planned as Phase 2 |
+| Workflow endpoints: create, list, rename, archive, save a draft, validate, publish, versions, node catalog | ✅ Working |
+| Run endpoints: start, test-run a draft, rerun, cancel, run history, steps with their attempts | ✅ Working |
+| Docker Compose stack (Postgres, API, worker) | 🚧 Worked before the Phase 1 worker rewrite; not yet started again with the Phase 1 and Phase 2 code |
 | Branches that join again (Merge) | 📋 Planned; rejected by validation today |
 | HTTP Request, Delay, Webhook, and Schedule nodes | 📋 Planned |
 | Per-node retry policies with backoff (today: 3 attempts, 5 seconds apart) | 📋 Planned |
 | Visual editor and run inspector | 📋 Planned |
 
-In practice: you can start the stack, create an admin, and log in. The worker runs workflows end to end, which the integration tests demonstrate against a real PostgreSQL, but you cannot yet create or start a workflow through the API. What the engine guarantees, and what it does not, is listed in the [Phase 1 checkpoint](docs/PHASE_1_CHECKPOINT.md).
+In practice: you can create an admin, log in, write a workflow as JSON, publish it, start it, and read what every step did, all with `curl`; [Using the API](#using-the-api) shows how. This was last run for real with the API and the worker started from source against a PostgreSQL container. The Compose stack of the quick start has not been started with the current code yet, so treat the quick start as untested until that row of the table changes. What the engine guarantees, and what it does not, is listed in the [Phase 1 checkpoint](docs/PHASE_1_CHECKPOINT.md); the same for the API, with the requests and their complete output, in the [Phase 2 checkpoint](docs/PHASE_2_CHECKPOINT.md).
 
 ## Quick start
 
@@ -133,6 +134,90 @@ The quick start is set up for one machine. For anything reachable by others:
 - **Keep the three passwords apart.** A service that is given `DATABASE_URL` instead of its own connection string still works, but as the owner of the tables; the API and the worker log a warning at startup when the role they are connected as is a superuser or may create tables.
 
 What the role names mean for a shared server: `tinyflow_api` and `tinyflow_worker` are fixed names, and roles belong to a PostgreSQL server, not to a database. Two TinyFlow installations on one server share them and their passwords. The role that runs the setup step must be allowed to create roles (`CREATEROLE`, or a superuser, which the Postgres container's `POSTGRES_USER` is).
+
+## Using the API
+
+There is no editor yet, so a workflow is written as JSON and sent with `curl`. The steps below need a running API and worker and the `cookies.txt` from the login in the quick start. They create a workflow, publish it, run it, and read back what every step did. The same requests with their complete output are in [the walk-through of the Phase 2 checkpoint](docs/PHASE_2_CHECKPOINT.md#the-walk-through).
+
+The workflow sorts an order by its total:
+
+```mermaid
+flowchart LR
+    start["start<br/>manualTrigger"] --> classify["classify<br/>set"] --> isLarge{"isLarge<br/>ifElse"}
+    isLarge -->|true| notify["notify<br/>log"] --> large["large<br/>end"]
+    isLarge -->|false| small["small<br/>end"]
+```
+
+**1. Create the workflow.** The answer contains its `id`; the commands after this one use it as `$WF`.
+
+```bash
+curl -b cookies.txt -X POST http://localhost:3000/api/workflows \
+  -H "Content-Type: application/json" -d '{"name":"Order triage"}'
+
+WF=<id from the answer>
+```
+
+**2. Save a draft.** A new workflow has an empty draft with revision 1. A save names the revision it is based on and answers with the next one; a save based on an outdated revision is refused with `409 DRAFT_CONFLICT` instead of overwriting newer work. The `id` of the definition has to be the workflow's, which is why the file is written by the shell here.
+
+```bash
+cat > draft.json <<EOF
+{
+  "revision": 1,
+  "definition": {
+    "schemaVersion": 1,
+    "id": "$WF",
+    "version": 0,
+    "nodes": [
+      { "id": "00000000-0000-4000-8000-000000000001", "name": "start", "kind": "manualTrigger", "config": {}, "position": { "x": 0, "y": 0 } },
+      { "id": "00000000-0000-4000-8000-000000000002", "name": "classify", "kind": "set", "config": { "fields": [{ "name": "label", "value": "Order {{ input.orderId }}" }] }, "position": { "x": 200, "y": 0 } },
+      { "id": "00000000-0000-4000-8000-000000000003", "name": "isLarge", "kind": "ifElse", "config": { "condition": "{{ input.total > 100 }}" }, "position": { "x": 400, "y": 0 } },
+      { "id": "00000000-0000-4000-8000-000000000004", "name": "notify", "kind": "log", "config": { "message": "Large order {{ input.orderId }}: {{ input.total }}" }, "position": { "x": 600, "y": -100 } },
+      { "id": "00000000-0000-4000-8000-000000000005", "name": "large", "kind": "end", "config": { "output": { "decision": "review", "label": "{{ input.label }}" } }, "position": { "x": 800, "y": -100 } },
+      { "id": "00000000-0000-4000-8000-000000000006", "name": "small", "kind": "end", "config": { "output": { "decision": "approved", "label": "{{ input.label }}" } }, "position": { "x": 600, "y": 100 } }
+    ],
+    "edges": [
+      { "id": "00000000-0000-4000-8000-0000000000e1", "from": { "nodeId": "00000000-0000-4000-8000-000000000001", "port": "default" }, "to": { "nodeId": "00000000-0000-4000-8000-000000000002", "port": "default" } },
+      { "id": "00000000-0000-4000-8000-0000000000e2", "from": { "nodeId": "00000000-0000-4000-8000-000000000002", "port": "default" }, "to": { "nodeId": "00000000-0000-4000-8000-000000000003", "port": "default" } },
+      { "id": "00000000-0000-4000-8000-0000000000e3", "from": { "nodeId": "00000000-0000-4000-8000-000000000003", "port": "true" }, "to": { "nodeId": "00000000-0000-4000-8000-000000000004", "port": "default" } },
+      { "id": "00000000-0000-4000-8000-0000000000e4", "from": { "nodeId": "00000000-0000-4000-8000-000000000004", "port": "default" }, "to": { "nodeId": "00000000-0000-4000-8000-000000000005", "port": "default" } },
+      { "id": "00000000-0000-4000-8000-0000000000e5", "from": { "nodeId": "00000000-0000-4000-8000-000000000003", "port": "false" }, "to": { "nodeId": "00000000-0000-4000-8000-000000000006", "port": "default" } }
+    ]
+  }
+}
+EOF
+
+curl -b cookies.txt -X PUT http://localhost:3000/api/workflows/$WF/draft \
+  -H "Content-Type: application/json" -d @draft.json
+```
+
+Node and edge IDs are UUIDs that you choose. `GET /api/node-types` lists the node kinds, each with its ports and a JSON Schema of its configuration.
+
+**3. Validate and publish.** A save checks only the shape of the JSON, so unfinished work can be saved. Validation checks the graph and every node's configuration and answers `{ "valid": true, "errors": [] }` for this draft. Publishing makes the draft version 1, which never changes afterwards; a draft with errors is refused with `422 WORKFLOW_INVALID` and the list of errors.
+
+```bash
+curl -b cookies.txt -X POST http://localhost:3000/api/workflows/$WF/draft/validate
+
+curl -b cookies.txt -X POST http://localhost:3000/api/workflows/$WF/publish
+```
+
+**4. Start a run.** The payload is the output of the trigger. The answer is `202` with a `runId` and the status `queued`: the API records the run, and the worker executes it.
+
+```bash
+curl -b cookies.txt -X POST http://localhost:3000/api/workflows/$WF/runs \
+  -H "Content-Type: application/json" -d '{"payload":{"orderId":"A-17","total":250}}'
+
+RUN=<runId from the answer>
+```
+
+**5. Read the result.** A run this small is over about a second after it was started. Its `status` is `succeeded` and its `outputs` holds what the End node produced, `{ "decision": "review", "label": "Order A-17" }`. The step list has one entry per node with its attempts; `small` is `skipped`, because the If / Else took the other branch.
+
+```bash
+curl -b cookies.txt http://localhost:3000/api/runs/$RUN
+
+curl -b cookies.txt http://localhost:3000/api/runs/$RUN/steps
+```
+
+More that the API does: `POST /api/workflows/$WF/draft/runs` test-runs the draft without publishing it, `POST /api/runs/$RUN/rerun` repeats a finished run with the same payload, `POST /api/runs/$RUN/cancel` cancels a run that is not over yet, and `GET /api/runs?workflowId=$WF` lists the runs of a workflow. Every route with its answers and refusals is in the [route table of the Phase 2 checkpoint](docs/PHASE_2_CHECKPOINT.md#routes).
 
 ## How it works
 
@@ -227,7 +312,7 @@ A service whose own variable is not set falls back to `DATABASE_URL` and says so
 ## Roadmap
 
 1. **Engine without a canvas** *(implemented, under review)* — versioned workflow JSON, DAG validation, core nodes, Postgres-backed run state, and a worker that recovers a run after a restart.
-2. **HTTP API** — create, edit, validate, and publish workflows; start runs by hand and test-run a draft; run history with step-by-step attempts; cancellation; separate database roles for the API and the worker.
+2. **HTTP API** *(implemented, under review)* — create, edit, validate, and publish workflows; start runs by hand and test-run a draft; run history with step-by-step attempts; cancellation; separate database roles for the API and the worker.
 3. **Row-level security** — PostgreSQL itself returns only the rows of the user a request was made for, as a second line behind the ownership checks in the API.
 4. **Actions and reliability** — HTTP Request node, retries with backoff, durable delays, webhook trigger, idempotency, persisted step logs.
 5. **Visual product** — React Flow editor, node palette, configuration panel, run history, and step-by-step traces.
@@ -240,7 +325,9 @@ Later ideas include Merge, Switch, and For Each nodes, JSON Schema validation, e
 - [Project specification](docs/spec.md) — goals, node catalog, execution semantics, security requirements
 - [System design](docs/system-design.md) — architecture, data model, leases and fencing, retries
 - [Architecture diagram](docs/architecture-diagram.md) — how the apps and packages connect
-- [Phase 1 checkpoint](docs/PHASE_1_CHECKPOINT.md) — what is implemented, guarantees and non-guarantees, how to run the tests
+- [Database diagram](docs/database-diagram.md) — every table, foreign key, constraint, and index
+- [Phase 1 checkpoint](docs/PHASE_1_CHECKPOINT.md) — the engine: what is implemented, guarantees and non-guarantees, how to run the tests
+- [Phase 2 checkpoint](docs/PHASE_2_CHECKPOINT.md) — the HTTP API: every route, a walk-through with its output, guarantees and non-guarantees
 
 The design documents describe the intended system and are ahead of the code in places. The [Project status](#project-status) table above reflects what is implemented.
 

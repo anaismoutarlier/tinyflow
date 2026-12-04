@@ -1,6 +1,6 @@
 # Phase 2 — HTTP API: Implementation Plan
 
-**Status (2026-12-01): approved, in progress.** All decisions in [section 2](#2-decisions-needed-before-coding) (A1–A11, P1–P6, and the three cancellation readings) were approved as recommended on 2026-12-01. Progress per step is recorded in [section 3](#3-steps). Steps 1 to 8 are done; step 9 waits for its go-ahead. **On 2026-12-04 a step was added:** after a review of what protects the database ([system-design.md §12.1](system-design.md#121-database-access)), access hardening became step 8, and the proof and the documents moved from step 8 to step 9. What is known about the remaining steps beyond this plan is in [PHASE_2_HANDOFF.md](PHASE_2_HANDOFF.md).
+**Status (2026-12-04): all nine steps done; the phase waits for its review.** All decisions in [section 2](#2-decisions-needed-before-coding) (A1–A11, P1–P6, and the three cancellation readings) were approved as recommended on 2026-12-01. What each step did, and where it differs from what was planned, is recorded in [section 3](#3-steps). **On 2026-12-04 a step was added:** after a review of what protects the database ([system-design.md §12.1](system-design.md#121-database-access)), access hardening became step 8, and the proof and the documents moved from step 8 to step 9. The result of the phase is described in [PHASE_2_CHECKPOINT.md](PHASE_2_CHECKPOINT.md); what to review is in [PHASE_2_HANDOFF.md](PHASE_2_HANDOFF.md).
 
 **Scope:** [spec.md §8](spec.md#http-api) (endpoint list) and [system-design.md §11](system-design.md#11-api-surface) (behavior, conventions, data model). This document adds what those two leave open: the order of work, what each step touches, how it is tested, and the choices that only became visible when reading the code.
 
@@ -36,7 +36,7 @@ Still open from Phase 1 and not blocking: the review of the judgment calls in [P
 
 ### 2.1 A1–A11 from the system design
 
-Listed in [system-design.md §11.8](system-design.md#118-open-decisions) with alternatives. The plan below assumes the recommendation in every row. A1 (the API is Phase 2) is already reflected in the committed roadmap.
+Listed in [system-design.md §11.8](system-design.md#118-decisions) with alternatives. The plan below assumes the recommendation in every row. A1 (the API is Phase 2) is already reflected in the committed roadmap.
 
 | #   | Recommendation in one line                                                             |
 | --- | -------------------------------------------------------------------------------------- |
@@ -314,6 +314,25 @@ Step 8 until 2026-12-04, when access hardening was put before it.
 - `docs/PHASE_2_CHECKPOINT.md` (what the code does, guarantees and non-guarantees, test counts), `docs/PHASE_2_HANDOFF.md` (what to review, every judgment call, starting points for Phase 3, which is row-level security since 2026-12-04).
 - Updates to existing documents: the status note and decision table in `system-design.md` §11, the "no API" statements in `PHASE_1_CHECKPOINT.md` are left as history, `README.md` gains the API walk-through, `architecture-diagram.md` if a connection changed.
 - Then the Phase 2 review.
+
+**Done 2026-12-04.** No code and no test changed in this step. At `d4c037c`, the commit of step 8, 2,006 tests pass with a database; 1,308 pass and 698 are skipped without one; `tsc -b` is clean. The walk-through passed and is in [PHASE_2_CHECKPOINT.md](PHASE_2_CHECKPOINT.md#the-walk-through) with its output. The choices made on the way:
+
+- **Where it ran.** In a database of its own (`tinyflow_proof`) on the throwaway server the tests use, dropped afterwards. The wizard ran without prompts, with passwords that existed only there and are printed in the checkpoint. The Docker Compose stack was not used and not touched.
+- **How the processes were started.** As `node --import tsx src/main.ts` in each app's folder, which is what the `dev` scripts run, without `pnpm` in between, so that the script could stop each process by its ID. `COOKIE_SECURE=false`, as in the quick start. The `pnpm … dev` commands of the README were not used for the proof.
+- **The workflow** has six nodes and a branch (trigger, Set, If / Else, Log, two End nodes), so that the step list shows a skipped step and the run an output.
+- **Requests beyond the roadmap's list:** `/health`, a request without a session (`401`), `/auth/me`, the empty draft of a new workflow, one step in detail, the version list after the refused publish, a cancel of the finished run (`409 RUN_FINISHED`), and the run list.
+- **The invalid draft** has two errors (a node that is not reachable, a condition that does not parse). Saving it succeeds, as revision 3, because a save checks the shape only (A4); validation, publish, and test run each name both errors.
+- **The cancel** is the short form: the worker was stopped, a run started, and the cancel of the `queued` run answered `200`. A `202` (a step executing while the cancel arrives) was not produced with `curl`, since no node runs long enough; `apps/api/src/__tests__/cancel.test.ts` covers it.
+- **Which role each process used** was first asked of PostgreSQL after the processes had been stopped, which shows nothing. The two were started once more and the question repeated while they ran (`tinyflow_api` 1 connection, `tinyflow_worker` 2). The checkpoint says so.
+- **What the transcript leaves out:** each `curl` also carried `-o`, `-D`, and `-w` to capture body, headers, and status, and the IDs were taken from the responses with Node.js. The bodies were re-indented; nothing else was changed.
+- **`PHASE_2_HANDOFF.md` was reorganized** into an end-of-phase document: where the phase stands, what to review, how to run things and repeat the walk-through, starting points for Phase 3, then the findings and approved decisions per step, unchanged and under their old anchors. The judgment calls are not copied there: the Done notes in this section are the one full list, and the handoff has a shortlist that points at them. The reviewer action on the Docker stack moved from step 8 to its section 2.
+- **`system-design.md` §11.8** is now called "Decisions" instead of "Open decisions", since none is open; its anchor changed to `#118-decisions`, and the two links to it were updated. The status note of §11 says "implemented, under review".
+- **`database-diagram.md` was brought up to migration 005** (`login_failures`, its index, a note on the roles). That belonged to step 8 and was missed there.
+- **`spec.md`:** three sentences that described the API as planned were corrected, and the Phase 2 entry of the roadmap gained a status line.
+- **`architecture-diagram.md`** gained the three database roles, the limit on failed logins, the expressions package, and the connections from the API to the engine and the nodes. Two statements in it that were already wrong before this phase were corrected with it: the wizard does not create the sessions table itself (a migration does), and the web frontend will not read sessions from the database.
+- **`README.md`:** the warning, the status table, and the roadmap say that the API exists. The row for the Docker Compose stack changed from "✅ Working before the worker rewrite" to "🚧 … not yet started again", and the paragraph under the table says that the quick start is untested with the current code. The new section "Using the API" uses the requests and the draft of the walk-through; the one addition is a shell here-document that writes `draft.json` with the workflow's ID, checked to produce the same JSON as the file of the walk-through.
+- **Left as they are:** `PHASE_1_CHECKPOINT.md` (history, as planned) and the unchecked Phase 2 item in `PHASE_1_TODO.md`.
+- **Not verified in this phase:** the Docker Compose stack with the current code (the reviewer action in [PHASE_2_HANDOFF.md §2](PHASE_2_HANDOFF.md#reviewer-action-on-the-docker-stack)), a real TLS connection to PostgreSQL, the API behind a reverse proxy, and a `202` cancel over `curl`. The list is in [PHASE_2_CHECKPOINT.md](PHASE_2_CHECKPOINT.md#not-verified).
 
 ---
 

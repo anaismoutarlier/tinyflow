@@ -88,7 +88,7 @@ interface WorkflowEdge {
 }
 ```
 
-The visual editor and engine use the same definition; the engine ignores presentation properties such as node positions. Publishing validates the graph and creates an **immutable version**. Every run references a published version, preventing subsequent edits from changing in-flight execution. The one exception proposed so far, a test run of a draft, references an immutable snapshot of the draft instead (section 11.4).
+The visual editor and engine use the same definition; the engine ignores presentation properties such as node positions. Publishing validates the graph and creates an **immutable version**. Every run references a published version, preventing subsequent edits from changing in-flight execution. The one exception, a test run of a draft, references an immutable snapshot of the draft instead (section 11.4).
 
 **V1 constraints:** Exactly one trigger, no cycles, and no merge nodes.
 
@@ -269,7 +269,7 @@ In v1, references may only target earlier nodes on the active execution path. St
 
 The HTTP API is the only way to manage and start workflows. The visual editor, `curl`, and the end-to-end tests are all clients of it. It is built in Phase 2, before the nodes and the editor that depend on it. The endpoint list with one line per route is in [spec.md §8](spec.md#http-api); this section describes how the routes behave and what they need from the rest of the system.
 
-> **Status (2026-11-29): proposed.** The sections below describe the recommended design. The choices that are still open are listed in [11.8](#118-open-decisions); none of them is approved yet, and nothing here is implemented beyond the auth routes and four stubs in `apps/api/src/main.ts`.
+> **Status (2026-12-04): implemented, under review.** Proposed on 2026-11-29; the decisions in [11.8](#118-decisions) were approved as recommended on 2026-12-01. Everything in sections 11.1 to 11.6 was built in Phase 2 and is tested; the text was corrected wherever the implementation settled a detail. What the code does, with a `curl` walk-through and its output, is in [PHASE_2_CHECKPOINT.md](PHASE_2_CHECKPOINT.md). Section 11.7 lists what later phases add.
 
 ### 11.1 Role and layering
 
@@ -477,9 +477,9 @@ Scheduling adds no CRUD: a schedule is the configuration of a `scheduleTrigger` 
 
 Endpoints that were considered and left out (export and import, expression preview, hard delete, user management, API tokens) are listed with the reasons in [spec.md §8](spec.md#considered-and-not-planned).
 
-### 11.8 Open decisions
+### 11.8 Decisions
 
-Proposed on 2026-11-29. The text above assumes the recommendation in each row.
+Proposed on 2026-11-29 and approved on 2026-12-01, each as recommended; none is open. The text above follows the recommendation in each row, and the alternatives are kept as the record of what was weighed. The choices the design did not settle (P1 to P6) and the decisions made before each step are in [PHASE_2_PLAN.md §2.2](PHASE_2_PLAN.md#22-new-choices-the-design-does-not-settle) and [PHASE_2_HANDOFF.md §5](PHASE_2_HANDOFF.md#5-the-steps-findings-and-approved-decisions).
 
 | #   | Decision                               | Recommendation                                                                                                                    | Alternative                                                                                                                                                                |
 | --- | -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

@@ -212,7 +212,7 @@ Support safe references such as:
 
 ### HTTP API
 
-The HTTP API is the only way to manage and start workflows. The visual editor, `curl`, and the end-to-end tests all go through it, so it is built in its own roadmap phase (Phase 2), before the nodes and the editor that depend on it. Conventions, the data model changes, and the decisions still open are in [system-design.md §11](system-design.md#11-api-surface).
+The HTTP API is the only way to manage and start workflows. The visual editor, `curl`, and the end-to-end tests all go through it, so it is built in its own roadmap phase (Phase 2), before the nodes and the editor that depend on it. Conventions, the data model changes, and the decisions that were made are in [system-design.md §11](system-design.md#11-api-surface). The Phase 1 and Phase 2 endpoints below exist since 2026-12-04; what they do, with a `curl` walk-through and its output, is in [PHASE_2_CHECKPOINT.md](PHASE_2_CHECKPOINT.md).
 
 Every route under `/api` requires a session, except the webhook receiver. A user sees only their own workflows and runs. Validate all payloads and authorize workflow access on the server.
 
@@ -325,7 +325,7 @@ Suggested tables:
 
 Indexes: runnable jobs by `(available_at, lease_expires_at)`, run steps by `(run_id, node_id)`, workflow versions unique `(workflow_id, version)`, webhook delivery dedupe unique key.
 
-The HTTP API (Phase 2) needs a few additions, proposed in [system-design.md §11](system-design.md#11-api-surface): a revision counter on `workflow_drafts` for conflict detection, `archived_at` on `workflows`, a table for the draft snapshot a test run executes (which is also what marks a run as a test), and indexes for run history.
+The HTTP API (Phase 2) added what [system-design.md §11.6](system-design.md#116-what-phase-2-needs-from-the-data-model) lists: a revision counter on `workflow_drafts` for conflict detection, `archived_at` on `workflows`, a table for the draft snapshot a test run executes (which is also what marks a run as a test), and indexes for run history. Its access hardening added a table of failed logins. The tables as they are today are drawn in [database-diagram.md](database-diagram.md).
 
 For durable dispatch, claim rows with `FOR UPDATE SKIP LOCKED` or equivalent, in short transactions. Use DB time for lease calculations. Avoid holding a transaction open during HTTP calls.
 
@@ -373,11 +373,12 @@ Track run throughput, queue depth, lease expirations, retry counts, node latency
 - Workflows: list, create, read, rename, archive; read and save the draft with conflict detection; publish; list and read published versions.
 - Validation: a route that reports every structural error of a draft (saved or not) without publishing it.
 - Manual runs: start a published version from its manual trigger; test-run a draft without publishing; rerun a finished run.
-- Run inspection: run history, run detail, steps with their attempts; cancellation, including the worker changes that make it take effect.
+- Run inspection: run history, run detail, steps with their attempts; cancellation, which the worker's writes to the database honor (the worker process itself needed no change).
 - Node type catalog.
 - Across all routes: ownership checks, one error format, payload limits, pagination.
 - Access hardening (added 2026-12-04): database roles of their own for the migrations, the API, and the worker; TLS to a database that is not local; a limit on failed logins; Secure session cookies by default.
 - Done: with nothing but `curl` and a session cookie, a user can create a workflow, save and validate a draft, publish it, start it, and read what every step did. A draft with structural errors can be neither published nor run, and the response says why. The API and the worker do this with database roles that cannot change the schema.
+- Status (2026-12-04): implemented and under review. The walk-through that shows the criterion, with its output, is in [PHASE_2_CHECKPOINT.md](PHASE_2_CHECKPOINT.md).
 
 ### Phase 3 — Row-level security (1 weekend)
 
