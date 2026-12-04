@@ -1,6 +1,6 @@
 # TinyFlow Phase 2 Handoff (step 8)
 
-**Status (2026-12-04):** Phase 2 stands after step 7 of 8. Steps 1 to 6 are implemented, tested, and committed. Step 7 (cancellation) is implemented and tested, and was in the working tree, not committed, when this was written (HEAD `2175a92`). Step 8 (the `curl` proof and the documents) is next and needs its go-ahead.
+**Status (2026-12-04):** Phase 2 stands after step 7 of 8. Steps 1 to 7 are implemented, tested, and committed. Step 8 (the `curl` proof and the documents) is next and needs its go-ahead.
 
 This document is for whoever continues the phase. It says where the work stands, the rules it is done under, how to run things, and what is known about the remaining step beyond what the plan already says. When step 8 is reached, this file is replaced by the end-of-phase handoff the plan describes.
 
@@ -23,7 +23,7 @@ This document is for whoever continues the phase. It says where the work stands,
 | 4    | Validating the saved draft, publishing, versions          | Done 2026-12-03, committed as `d072447`  |
 | 5    | Starting runs (manual start, test run, rerun)             | Done 2026-12-03, committed as `4d7494f`  |
 | 6    | Run inspection                                            | Done 2026-12-03, committed as `2175a92`  |
-| 7    | Cancellation                                              | Done 2026-12-04, not committed yet       |
+| 7    | Cancellation                                              | Done 2026-12-04, committed as `a34a82b`  |
 | 8    | `curl` proof and documentation                            | **Next.** Not started                    |
 
 Test numbers, measured at the step 7 check-in on 2026-12-04:
@@ -331,7 +331,7 @@ Decided on 2026-12-04 as well ("I approve these choices": all eight as suggested
 
 As in the plan. What step 7 left for this step:
 
-- **The walk-through can show a cancel.** With the API and a worker process running, a cancel of a run that is executing answers `202` and the run is `canceled` once the step has ended; with no worker running, a cancel of a queued run answers `200` at once. Whether the walk-through includes one is not decided: the roadmap's acceptance list does not name it.
+- **The walk-through can show a cancel.** With the API and a worker process running, a cancel of a run that is executing answers `202` and the run is `canceled` once the step has ended; with no worker running, a cancel of a queued run answers `200` at once. Decided on 2026-12-04: the walk-through includes a cancel, although the roadmap's acceptance list does not name one. The form suggested with it is the short one: a cancel of a queued run with no worker running, answered `200`.
 - **The status note of [system-design.md §11](system-design.md#11-api-surface)** still says "proposed" and "nothing here is implemented"; the plan lists it among the updates of this step, with the decision table of §11.8.
 - **The Phase 2 entry of the roadmap in [spec.md §14](spec.md) says cancellation comes "including the worker changes that make it take effect".** The worker process was not changed; what changed is what its three writes do in the database.
 
