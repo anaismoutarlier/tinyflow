@@ -1,7 +1,26 @@
+import { API_ROLE, WORKER_ROLE } from '@tinyflow/database';
+
 export const MIN_PASSWORD_LENGTH = 8;
 
 const SETUP_LOCK_KEY = "hashtext('tinyflow_setup')";
 const DEFAULT_DATABASE_URL = 'postgresql://tinyflow:change-me@localhost:5432/tinyflow';
+
+/**
+ * The roles the services connect as. Migration 005 creates them without a
+ * login; setup gives each one a login and the password named here.
+ */
+const SERVICE_ROLES = [
+  { role: API_ROLE, service: 'API', passwordVariable: 'TINYFLOW_API_DB_PASSWORD', urlVariable: 'API_DATABASE_URL' },
+  { role: WORKER_ROLE, service: 'worker', passwordVariable: 'TINYFLOW_WORKER_DB_PASSWORD', urlVariable: 'WORKER_DATABASE_URL' }
+] as const;
+
+type ServiceRole = (typeof SERVICE_ROLES)[number];
+
+interface RolePassword {
+  service: ServiceRole;
+  /** null: no password given, the role is left as it is */
+  password: string | null;
+}
 
 export interface SetupPrompts {
   input(options: { message: string; default?: string }): Promise<string>;
@@ -30,6 +49,7 @@ export interface SetupDeps {
   prompts: SetupPrompts;
   createPool(connectionString: string): PoolLike;
   runMigrations(pool: PoolLike): Promise<{ applied: string[] }>;
+  setRoleLogin(pool: PoolLike, role: string, password: string): Promise<void>;
   hashPassword(password: string): Promise<string>;
   randomUUID(): string;
   log(message: string): void;
@@ -90,6 +110,61 @@ async function resolveAdminCredentials(
 }
 
 /**
+ * Why a password cannot be given to a database role, or null when it can.
+ * docker-compose.yml puts the password into a connection string as it is, so
+ * only characters that mean nothing there are allowed. Never quotes the password.
+ */
+function rolePasswordProblem(password: string): string | null {
+  if (password.length < MIN_PASSWORD_LENGTH) {
+    return `must be at least ${MIN_PASSWORD_LENGTH} characters long`;
+  }
+  if (!/^[A-Za-z0-9._~-]+$/.test(password)) {
+    return 'may contain only unaccented letters, digits, and the characters - . _ ~ (it becomes part of a connection string)';
+  }
+  return null;
+}
+
+/**
+ * The password of each service role: from the environment, or asked for when
+ * interactive. One that cannot be used in the environment is an error, since
+ * asking over it would leave the environment and the database disagreeing.
+ */
+async function resolveRolePasswords(deps: SetupDeps): Promise<RolePassword[] | null> {
+  let usable = true;
+  for (const service of SERVICE_ROLES) {
+    const fromEnv = deps.env[service.passwordVariable];
+    const problem = fromEnv ? rolePasswordProblem(fromEnv) : null;
+    if (problem) {
+      deps.error(`✗ ${service.passwordVariable} ${problem}.`);
+      usable = false;
+    }
+  }
+  if (!usable) return null;
+
+  const resolved: RolePassword[] = [];
+  for (const service of SERVICE_ROLES) {
+    const fromEnv = deps.env[service.passwordVariable];
+    if (fromEnv || !deps.interactive) {
+      resolved.push({ service, password: fromEnv || null });
+      continue;
+    }
+    for (;;) {
+      const password = await deps.prompts.password({
+        message: `Password for the database role ${service.role}, which the ${service.service} connects as (min ${MIN_PASSWORD_LENGTH} characters; empty to skip)`
+      });
+      const problem = password === '' ? null : rolePasswordProblem(password);
+      if (problem) {
+        deps.log(`The password ${problem}, try again.`);
+        continue;
+      }
+      resolved.push({ service, password: password === '' ? null : password });
+      break;
+    }
+  }
+  return resolved;
+}
+
+/**
  * Create the superadmin inside one transaction. The advisory lock plus the
  * in-transaction existence check closes the race the old POST /bootstrap
  * route had: two concurrent setups serialize, and the loser sees the row.
@@ -135,6 +210,9 @@ export async function runSetup(deps: SetupDeps): Promise<number> {
   const credentials = await resolveAdminCredentials(deps);
   if (!credentials) return 1;
 
+  const rolePasswords = await resolveRolePasswords(deps);
+  if (!rolePasswords) return 1;
+
   const pool = deps.createPool(databaseUrl);
   try {
     const { applied } = await deps.runMigrations(pool);
@@ -144,10 +222,24 @@ export async function runSetup(deps: SetupDeps): Promise<number> {
         : `✓ Applied migrations: ${applied.join(', ')}`
     );
 
+    // Every run sets the passwords again: that is how an existing installation
+    // gets its role logins, and how a password is changed.
+    for (const { service, password } of rolePasswords) {
+      if (password === null) {
+        deps.log(
+          `! No password for the database role ${service.role} (${service.passwordVariable}): it is left as it is, with no login on a new database. ` +
+            `Until it has one, the ${service.service} has to connect with DATABASE_URL, as the role that owns the tables.`
+        );
+        continue;
+      }
+      await deps.setRoleLogin(pool, service.role, password);
+      deps.log(`✓ Database role ${service.role} can log in with its password. The ${service.service} connects as it through ${service.urlVariable}.`);
+    }
+
     const passwordHash = await deps.hashPassword(credentials.password);
     const outcome = await createAdminIfAbsent(deps, pool, credentials.username, passwordHash);
     if (outcome === 'already-initialized') {
-      deps.log('✓ TinyFlow is already initialized — an admin user exists. Nothing to do.');
+      deps.log('✓ TinyFlow is already initialized — an admin user exists, so none was created.');
     } else {
       deps.log(`✓ Superadmin '${credentials.username}' created.`);
     }

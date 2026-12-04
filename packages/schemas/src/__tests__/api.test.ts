@@ -40,7 +40,7 @@ function issuePaths(schema: { safeParse(value: unknown): unknown }, value: unkno
 }
 
 describe("ApiErrorCodeSchema", () => {
-	it.each(["DRAFT_CONFLICT", "WORKFLOW_ARCHIVED", "WORKFLOW_INVALID", "NOT_PUBLISHED", "TRIGGER_NOT_MANUAL", "RUN_NOT_FINISHED", "RUN_FINISHED"])("knows %s", (code) => {
+	it.each(["DRAFT_CONFLICT", "WORKFLOW_ARCHIVED", "WORKFLOW_INVALID", "NOT_PUBLISHED", "TRIGGER_NOT_MANUAL", "RUN_NOT_FINISHED", "RUN_FINISHED", "RATE_LIMITED"])("knows %s", (code) => {
 		expect(ApiErrorCodeSchema.safeParse(code).success).toBe(true);
 	});
 });

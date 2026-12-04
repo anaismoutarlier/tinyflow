@@ -340,7 +340,7 @@ describe.skipIf(!url)("run start routes", { timeout: 30_000 }, () => {
 
 	/** Lets a real worker process jobs until the run is over, and returns the status the run ended with. */
 	async function work(runId: string): Promise<string> {
-		const worker = new WorkflowWorker({ store: t.db, registry, logger: { log: () => {} }, log: () => {}, retryDelayMs: 0, pollIntervalMs: 5 });
+		const worker = new WorkflowWorker({ store: t.worker.db, registry, logger: { log: () => {} }, log: () => {}, retryDelayMs: 0, pollIntervalMs: 5 });
 		const deadline = Date.now() + 20_000;
 		for (;;) {
 			const worked = await worker.runOnce();

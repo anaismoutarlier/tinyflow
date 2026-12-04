@@ -261,7 +261,7 @@ describe.skipIf(!url)("run inspection routes", { timeout: 30_000 }, () => {
 
 	/** Lets a real worker process jobs until the run is over, and returns the status the run ended with. */
 	async function work(runId: string): Promise<string> {
-		const worker = new WorkflowWorker({ store: t.db, registry, logger: { log: () => {} }, log: () => {}, retryDelayMs: 0, pollIntervalMs: 5 });
+		const worker = new WorkflowWorker({ store: t.worker.db, registry, logger: { log: () => {} }, log: () => {}, retryDelayMs: 0, pollIntervalMs: 5 });
 		const deadline = Date.now() + 20_000;
 		for (;;) {
 			const worked = await worker.runOnce();
@@ -757,7 +757,7 @@ describe.skipIf(!url)("run inspection routes", { timeout: 30_000 }, () => {
 		it("has no failed step while a step is waiting to be tried again", async () => {
 			const runId = await newRun(alice);
 			failLogNodeWith(new Error("first"));
-			const worker = new WorkflowWorker({ store: t.db, registry, logger: { log: () => {} }, log: () => {}, retryDelayMs: 60_000, pollIntervalMs: 5 });
+			const worker = new WorkflowWorker({ store: t.worker.db, registry, logger: { log: () => {} }, log: () => {}, retryDelayMs: 60_000, pollIntervalMs: 5 });
 			while (await worker.runOnce());
 
 			const res = await getRun(alice, runId);

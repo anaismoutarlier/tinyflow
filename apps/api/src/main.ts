@@ -2,11 +2,12 @@ import express, { Express, Router } from 'express';
 import cookieParser from 'cookie-parser';
 import { Pool } from 'pg';
 import { pathToFileURL } from 'node:url';
-import { SessionStore } from '@tinyflow/auth';
-import { DatabaseClient } from '@tinyflow/database';
+import { LoginLimiter, SessionStore } from '@tinyflow/auth';
+import { DatabaseClient, checkRole, resolveConnectionString } from '@tinyflow/database';
 import { NodeRegistry } from '@tinyflow/engine';
 import { registerBuiltinNodes } from '@tinyflow/nodes';
-import { createAuthRouter, requireAuth, SessionLike } from './auth.js';
+import { createAuthRouter, requireAuth, LoginLimiterLike, SessionLike } from './auth.js';
+import { secureCookiesFrom, trustProxyFrom } from './config.js';
 import { errorHandler } from './errors.js';
 import { jsonBody, notFound, requireJsonBody } from './http.js';
 import { createNodeTypesRouter } from './nodeTypes.js';
@@ -20,7 +21,16 @@ export interface AppOptions {
   sessions: SessionLike;
   /** The node implementations workflows are validated against and the catalog is built from. */
   registry: NodeRegistry;
+  /** Counts failed logins per client address and says when an address has had too many. */
+  loginLimiter: LoginLimiterLike;
+  /** Marks the session cookie Secure. Default true; false is for plain HTTP on localhost. */
   secureCookies?: boolean;
+  /**
+   * The proxies believed when they name the client's address: how many, or
+   * which (Express's "trust proxy"). Default false: the address of a client
+   * is the one that connected.
+   */
+  trustProxy?: false | number | string[];
 }
 
 /** A login body is a username and a password. */
@@ -31,8 +41,18 @@ const AUTH_BODY_LIMIT_BYTES = 10 * 1024;
  * Handles workflow management, run execution, and inspection.
  * Admin creation happens in the setup wizard (apps/cli), not over HTTP.
  */
-export function createApp({ db, store, sessions, registry, secureCookies = false }: AppOptions): Express {
+export function createApp({
+  db,
+  store,
+  sessions,
+  registry,
+  loginLimiter,
+  secureCookies = true,
+  trustProxy = false
+}: AppOptions): Express {
   const app = express();
+
+  app.set('trust proxy', trustProxy);
 
   app.use(cookieParser());
 
@@ -54,7 +74,7 @@ export function createApp({ db, store, sessions, registry, secureCookies = false
   app.use('/api', api);
 
   app.use('/auth', requireJsonBody, jsonBody(AUTH_BODY_LIMIT_BYTES));
-  app.use(createAuthRouter(db, sessions, { secureCookies }));
+  app.use(createAuthRouter(db, sessions, { loginLimiter, secureCookies }));
 
   app.use(notFound);
   app.use(errorHandler);
@@ -64,24 +84,41 @@ export function createApp({ db, store, sessions, registry, secureCookies = false
 
 // CLI entry point
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const connectionString = process.env.DATABASE_URL;
+  // The API's own role (tinyflow_api) when the setup wizard has given it a
+  // password; the role of DATABASE_URL otherwise, which is warned about below.
+  const connectionString = resolveConnectionString(process.env, 'API_DATABASE_URL');
   if (!connectionString) {
-    console.error('DATABASE_URL is not set. Copy .env.example to .env or run the setup wizard first.');
+    console.error('API_DATABASE_URL is not set, and neither is DATABASE_URL. Copy .env.example to .env or run the setup wizard first.');
+    process.exit(1);
+  }
+
+  let secureCookies: boolean;
+  let trustProxy: false | number | string[];
+  try {
+    secureCookies = secureCookiesFrom(process.env);
+    trustProxy = trustProxyFrom(process.env);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : error);
     process.exit(1);
   }
 
   const db = new Pool({ connectionString });
   const sessions = new SessionStore(db);
-  const secureCookies = process.env.COOKIE_SECURE
-    ? process.env.COOKIE_SECURE === 'true'
-    : process.env.NODE_ENV === 'production';
-
+  const loginLimiter = new LoginLimiter(db);
   const registry = registerBuiltinNodes(new NodeRegistry());
 
-  const app = createApp({ db, store: new DatabaseClient(db), sessions, registry, secureCookies });
+  const app = createApp({ db, store: new DatabaseClient(db), sessions, registry, loginLimiter, secureCookies, trustProxy });
   const port = parseInt(process.env.PORT || '3000', 10);
 
   app.listen(port, () => {
     console.log(`✓ API server listening on http://localhost:${port}`);
+    if (!secureCookies) {
+      console.warn('! COOKIE_SECURE=false: the session cookie is sent over plain HTTP. For localhost only.');
+    }
   });
+
+  // Asked once: a role that can do more than the API needs is reported, not refused.
+  checkRole(db)
+    .then((warnings) => warnings.forEach((warning) => console.warn(`! ${warning}`)))
+    .catch((error) => console.warn(`! Could not check the database role: ${error instanceof Error ? error.message : error}`));
 }

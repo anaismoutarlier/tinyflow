@@ -1,15 +1,24 @@
 # TinyFlow self-hosted stack.
 #
 # First run:
-#   cp .env.example .env            # set POSTGRES_PASSWORD and TINYFLOW_ADMIN_*
+#   cp .env.example .env            # set the three database passwords and TINYFLOW_ADMIN_*
 #   docker compose up -d postgres
-#   docker compose run --rm setup   # migrates + creates the superadmin (idempotent)
+#   docker compose run --rm setup   # migrates, gives the API's and the worker's database
+#                                   # roles their passwords, creates the superadmin (idempotent)
 #   docker compose up -d api worker
 #
 # The setup service is behind a profile so plain `docker compose up` never
 # starts it; it only runs when invoked explicitly.
+#
+# Three database roles, three connection strings. Only setup connects as
+# POSTGRES_USER, which owns the tables. The API and the worker connect as
+# tinyflow_api and tinyflow_worker, which may read and write the tables they
+# need and nothing else. Their passwords go into the connection strings as
+# they are, which is why setup accepts only letters, digits, and - . _ ~ in them.
 
 x-database-url: &database-url postgresql://${POSTGRES_USER:-tinyflow}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-tinyflow}
+x-api-database-url: &api-database-url postgresql://tinyflow_api:${TINYFLOW_API_DB_PASSWORD:?set TINYFLOW_API_DB_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-tinyflow}
+x-worker-database-url: &worker-database-url postgresql://tinyflow_worker:${TINYFLOW_WORKER_DB_PASSWORD:?set TINYFLOW_WORKER_DB_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-tinyflow}
 
 services:
   postgres:
@@ -32,6 +41,8 @@ services:
     command: pnpm --filter @tinyflow/cli run setup --non-interactive
     environment:
       DATABASE_URL: *database-url
+      TINYFLOW_API_DB_PASSWORD: ${TINYFLOW_API_DB_PASSWORD:?set TINYFLOW_API_DB_PASSWORD in .env}
+      TINYFLOW_WORKER_DB_PASSWORD: ${TINYFLOW_WORKER_DB_PASSWORD:?set TINYFLOW_WORKER_DB_PASSWORD in .env}
       TINYFLOW_ADMIN_USERNAME: ${TINYFLOW_ADMIN_USERNAME:?set TINYFLOW_ADMIN_USERNAME in .env}
       TINYFLOW_ADMIN_PASSWORD: ${TINYFLOW_ADMIN_PASSWORD:?set TINYFLOW_ADMIN_PASSWORD in .env}
     depends_on:
@@ -44,8 +55,10 @@ services:
     ports:
       - "${PORT:-3000}:3000"
     environment:
-      DATABASE_URL: *database-url
-      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      API_DATABASE_URL: *api-database-url
+      # Passed through as they are. Not set means: Secure cookies, no trusted proxy.
+      COOKIE_SECURE: ${COOKIE_SECURE:-}
+      TRUST_PROXY: ${TRUST_PROXY:-}
     depends_on:
       postgres:
         condition: service_healthy
@@ -54,7 +67,7 @@ services:
     build: .
     command: pnpm --filter @tinyflow/worker dev
     environment:
-      DATABASE_URL: *database-url
+      WORKER_DATABASE_URL: *worker-database-url
     depends_on:
       postgres:
         condition: service_healthy

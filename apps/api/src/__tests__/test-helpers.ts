@@ -3,7 +3,7 @@ import { seedUser, type TestDatabase } from "@tinyflow/database/testing";
 import { NodeRegistry } from "@tinyflow/engine";
 import { registerBuiltinNodes } from "@tinyflow/nodes";
 import type { NodeKind, WorkflowDefinition, WorkflowEdge, WorkflowNode } from "@tinyflow/schemas";
-import { SESSION_COOKIE, type SessionLike } from "../auth.js";
+import { SESSION_COOKIE, type LoginLimiterLike, type SessionLike } from "../auth.js";
 import { createApp } from "../main.js";
 
 /** A valid node/edge/workflow id for the number `n`. */
@@ -13,6 +13,14 @@ export const USER_ID = id(700);
 
 /** `Cookie` header of a session the test app accepts. */
 export const SESSION = `${SESSION_COOKIE}=valid-session`;
+
+/** A limiter that lets every login through. For tests of everything but the limit. */
+export const allowEveryLogin: LoginLimiterLike = {
+	async attempt() {
+		return { allowed: true };
+	},
+	async succeeded() {},
+};
 
 export interface TestApp {
 	app: Express;
@@ -39,7 +47,7 @@ export function makeTestApp(): TestApp {
 	// A request that gets as far as the store fails (500), which is what a test using this app should see.
 	const store = {} as never;
 
-	return { app: createApp({ db, store, sessions, registry }), registry };
+	return { app: createApp({ db, store, sessions, registry, loginLimiter: allowEveryLogin }), registry };
 }
 
 export interface TestUser {
@@ -57,6 +65,10 @@ export interface DatabaseTestApp extends TestApp {
  * The app on a real database (decision P1), with two signed-in users, so that
  * a test can ask for one user's workflow as the other. Each call adds two
  * users to the test database.
+ *
+ * The app is connected as the API's role and has that role's grants only, as
+ * in production; the users are seeded as the owner of the tables, which the
+ * API cannot do.
  */
 export async function makeDatabaseTestApp(t: TestDatabase): Promise<DatabaseTestApp> {
 	const registry = registerBuiltinNodes(new NodeRegistry());
@@ -80,7 +92,7 @@ export async function makeDatabaseTestApp(t: TestDatabase): Promise<DatabaseTest
 	const alice = await signIn("alice");
 	const bob = await signIn("bob");
 
-	return { app: createApp({ db: t.pool, store: t.db, sessions, registry }), registry, alice, bob };
+	return { app: createApp({ db: t.api.pool, store: t.api.db, sessions, registry, loginLimiter: allowEveryLogin }), registry, alice, bob };
 }
 
 /** A node with the id `id(n)`. The default config is one every built-in node accepts except `set` and `ifElse`. */

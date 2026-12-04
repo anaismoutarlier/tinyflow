@@ -183,7 +183,7 @@ describe.skipIf(!url)("POST /api/runs/:runId/cancel", { timeout: 30_000 }, () =>
 	// --- Workers ---
 
 	const newWorker = (options: Partial<WorkerOptions> = {}) =>
-		new WorkflowWorker({ store: t.db, registry, logger: { log: () => {} }, log: () => {}, retryDelayMs: 0, pollIntervalMs: 5, ...options });
+		new WorkflowWorker({ store: t.worker.db, registry, logger: { log: () => {} }, log: () => {}, retryDelayMs: 0, pollIntervalMs: 5, ...options });
 
 	/** Lets a worker process every job that is due. */
 	async function workAll(worker = newWorker()): Promise<void> {
@@ -408,10 +408,10 @@ describe.skipIf(!url)("POST /api/runs/:runId/cancel", { timeout: 30_000 }, () =>
 
 		it("skips a step whose job a worker had taken but not begun when the cancel arrived", async () => {
 			const runId = await newRun(alice);
-			const beginAttempt = t.db.beginAttempt.bind(t.db);
+			const beginAttempt = t.worker.db.beginAttempt.bind(t.worker.db);
 			let res: request.Response | undefined;
 			// The cancel arrives between the worker's claim and its first write.
-			vi.spyOn(t.db, "beginAttempt").mockImplementationOnce(async (lease) => {
+			vi.spyOn(t.worker.db, "beginAttempt").mockImplementationOnce(async (lease) => {
 				res = await cancel(alice, runId);
 				return beginAttempt(lease);
 			});
@@ -445,8 +445,8 @@ describe.skipIf(!url)("POST /api/runs/:runId/cancel", { timeout: 30_000 }, () =>
 		it("is canceled by a second request once the lease of a worker that died has ended", async () => {
 			const runId = await newRun(alice);
 			// A worker that takes the trigger step and is never heard of again.
-			const job = (await t.db.claimJob("dead-worker", 30))!;
-			await t.db.beginAttempt({ jobId: job.id, workerId: "dead-worker", leaseToken: job.lease_token, stepExecutionId: job.step_execution_id });
+			const job = (await t.worker.db.claimJob("dead-worker", 30))!;
+			await t.worker.db.beginAttempt({ jobId: job.id, workerId: "dead-worker", leaseToken: job.lease_token, stepExecutionId: job.step_execution_id });
 
 			const first = await cancel(alice, runId);
 			await expireLease(t.pool, job.id);

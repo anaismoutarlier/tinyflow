@@ -19,7 +19,19 @@ export interface AuthenticatedRequest extends Request {
   userId: string;
 }
 
-export interface CookieOptions {
+/**
+ * The subset of @tinyflow/auth's LoginLimiter the API depends on.
+ * `attempt` is asked before a password is checked and counts the login as a
+ * failure; `succeeded` takes that back when the login turned out right.
+ */
+export interface LoginLimiterLike {
+  attempt(address: string): Promise<{ allowed: true } | { allowed: false; retryAfterSeconds: number }>;
+  succeeded(address: string): Promise<void>;
+}
+
+export interface AuthOptions {
+  loginLimiter: LoginLimiterLike;
+  /** Marks the session cookie Secure, so that it is sent over HTTPS only. Default true. */
   secureCookies?: boolean;
 }
 
@@ -47,16 +59,29 @@ export function requireAuth(sessions: SessionLike): RequestHandler {
 export function createAuthRouter(
   db: Pool,
   sessions: SessionLike,
-  options: CookieOptions = {}
+  options: AuthOptions
 ): Router {
   const router = Router();
-  const secure = options.secureCookies ?? false;
+  const secure = options.secureCookies ?? true;
+  const limiter = options.loginLimiter;
 
   router.post('/auth/login', async (req, res, next) => {
     try {
       const { username, password } = (req.body ?? {}) as Record<string, unknown>;
       if (typeof username !== 'string' || typeof password !== 'string') {
         sendError(res, 400, 'VALIDATION_FAILED', 'username and password are required');
+        return;
+      }
+
+      // The limit is per client address (req.ip follows the "trust proxy"
+      // setting). It is asked first: an address over the limit costs neither
+      // a user lookup nor a bcrypt comparison, and learns nothing about the
+      // password it sent.
+      const address = req.ip ?? 'unknown';
+      const attempt = await limiter.attempt(address);
+      if (!attempt.allowed) {
+        res.set('Retry-After', String(attempt.retryAfterSeconds));
+        sendError(res, 429, 'RATE_LIMITED', 'Too many failed logins from this address. Try again later.');
         return;
       }
 
@@ -74,6 +99,7 @@ export function createAuthRouter(
         return;
       }
 
+      await limiter.succeeded(address);
       const { token, expiresAt } = await sessions.create(user.id);
       res.cookie(SESSION_COOKIE, token, { ...baseCookieOptions(secure), expires: expiresAt });
       res.json({ userId: user.id });

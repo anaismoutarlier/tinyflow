@@ -286,7 +286,7 @@ The HTTP API is the only way to manage and start workflows. The visual editor, `
 | Auth          | Everything under `/api` sits behind `requireAuth`, except `POST /api/hooks/:webhookToken` (Phase 4). `/auth/*` and `/health` stay where they are.                                                                                                               |
 | Ownership     | A workflow belongs to `workflows.owner_id`; a run belongs to the owner of its workflow. A resource of another user is answered exactly like a missing one: `404`. So is an ID that is not a UUID.                                                               |
 | Errors        | `{ "error": "<message>", "code": "<CODE>", "details": [...] }`. `error` stays a string, so the existing auth responses remain valid; `code` is what clients branch on; `details` is optional.                                                                   |
-| Status codes  | `400` malformed request (Zod issues in `details`). `401` no session. `404` unknown or not owned. `409` the request is fine but the resource is in the wrong state. `413` body too large. `422` the draft has structural errors (validator errors in `details`). |
+| Status codes  | `400` malformed request (Zod issues in `details`). `401` no session. `404` unknown or not owned. `409` the request is fine but the resource is in the wrong state. `413` body too large. `422` the draft has structural errors (validator errors in `details`). `429 RATE_LIMITED` with a `Retry-After` header, at the login only: too many failed logins from the client's address (§12.1). |
 | Success codes | `200` read or update. `201` with a `Location` header for a created workflow or version. `202` for a created run, because nothing has executed yet, and for a cancel that waits for a step to end (§11.4).                                                                                                           |
 | Collections   | `{ "<plural>": [...], "nextCursor": "<opaque>" \| null }`, with `?limit=` (default 50, at most 200) and `?cursor=`. Keyset pagination on `(created_at, id)`, so a list stays stable while runs are being created. The steps of a run are the exception: all of them in one answer (§11.4).                                               |
 | Body limits   | Workflow definitions up to 1 MB. Trigger payloads up to 256 KiB, the limit a step output already has (`LIMITS.nodeOutputBytes`), checked with the same `findJsonProblem` the executor uses. A payload with a `__proto__` key is refused. The statuses are in §11.4. |
@@ -506,33 +506,60 @@ Proposed on 2026-11-29. The text above assumes the recommendation in each row.
 | Malicious expressions                 | Restricted grammar, no `eval`                                                                                |
 | Arbitrary code execution              | No Code node in v1                                                                                           |
 | The database reached without the API  | PostgreSQL on a private network only, a password per role, TLS when the database is not local (section 12.1) |
-| A compromised API or worker process   | Database roles of their own that cannot change the schema (Phase 2, step 8)                                  |
+| A compromised API or worker process   | Database roles of their own that cannot change the schema and reach only the tables they need (section 12.1) |
 | A query that forgets its owner filter | Row-level security (Phase 3)                                                                                 |
-| Password guessing at the login        | bcrypt, one answer for an unknown user and a wrong password, a limit on failed logins (Phase 2, step 8)     |
+| Password guessing at the login        | bcrypt, one answer for an unknown user and a wrong password, a limit on failed logins (section 12.1)        |
 
 For a public demo, do not allow anonymous users to send arbitrary outbound HTTP requests. Use mocked endpoints or a strict allowlist.
 
 ### 12.1 Database access
 
-Reviewed on 2026-12-04, at the end of Phase 2 step 7. **Nothing in PostgreSQL restricts access to the routes of the API today.** What stands between a caller and the data is this:
+Reviewed on 2026-12-04, at the end of Phase 2 step 7; this section describes the state after step 8 (access hardening), built the same day. What stands between a caller and the data:
 
-| Layer      | What it does                                                                                                                                                                                                 | What it does not do                                                                                                                              |
-| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Network    | In `docker-compose.yml` the `postgres` service publishes no port. Only the `api`, `worker`, and `setup` containers reach it, and only `api` publishes one.                                                    | A PostgreSQL that runs on the host for development listens on `localhost:5432`; the password is then the only protection.                        |
-| Credential | One role with a password from `.env`, which is neither in git nor in the image.                                                                                                                              | The role is the one the `postgres` image creates: a superuser. The API, the worker, and the migrations share it. No connection uses TLS.         |
-| API        | The session check comes before anything else under `/api`. Every `DatabaseClient` method a route calls takes the owner's ID and filters on it. All values are bound parameters. Strict schemas, size limits. | The owner filter is application code. No grant and no policy backs it: PostgreSQL would run a query written without it.                          |
-| Login      | bcrypt (cost 12), the same answer and the same bcrypt work for an unknown user and a wrong password, a session token stored only as its SHA-256 hash, `httpOnly` and `SameSite=Lax` cookie.                         | Failed logins are not limited. The cookie is `Secure` only when `COOKIE_SECURE=true` or `NODE_ENV=production`; the compose file defaults to off. |
+| Layer      | What it does | What it does not do |
+| ---------- | ------------ | ------------------- |
+| Network    | In `docker-compose.yml` the `postgres` service publishes no port. Only the `api`, `worker`, and `setup` containers reach it, and only `api` publishes one. A connection string with `sslmode=verify-full` encrypts the connection and checks the server's certificate. | A PostgreSQL that runs on the host for development listens on `localhost:5432`; the passwords are then the only protection. TLS is not enforced: a connection string without `sslmode` connects unencrypted, also to a remote host. |
+| Credential | Three roles, each with a password of its own from `.env`, which is neither in git nor in the image. The owner of the tables is used by the setup wizard only. The API connects as `tinyflow_api`, the worker as `tinyflow_worker`: no superuser, no schema changes, and only the table privileges listed below. | A service that is given the owner's connection string runs with the owner's rights; it logs a warning at startup and is not refused. Within its tables, a role reads and writes every user's rows. |
+| API        | The session check comes before anything else under `/api`. Every `DatabaseClient` method a route calls takes the owner's ID and filters on it. All values are bound parameters. Strict schemas, size limits. | The owner filter is application code. No policy backs it: PostgreSQL would run a query written without it (Phase 3). |
+| Login      | bcrypt (cost 12), the same answer and the same bcrypt work for an unknown user and a wrong password, a session token stored only as its SHA-256 hash, an `httpOnly`, `SameSite=Lax`, and `Secure` cookie, and a limit on failed logins per client address. | The limit does not stop an attacker with many addresses. `COOKIE_SECURE=false` takes `Secure` off for `http://localhost`, and nothing checks that it is used only there. |
 
-Two paths to the data are not routes, by design: the worker (its queue methods `claimJob`, `beginAttempt`, `loadStepContext`, `completeStep`, and `failStep` take no owner) and the setup wizard (migrations, the admin user). Whoever holds a `DATABASE_URL` has everything.
+Two paths to the data are not routes, by design: the worker (its queue methods `claimJob`, `beginAttempt`, `loadStepContext`, `completeStep`, and `failStep` take no owner) and the setup wizard (migrations, role passwords, the admin user). Whoever holds the owner's `DATABASE_URL` has everything; whoever holds the API's or the worker's connection string has the rows of the tables below.
 
-**Phase 2, step 8: access hardening.** Four changes, none of which alters a route's behavior except the login:
+**The roles.** Migration `005_access_hardening.sql` creates `tinyflow_api` and `tinyflow_worker` when they do not exist, without a login, and grants them `USAGE` on the schema and these privileges. It also revokes `CREATE` on the schema from `PUBLIC`.
 
-- **Roles.** The role that owns the tables is used for migrations only. The API and the worker each connect with a role of their own that can read and write rows in the tables it needs and nothing else: no schema changes, no superuser rights. This is also what row-level security needs, because PostgreSQL does not apply policies to a superuser or to the owner of a table.
-- **TLS** for connections to a database that is not on the local or the compose network.
-- **A limit on failed logins.**
-- **`Secure` session cookies unless a local setup switches them off.**
+| Table | `tinyflow_api` | `tinyflow_worker` |
+| ----- | -------------- | ----------------- |
+| `users` | `SELECT` | none |
+| `sessions` | `SELECT`, `INSERT`, `UPDATE`, `DELETE` | none |
+| `login_failures` | `SELECT`, `INSERT`, `DELETE` | none |
+| `workflows`, `workflow_drafts` | `SELECT`, `INSERT`, `UPDATE` | none |
+| `workflow_versions`, `draft_snapshots` | `SELECT`, `INSERT` | `SELECT` |
+| `runs` | `SELECT`, `INSERT`, `UPDATE` | `SELECT`, `UPDATE` |
+| `step_executions` | `SELECT`, `INSERT`, `UPDATE` | `SELECT`, `INSERT`, `UPDATE` |
+| `step_attempts` | `SELECT`, `UPDATE` | `SELECT`, `INSERT`, `UPDATE` |
+| `jobs` | `SELECT`, `INSERT`, `DELETE` | `SELECT`, `INSERT`, `UPDATE`, `DELETE` |
+| `trigger_deliveries` | `SELECT`, `INSERT`, `UPDATE` | none |
+| `credentials`, `schema_migrations` | none | none |
 
-The scope is in [PHASE_2_PLAN.md, step 8](PHASE_2_PLAN.md#step-8--access-hardening); the points to decide before it is coded are in [PHASE_2_HANDOFF.md](PHASE_2_HANDOFF.md#step-8--access-hardening).
+- **Each of the 46 privileges is needed.** Taken away one at a time, every one of them makes tests of the API or the worker suite fail (measured on 2026-12-04). The suites themselves connect as the two roles: `createTestDatabase` hands out a pool for each role besides the owner's, and only seeding uses the owner's. `packages/database/src/__tests__/roles.test.ts` pins the table above, privilege by privilege, and what is refused: schema changes, `TRUNCATE`, creating roles, and every table marked "none".
+- **What the grants still allow.** The API's role can cancel runs, which is why it updates `step_executions` and `step_attempts` and deletes `jobs`. Neither role can delete a workflow, a version, a run, or a step; neither can write `users`, so a compromised API cannot create an admin or change a password hash. It can read the password hashes, which the login needs.
+- **Roles belong to the server, grants to the schema the migration ran in.** The role names are fixed. Two installations on one PostgreSQL server share the two roles and their passwords. A later migration that adds a table must grant on it; nothing is granted by default.
+- **How a role gets its login.** The setup wizard, after the migrations, runs `ALTER ROLE … LOGIN PASSWORD …` for each role whose password it was given (`TINYFLOW_API_DB_PASSWORD`, `TINYFLOW_WORKER_DB_PASSWORD`, or a prompt), on every run, so a second run changes a password. A role without a password is left as it is. The statement carries the password; a server that logs statements logs it. The role that runs the wizard needs `CREATEROLE` (the `postgres` image's user is a superuser). A role password has at least 8 characters from `A–Z a–z 0–9 - . _ ~`, because `docker-compose.yml` puts it into a connection string unchanged.
+- **Which connection string a process reads.** The CLI and the migrations: `DATABASE_URL`, the owner's. The API: `API_DATABASE_URL`; the worker: `WORKER_DATABASE_URL`; each falls back to `DATABASE_URL` when its own is not set. Under compose there is no fallback in practice: the file gives each service only its own string and refuses to start without the two passwords. The fallback is for a process started by hand or by another orchestration.
+- **The check at startup.** The API and the worker ask PostgreSQL once who they are (`checkRole`) and log a warning when the role is a superuser or may create tables in its schema. They start either way.
+
+**TLS.** No code sets an `ssl` option; the connection string decides. With `pg` 8.23.1, `sslmode=verify-full` means an encrypted connection with the certificate checked against the certificate authorities Node.js trusts, or against `sslrootcert`. The same holds today for `prefer`, `require`, and `verify-ca`, and `pg` warns that its next major version will weaken those three to what libpq does; `verify-full` is therefore the one to write. `sslmode=no-verify` encrypts without checking the certificate. A test pins these readings. No real TLS connection has been made yet; the first is at deployment (Phase 6).
+
+**The limit on failed logins.** `LoginLimiter` in `packages/auth`, on the table `login_failures` (`address`, `failed_at`) of migration `005`:
+
+- Ten failures within fifteen minutes from one client address, then `429 RATE_LIMITED` with `Retry-After` (the seconds until the oldest failure leaves the window) for every login from that address, the right password included. The message is "Too many failed logins from this address. Try again later."; there are no `details`.
+- An attempt is recorded before bcrypt runs and deleted with the address's other rows when the login succeeds. Logins that arrive together therefore cannot pass the limit, and a refused login costs no bcrypt work and is not counted, so the block ends fifteen minutes after the tenth failure however often the client tries.
+- A body that is not a username and a password is a `400` and is not counted.
+- Not per username: with one admin, anyone could lock the admin out by failing on purpose. From another address the admin logs in while the first is blocked.
+- Rows older than the window are deleted on every attempt, for all addresses. Every attempt takes one advisory lock for the length of a short transaction; logins are serialized by it, which is fine at ten per address and would not be for a public sign-in.
+- **The address** is Express's `req.ip`. `TRUST_PROXY` (a number of proxies or a list of addresses) is handed to Express's `trust proxy`; without it the address is the one that connected, and `X-Forwarded-For` is ignored. `TRUST_PROXY=true` is refused at startup: it would let a client name any address as its own.
+
+**The cookie.** `Secure` unless `COOKIE_SECURE=false`; `NODE_ENV` is no longer looked at. Any other value than `true`, `false`, or empty stops the API at startup. Compose passes the variable through without a default; `.env.example` sets `false` for the quick start on `http://localhost`, and the API logs a warning while it is off.
 
 **Phase 3: row-level security.** The owner check moves into PostgreSQL as a second line behind the filters in the queries, which stay (two independent checks, and the queries remain correct for a role that policies do not apply to).
 

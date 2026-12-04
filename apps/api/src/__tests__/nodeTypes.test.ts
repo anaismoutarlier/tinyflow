@@ -4,7 +4,7 @@ import { NodeRegistry } from "@tinyflow/engine";
 import { builtinNodes } from "@tinyflow/nodes";
 import { NodeKindSchema, NodeTypesResponseSchema, type NodeType } from "@tinyflow/schemas";
 import { createApp } from "../main.js";
-import { SESSION, makeTestApp } from "./test-helpers.js";
+import { SESSION, allowEveryLogin, makeTestApp } from "./test-helpers.js";
 
 async function catalog(): Promise<NodeType[]> {
 	const res = await request(makeTestApp().app).get("/api/node-types").set("Cookie", SESSION);
@@ -55,7 +55,7 @@ describe("GET /api/node-types", () => {
 		const registry = new NodeRegistry();
 		registry.register(builtinNodes[0]);
 		const sessions = { create: async () => ({ token: "t", expiresAt: new Date() }), validate: async () => "user-1", destroy: async () => {} };
-		const app = createApp({ db: {} as never, store: {} as never, sessions, registry });
+		const app = createApp({ db: {} as never, store: {} as never, sessions, registry, loginLimiter: allowEveryLogin });
 
 		const res = await request(app).get("/api/node-types").set("Cookie", "tinyflow_session=t");
 

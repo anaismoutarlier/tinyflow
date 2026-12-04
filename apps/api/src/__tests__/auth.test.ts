@@ -4,7 +4,7 @@ import { hashPassword } from '@tinyflow/auth';
 import { NodeRegistry } from '@tinyflow/engine';
 import { registerBuiltinNodes } from '@tinyflow/nodes';
 import { createApp } from '../main.js';
-import { SESSION_COOKIE } from '../auth.js';
+import { SESSION_COOKIE, type LoginLimiterLike } from '../auth.js';
 
 interface FakeUser {
   id: string;
@@ -13,14 +13,32 @@ interface FakeUser {
 }
 
 function createFakeDb(users: FakeUser[]) {
-  return {
+  const lookups: unknown[] = [];
+  const db = {
     async query(text: string, params?: unknown[]) {
       if (text.includes('FROM users')) {
+        lookups.push(params?.[0]);
         return { rows: users.filter((u) => u.username === params?.[0]) };
       }
       return { rows: [] };
     }
-  } as never;
+  };
+  return { db: db as never, lookups };
+}
+
+/** A limiter that answers what the test says and records what it was asked. */
+function createFakeLimiter(blockedFor?: number) {
+  const calls: string[] = [];
+  const limiter: LoginLimiterLike = {
+    async attempt(address) {
+      calls.push(`attempt ${address}`);
+      return blockedFor === undefined ? { allowed: true } : { allowed: false, retryAfterSeconds: blockedFor };
+    },
+    async succeeded(address) {
+      calls.push(`succeeded ${address}`);
+    }
+  };
+  return { limiter, calls };
 }
 
 function createFakeSessions() {
@@ -50,12 +68,30 @@ beforeAll(async () => {
   adminHash = await hashPassword('correct-password');
 });
 
-function makeApp(options: { secureCookies?: boolean } = {}) {
+interface MakeAppOptions {
+  /** 'default' leaves the choice to the app, as main.ts does when it is given no setting. */
+  secureCookies?: boolean | 'default';
+  /** Seconds the limiter tells every login to wait. Left out, it allows every login. */
+  blockedFor?: number;
+  trustProxy?: number | string[];
+}
+
+function makeApp(options: MakeAppOptions = {}) {
   const sessions = createFakeSessions();
-  const db = createFakeDb([{ id: 'user-1', username: 'admin', password_hash: adminHash }]);
+  const { db, lookups } = createFakeDb([{ id: 'user-1', username: 'admin', password_hash: adminHash }]);
+  const { limiter, calls: limiterCalls } = createFakeLimiter(options.blockedFor);
   const registry = registerBuiltinNodes(new NodeRegistry());
-  const app = createApp({ db, store: {} as never, sessions, registry, secureCookies: options.secureCookies ?? false });
-  return { app, sessions };
+  const secureCookies = options.secureCookies === 'default' ? {} : { secureCookies: options.secureCookies ?? false };
+  const app = createApp({
+    db,
+    store: {} as never,
+    sessions,
+    registry,
+    loginLimiter: limiter,
+    ...secureCookies,
+    ...(options.trustProxy === undefined ? {} : { trustProxy: options.trustProxy })
+  });
+  return { app, sessions, lookups, limiterCalls };
 }
 
 describe('POST /auth/login', () => {
@@ -104,6 +140,154 @@ describe('POST /auth/login', () => {
     const res = await request(app).post('/auth/login').send({ username: 'admin' });
     expect(res.status).toBe(400);
     expect(res.body).toEqual({ error: 'username and password are required', code: 'VALIDATION_FAILED' });
+  });
+});
+
+describe('the session cookie over HTTPS', () => {
+  it('is Secure when the app is given no setting', async () => {
+    const { app } = makeApp({ secureCookies: 'default' });
+    const res = await request(app)
+      .post('/auth/login')
+      .send({ username: 'admin', password: 'correct-password' });
+
+    expect(res.status).toBe(200);
+    expect(res.headers['set-cookie']?.[0]).toMatch(/; Secure/);
+  });
+
+  it('is cleared with the attributes it was set with, so that the browser drops it', async () => {
+    const { app } = makeApp({ secureCookies: 'default' });
+    const logout = await request(app).post('/auth/logout').set('Cookie', `${SESSION_COOKIE}=whatever`);
+
+    expect(logout.headers['set-cookie']?.[0]).toMatch(/; Secure/);
+    expect(logout.headers['set-cookie']?.[0]).toContain('HttpOnly');
+  });
+
+  it('is not Secure only when that is switched off', async () => {
+    const { app } = makeApp({ secureCookies: false });
+    const res = await request(app)
+      .post('/auth/login')
+      .send({ username: 'admin', password: 'correct-password' });
+    expect(res.headers['set-cookie']?.[0]).not.toContain('Secure');
+  });
+});
+
+describe('the limit on failed logins', () => {
+  const login = (app: ReturnType<typeof makeApp>['app'], password: string) =>
+    request(app).post('/auth/login').send({ username: 'admin', password });
+
+  it('asks the limiter before it looks at the user, and tells it when the login was right', async () => {
+    const { app, limiterCalls } = makeApp();
+
+    expect((await login(app, 'correct-password')).status).toBe(200);
+
+    expect(limiterCalls).toHaveLength(2);
+    const address = limiterCalls[0].replace('attempt ', '');
+    expect(address).toMatch(/127\.0\.0\.1|::1/);
+    expect(limiterCalls).toEqual([`attempt ${address}`, `succeeded ${address}`]);
+  });
+
+  it('leaves a failed login counted', async () => {
+    const { app, limiterCalls } = makeApp();
+
+    expect((await login(app, 'nope')).status).toBe(401);
+    expect((await request(app).post('/auth/login').send({ username: 'ghost', password: 'nope' })).status).toBe(401);
+
+    expect(limiterCalls).toHaveLength(2);
+    expect(limiterCalls.every((call) => call.startsWith('attempt '))).toBe(true);
+  });
+
+  it('answers 429 with Retry-After when the limiter refuses', async () => {
+    const { app } = makeApp({ blockedFor: 42 });
+    const res = await login(app, 'nope');
+
+    expect(res.status).toBe(429);
+    expect(res.headers['retry-after']).toBe('42');
+    expect(res.body).toEqual({ error: 'Too many failed logins from this address. Try again later.', code: 'RATE_LIMITED' });
+  });
+
+  it('refuses before the user is looked up and the password checked, the right password included', async () => {
+    const { app, lookups, sessions, limiterCalls } = makeApp({ blockedFor: 42 });
+    await login(app, 'nope'); // the first request of an app pays for setting it up
+    const started = Date.now();
+    const res = await login(app, 'correct-password');
+    const elapsed = Date.now() - started;
+
+    expect(res.status).toBe(429);
+    expect(res.headers['set-cookie']).toBeUndefined();
+    expect(lookups).toEqual([]);
+    expect(sessions.active.size).toBe(0);
+    expect(limiterCalls).toHaveLength(2);
+    // A bcrypt comparison alone takes longer than this.
+    expect(elapsed).toBeLessThan(150);
+  });
+
+  it('does not count a request that is no login attempt', async () => {
+    const { app, limiterCalls } = makeApp({ blockedFor: 42 });
+
+    const malformed = await request(app).post('/auth/login').send({ username: 'admin' });
+    expect(malformed.status).toBe(400);
+    expect((await request(app).post('/auth/logout')).status).toBe(200);
+    expect((await request(app).get('/auth/me')).status).toBe(401);
+
+    expect(limiterCalls).toEqual([]);
+  });
+
+  it('answers 500 and creates no session when the limiter fails', async () => {
+    const sessions = createFakeSessions();
+    const { db, lookups } = createFakeDb([{ id: 'user-1', username: 'admin', password_hash: adminHash }]);
+    const loginLimiter: LoginLimiterLike = {
+      async attempt() {
+        throw new Error('sensitive internal driver detail');
+      },
+      async succeeded() {}
+    };
+    const app = createApp({ db, store: {} as never, sessions, registry: registerBuiltinNodes(new NodeRegistry()), loginLimiter });
+
+    const res = await login(app, 'correct-password');
+
+    expect(res.status).toBe(500);
+    expect(res.body).toEqual({ error: 'Internal server error', code: 'INTERNAL_ERROR' });
+    expect(lookups).toEqual([]);
+    expect(sessions.active.size).toBe(0);
+  });
+});
+
+describe('the address a login is counted for', () => {
+  const loginFrom = (app: ReturnType<typeof makeApp>['app'], forwardedFor: string) =>
+    request(app).post('/auth/login').set('X-Forwarded-For', forwardedFor).send({ username: 'admin', password: 'nope' });
+
+  it('is the one that connected when no proxy is trusted: the header is only what the client says', async () => {
+    const { app, limiterCalls } = makeApp();
+    await loginFrom(app, '203.0.113.9');
+
+    expect(limiterCalls).toHaveLength(1);
+    expect(limiterCalls[0]).not.toContain('203.0.113.9');
+    expect(limiterCalls[0]).toMatch(/127\.0\.0\.1|::1/);
+  });
+
+  it('is the one the proxy saw when one proxy is trusted', async () => {
+    const { app, limiterCalls } = makeApp({ trustProxy: 1 });
+    await loginFrom(app, '203.0.113.9');
+
+    expect(limiterCalls).toEqual(['attempt 203.0.113.9']);
+  });
+
+  it('is the last one the proxy added, whatever the client wrote in front of it', async () => {
+    const { app, limiterCalls } = makeApp({ trustProxy: 1 });
+    await loginFrom(app, '198.51.100.1, 203.0.113.9');
+
+    expect(limiterCalls).toEqual(['attempt 203.0.113.9']);
+  });
+
+  it('is found behind proxies that are trusted by address', async () => {
+    const { app, limiterCalls } = makeApp({ trustProxy: ['loopback', '10.0.0.0/8'] });
+    await loginFrom(app, '198.51.100.1, 203.0.113.9, 10.1.2.3');
+
+    expect(limiterCalls).toEqual(['attempt 203.0.113.9']);
+  });
+
+  it('cannot be configured with something that is no address', () => {
+    expect(() => makeApp({ trustProxy: ['not-an-address'] })).toThrow(/invalid IP address/);
   });
 });
 

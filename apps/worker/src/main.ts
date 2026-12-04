@@ -1,5 +1,5 @@
 import { Pool } from "pg";
-import { DatabaseClient } from "@tinyflow/database";
+import { DatabaseClient, checkRole, resolveConnectionString } from "@tinyflow/database";
 import { NodeRegistry } from "@tinyflow/engine";
 import { registerBuiltinNodes } from "@tinyflow/nodes";
 import { createNodeLogger, createWorkerLog } from "./logger.js";
@@ -11,13 +11,16 @@ import { WorkflowWorker } from "./worker.js";
 
 const log = createWorkerLog();
 
-const connectionString = process.env.DATABASE_URL;
+// The worker's own role (tinyflow_worker) when the setup wizard has given it a
+// password; the role of DATABASE_URL otherwise, which is warned about below.
+const connectionString = resolveConnectionString(process.env, "WORKER_DATABASE_URL");
 if (!connectionString) {
-	log({ level: "error", message: "DATABASE_URL is not set. Copy .env.example to .env or run the setup wizard first." });
+	log({ level: "error", message: "WORKER_DATABASE_URL is not set, and neither is DATABASE_URL. Copy .env.example to .env or run the setup wizard first." });
 	process.exit(1);
 }
 
-const db = new DatabaseClient(new Pool({ connectionString }));
+const pool = new Pool({ connectionString });
+const db = new DatabaseClient(pool);
 const worker = new WorkflowWorker({
 	store: db,
 	registry: registerBuiltinNodes(new NodeRegistry()),
@@ -41,5 +44,12 @@ async function shutdown(signal: string): Promise<void> {
 
 process.on("SIGTERM", () => void shutdown("SIGTERM"));
 process.on("SIGINT", () => void shutdown("SIGINT"));
+
+// Asked once: a role that can do more than the worker needs is reported, not refused.
+checkRole(pool)
+	.then((warnings) => warnings.forEach((message) => log({ level: "warn", message, workerId: worker.workerId })))
+	.catch((error) =>
+		log({ level: "warn", message: `Could not check the database role: ${error instanceof Error ? error.message : String(error)}`, workerId: worker.workerId }),
+	);
 
 void worker.start();

@@ -79,8 +79,10 @@ describe.skipIf(!url)("migration 004 on a database that holds Phase 1 data", () 
 		if (phase1Dir) await rm(phase1Dir, { recursive: true, force: true });
 	});
 
-	it("applies as the only pending migration", () => {
-		expect(applied).toEqual(["004_http_api.sql"]);
+	it("applies as the first pending migration, and the ones after it apply on top", () => {
+		expect(applied[0]).toBe("004_http_api.sql");
+		expect(applied).toEqual([...applied].sort());
+		expect(applied).toContain("005_access_hardening.sql");
 	});
 
 	it("fills in the workflow of every existing run from its version", async () => {

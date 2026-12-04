@@ -23,6 +23,7 @@ export const ApiErrorCodeSchema = z.enum([
 	"PAYLOAD_TOO_LARGE", // 413: the request body, or the trigger payload in it
 	"UNSUPPORTED_MEDIA_TYPE", // 415: a body that is not application/json
 	"WORKFLOW_INVALID", // 422: the draft has structural errors and cannot be published or run
+	"RATE_LIMITED", // 429: too many failed logins from this address; the Retry-After header says when to try again
 	"INTERNAL_ERROR", // 500
 ]);
 

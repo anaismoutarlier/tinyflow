@@ -1,6 +1,6 @@
-# TinyFlow Phase 2 Handoff (steps 8 and 9)
+# TinyFlow Phase 2 Handoff (step 9)
 
-**Status (2026-12-04):** Phase 2 stands after step 7 of 9. Steps 1 to 7 are implemented, tested, and committed. Step 8 (access hardening, added on 2026-12-04) is next: its points to decide are not approved yet, and it needs its go-ahead. Step 9 (the `curl` proof and the documents, step 8 until then) follows it.
+**Status (2026-12-04):** Phase 2 stands after step 8 of 9. Steps 1 to 7 are implemented, tested, and committed. Step 8 (access hardening, added on 2026-12-04) is implemented and tested; it is in the working tree, not committed yet, and waits for its check-in review. Step 9 (the `curl` proof and the documents, step 8 until then) is next and needs its go-ahead.
 
 This document is for whoever continues the phase. It says where the work stands, the rules it is done under, how to run things, and what is known about the remaining steps beyond what the plan already says. When step 9 is reached, this file is replaced by the end-of-phase handoff the plan describes.
 
@@ -24,13 +24,13 @@ This document is for whoever continues the phase. It says where the work stands,
 | 5    | Starting runs (manual start, test run, rerun)             | Done 2026-12-03, committed as `4d7494f`  |
 | 6    | Run inspection                                            | Done 2026-12-03, committed as `2175a92`  |
 | 7    | Cancellation                                              | Done 2026-12-04, committed as `a34a82b`  |
-| 8    | Access hardening (added 2026-12-04)                       | **Next.** Not started; points to decide  |
-| 9    | `curl` proof and documentation (step 8 until 2026-12-04)  | Not started                              |
+| 8    | Access hardening (added 2026-12-04)                       | Done 2026-12-04, not committed yet       |
+| 9    | `curl` proof and documentation (step 8 until 2026-12-04)  | **Next.** Not started; needs a go-ahead  |
 
-Test numbers, measured at the step 7 check-in on 2026-12-04:
+Test numbers, measured at the step 8 check-in on 2026-12-04:
 
-- `pnpm test` with `TEST_DATABASE_URL`: 1,867 of 1,867 pass.
-- `pnpm test` without it: 1,216 pass, 651 database tests are skipped.
+- `pnpm test` with `TEST_DATABASE_URL`: 2,006 of 2,006 pass.
+- `pnpm test` without it: 1,308 pass, 698 database tests are skipped.
 - `pnpm typecheck`: clean.
 
 Routes that exist today: `POST /auth/login`, `POST /auth/logout`, `GET /auth/me`, `GET /health`, `GET /api/node-types`, `POST /api/workflows/validate`, `GET` and `POST /api/workflows`, `GET` and `PATCH /api/workflows/:id`, `GET` and `PUT /api/workflows/:id/draft`, `POST /api/workflows/:id/draft/validate`, `POST /api/workflows/:id/publish`, `GET /api/workflows/:id/versions`, `GET /api/workflows/:id/versions/:version`, `POST /api/workflows/:id/runs`, `POST /api/workflows/:id/draft/runs`, `POST /api/runs/:runId/rerun`, `GET /api/runs`, `GET /api/runs/:runId`, `GET /api/runs/:runId/steps`, `GET /api/runs/:runId/steps/:stepId`, `POST /api/runs/:runId/cancel`. The Phase 2 endpoint list is complete.
@@ -41,14 +41,14 @@ Routes that exist today: `POST /auth/login`, `POST /auth/logout`, `GET /auth/me`
 
 These come from the plan and from the way the first steps were run. They apply to the remaining steps unchanged.
 
-- **Decisions before code.** A1–A11, P1–P6, and the three cancellation readings were approved on 2026-12-01; the nine points of step 3 on 2026-12-02; the eight points of step 4, the twelve points of step 5, and the ten points of step 6 on 2026-12-03; the ten points of step 7 on 2026-12-04, when the three cancellation readings were confirmed again. Anything a step needs that they do not settle is raised and approved before it is coded.
+- **Decisions before code.** A1–A11, P1–P6, and the three cancellation readings were approved on 2026-12-01; the nine points of step 3 on 2026-12-02; the eight points of step 4, the twelve points of step 5, and the ten points of step 6 on 2026-12-03; the ten points of step 7 on 2026-12-04, when the three cancellation readings were confirmed again; the ten points of step 8 on 2026-12-04. Anything a step needs that they do not settle is raised and approved before it is coded.
 - **Decided on 2026-12-02: no maximum number of nodes.** The 1 MB body limit is the only limit on the size of a definition. Do not add a node count check.
 - **Test first.** The failing tests are written before the code. Features are built completely; no stubs.
 - **One step at a time, with a check-in after each.** The check-in reports what was built and why, the test numbers, every judgment call, and what comes next. The next step starts only after a go-ahead.
 - **Each finished step gets a "Done <date>" note** under its heading in [PHASE_2_PLAN.md](PHASE_2_PLAN.md), listing where the result differs from the plan.
 - **Commits are made by Anaïs, not by the implementer.** Nothing is staged, unstaged, or committed on their behalf. Run `git status` and `git log` before saying anything about commit state, because commits and doc edits (including Prettier on save) happen in parallel. Re-read a file before editing it.
 - **All documentation goes in `docs/`.**
-- **The Docker stack is not touched.** The containers `tinyflow-api-1`, `tinyflow-worker-1`, and `tinyflow-postgres-1` (currently stopped) hold old images and a database without migrations 003 and 004. `TEST_DATABASE_URL` must never point at that database. Tests use a throwaway container that is stopped after each step.
+- **The Docker stack is not touched.** The containers `tinyflow-api-1`, `tinyflow-worker-1`, and `tinyflow-postgres-1` (currently stopped) hold old images and a database without migrations 003, 004, and 005. `TEST_DATABASE_URL` must never point at that database. Tests use a throwaway container that is stopped after each step.
 
 ---
 
@@ -73,16 +73,19 @@ Things that cost time in steps 1 and 2:
 - `pnpm build` fails at `apps/web`. That is unrelated to Phase 2.
 - Do not pipe a test run straight into `grep` or `tail`. A run that hangs then shows nothing at all. Write the output to a file with a time limit, and read the file: `(CI=1 timeout 120 ./node_modules/.bin/vitest run > /tmp/run.log 2>&1; echo "exit $?" >> /tmp/run.log)`.
 - Each test file that needs PostgreSQL calls `createTestDatabase(url)` from `@tinyflow/database/testing`. It creates a schema of its own, so files run in parallel against one server, and `destroy()` drops it.
+- Since step 8 a test database has three connections: `t.pool` and `t.db` (the owner, for seeding and for looking at what a test left), `t.api` and `t.worker` (`{ pool, db }` as `tinyflow_api` and `tinyflow_worker`). What a test hands to the app or to a worker is a role's connection, so a query that needs a privilege the role lacks fails with `42501` in the tests. The two roles belong to the server and are created by the first test database on it; `TEST_DATABASE_URL` must be a role that may create roles (the throwaway container's `postgres` is).
 - New files follow `.prettierrc` (tabs, double quotes, width 140). `apps/api/src/main.ts`, `auth.ts`, `__tests__/auth.test.ts`, and parts of `packages/database` and `packages/engine` still use two spaces and single quotes; keep a file's style when only a few lines change.
 - **Tests live in `src/__tests__/` of each package** (moved there on 2026-12-04; they sat next to the source before). The three `test-helpers.ts` (`apps/api`, `apps/worker`, `packages/nodes`) are in those folders too. `packages/database/src/testing.ts` stays in `src`: it is the export `@tinyflow/database/testing` that the tests of other packages import. A test imports what it tests as `../<file>.js`. No configuration changed.
 
 ---
 
-## 4. What steps 8 and 9 build on
+## 4. What step 9 builds on
 
 | File                                   | What it provides                                                                                                                                                                                                 |
 | -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `apps/api/src/main.ts`                 | `createApp({ db, store, sessions, registry, secureCookies })`; `store` is the `DatabaseClient`. Under `/api`: session check, then content-type check, then JSON parsing (1 MB), then the routers. Ends with the JSON `404` and the error handler. |
+| `apps/api/src/main.ts`                 | `createApp({ db, store, sessions, registry, loginLimiter, secureCookies, trustProxy })`; `store` is the `DatabaseClient`, `loginLimiter` is required, `secureCookies` defaults to on, `trustProxy` to none. The entry point reads `API_DATABASE_URL` (then `DATABASE_URL`), `COOKIE_SECURE`, and `TRUST_PROXY`, and warns about a role with more rights than the API needs. Under `/api`: session check, then content-type check, then JSON parsing (1 MB), then the routers. Ends with the JSON `404` and the error handler. |
+| `apps/api/src/config.ts`               | `secureCookiesFrom(env)` and `trustProxyFrom(env)`: how `COOKIE_SECURE` and `TRUST_PROXY` are read. A value that cannot be read throws, and the entry point exits. |
+| `apps/api/src/auth.ts`                 | `createAuthRouter(db, sessions, { loginLimiter, secureCookies })`. The login asks the limiter before it looks the user up (`429 RATE_LIMITED` with `Retry-After`) and tells it about a success. |
 | `apps/api/src/errors.ts`               | `ApiError(status, code, message, details?)`, `sendError`, `errorHandler`. Anything that is not an `ApiError` or a body-parser error is logged and answered with `500 INTERNAL_ERROR`.                           |
 | `apps/api/src/http.ts`                 | `parseBody(schema, body)` and `parseQuery(schema, req.query)` (the only places a Zod error becomes a `400`), `assertStorable(value, path)` (a `400` for what PostgreSQL cannot store, built on `findJsonProblem`), `uuidParam` for `router.param` (a non-UUID is a `404`), `asyncHandler` (needed for every async handler in Express 4), `notFound`. |
 | `apps/api/src/pagination.ts`           | `pageQuery` (the `limit` and `cursor` parameters, to spread into a strict query schema), `encodeCursor`, `decodeCursor`: the `[createdAt, id]` cursor, made for the run list of step 6 as well. `versionPageQuery`, `encodeVersionCursor`, `decodeVersionCursor`: the same for the version list, whose cursor is a version number. |
@@ -90,15 +93,18 @@ Things that cost time in steps 1 and 2:
 | `apps/api/src/runs.ts`                 | `createRunsRouter({ store })` with the four read routes of step 6, `POST /runs/:runId/rerun`, and `POST /runs/:runId/cancel`. Its param handler answers a `:runId` that is not a UUID with `404` "Run not found", and `runNotFound()` is the one `404` for a missing or foreign run. `toRunSummary` and `toStepSummary` turn what the database returns into the response shapes. |
 | `apps/api/src/runStarts.ts`            | What the three starts share: `payloadOf(req)` (`400` or `413`), `idempotencyKeyOf(req)`, `triggerOf(stored)` (the one trigger node of a stored definition; a throw that becomes a `500` otherwise), `sendRunStart(res, result)` (`202` or `200`), and the `WORKFLOW_ARCHIVED` and `NOT_PUBLISHED` errors of a start. |
 | `apps/api/src/nodeTypes.ts`            | The node catalog. Complete.                                                                                                                                                                                      |
-| `apps/api/src/__tests__/test-helpers.ts`         | `makeTestApp()` (real registry, one signed-in user, no store: for requests answered before a workflow is looked up), `makeDatabaseTestApp(t)` (the app on a test database with two signed-in users, `alice` and `bob`), and the builders `id(n)`, `node`, `edge`, `definition`. |
-| `packages/schemas/src/api.ts`          | `ApiErrorCodeSchema` (fifteen codes; it types `ApiError.code`, so a new code must be added here first), the error response, the validate and catalog schemas, and the request and response schemas of the workflow, draft, publish, version, and start routes (`RunModeSchema` with `published` and `test`, `EmptyRequestSchema` for a `POST` without input, `VersionNumberSchema`, `IdempotencyKeySchema`, and `RunStartResponseSchema` among them), and the response schemas of the read routes (`RunSummarySchema`, `RunListResponseSchema`, `RunResponseSchema`, `StepSummarySchema`, `StepListResponseSchema`, `StepResponseSchema`). Request schemas are `.strict()`. |
+| `apps/api/src/__tests__/test-helpers.ts`         | `makeTestApp()` (real registry, one signed-in user, no store: for requests answered before a workflow is looked up), `makeDatabaseTestApp(t)` (the app on a test database, connected as the API's role, with two signed-in users, `alice` and `bob`), `allowEveryLogin` (a limiter for tests that are not about the limit), and the builders `id(n)`, `node`, `edge`, `definition`. |
+| `packages/schemas/src/api.ts`          | `ApiErrorCodeSchema` (sixteen codes; it types `ApiError.code`, so a new code must be added here first), the error response, the validate and catalog schemas, and the request and response schemas of the workflow, draft, publish, version, and start routes (`RunModeSchema` with `published` and `test`, `EmptyRequestSchema` for a `POST` without input, `VersionNumberSchema`, `IdempotencyKeySchema`, and `RunStartResponseSchema` among them), and the response schemas of the read routes (`RunSummarySchema`, `RunListResponseSchema`, `RunResponseSchema`, `StepSummarySchema`, `StepListResponseSchema`, `StepResponseSchema`). Request schemas are `.strict()`. |
 | `packages/database/src/queries.ts`     | `DatabaseClient`: `query`, `transaction`, the queue methods (`createRun`, `claimJob`, `beginAttempt`, `loadStepContext`, `completeStep`, `failStep`), and `createWorkflow`, `listWorkflows`, `getWorkflow`, `updateWorkflow`, `getDraft`, `saveDraft`, `publishDraft`, `listVersions`, `getVersion`, `startRun`, `createTestRun`, `rerunRun`, `listRuns`, `getRun`, `listSteps`, `getStep`, `cancelRun`, each with the owner's ID as its first parameter. The columns of a run as the read routes return it are in `RUN_RECORD_COLUMNS`. |
-| `packages/database/src/testing.ts`     | `createTestDatabase`, `seedUser`, `seedWorkflowVersion` (user, workflow, draft, version 1; the definition is stored as given, without validation), `expireLease`.                                                |
-| `packages/database/migrations/004_http_api.sql` | Everything Phase 2 needs from the schema is already there: `workflow_drafts.revision`, `workflows.archived_at`, `draft_snapshots`, `runs.workflow_id`, `runs.draft_snapshot_id`, `runs.rerun_of_run_id`, and the two list indexes. No further migration is planned for the routes; step 8 is expected to add `005` for the roles. |
+| `packages/database/src/roles.ts`       | `API_ROLE`, `WORKER_ROLE`, `resolveConnectionString(env, variable)` (a service's own variable, then `DATABASE_URL`), `roleConnectionString(url, role, password)`, `setRoleLogin(pool, role, password)` (what the setup wizard calls), `checkRole(pool)` (the warnings of the startup check). |
+| `packages/auth/src/login-limiter.ts`   | `LoginLimiter(pool, { maxFailures, windowSeconds })` with `attempt(address)` and `succeeded(address)`, on the table `login_failures`. Defaults: 10 failures, 900 seconds. |
+| `packages/database/src/testing.ts`     | `createTestDatabase` (with `api` and `worker` connections, see section 3), `seedUser`, `seedWorkflowVersion` (user, workflow, draft, version 1; the definition is stored as given, without validation), `expireLease`.                                                |
+| `packages/database/migrations/004_http_api.sql` | Everything Phase 2 needs from the schema is already there: `workflow_drafts.revision`, `workflows.archived_at`, `draft_snapshots`, `runs.workflow_id`, `runs.draft_snapshot_id`, `runs.rerun_of_run_id`, and the two list indexes. No further migration is planned for the routes. |
+| `packages/database/migrations/005_access_hardening.sql` | The two roles (created when missing, without a login), their grants table by table, the revoke of `CREATE` on the schema from `PUBLIC`, and the table `login_failures`. A migration that adds a table must grant on it: nothing is granted by default, and `roles.test.ts` compares every table's privileges with a list. |
 | `packages/engine` (`validateWorkflow`, `findTriggerNodes`, `findJsonProblem`, `jsonByteLength`, `LIMITS`) | The structural validator, the trigger nodes of a definition, and the check that a value can be stored as JSONB within a size limit. |
 | `@tinyflow/worker` (dev dependency of `apps/api`) | `WorkflowWorker`, for API tests that let a real worker run what the API created. `work(runId)` in `apps/api/src/__tests__/runStarts.test.ts` and in `apps/api/src/__tests__/runs.test.ts` runs one until a run is over; the second file also has helpers that read a run and its steps through the routes (`stepsOf`) and that make a node fail (`failLogNodeWith`). `apps/api/src/__tests__/cancel.test.ts` has `hold(kind)`, which keeps a node's `execute` open until the test releases it, and `workUntilHeld`. |
 
-The judgment calls made in steps 1 to 7 are listed in the "Done" notes of the plan. They are part of the Phase 2 review and are not repeated here.
+The judgment calls made in steps 1 to 8 are listed in the "Done" notes of the plan. They are part of the Phase 2 review and are not repeated here.
 
 ---
 
@@ -331,9 +337,9 @@ Decided on 2026-12-04 as well ("I approve these choices": all eight as suggested
 
 ### Step 8 — Access hardening
 
-Added on 2026-12-04, after the review of what protects the database ([system-design.md §12.1](system-design.md#121-database-access)). Not started. The scope is in [PHASE_2_PLAN.md, step 8](PHASE_2_PLAN.md#step-8--access-hardening). Row-level security is not part of it: that is Phase 3 of the roadmap, and this step prepares it with the roles.
+Added on 2026-12-04, after the review of what protects the database ([system-design.md §12.1](system-design.md#121-database-access)). **Done 2026-12-04**; the judgment calls are in the "Done" note of [PHASE_2_PLAN.md, step 8](PHASE_2_PLAN.md#step-8--access-hardening), and §12.1 describes what exists now. Row-level security is not part of it: that is Phase 3 of the roadmap, and this step prepares it with the roles.
 
-Found in the review on 2026-12-04 (at `8a993e3`, nothing changed):
+Found in the review on 2026-12-04 (at `8a993e3`), before the step; kept as the record of what the decisions were made on:
 
 - **One role does everything, and it is a superuser.** `docker-compose.yml` builds one `DATABASE_URL` from `POSTGRES_USER` and hands it to `setup`, `api`, and `worker`. The `postgres` image creates that user as a superuser. No migration contains a role, a `GRANT`, or a `REVOKE`.
 - **Where SQL is sent from.** `packages/database` (`DatabaseClient`, the migrator), `packages/auth` (`SessionStore`, on `sessions`), `apps/api/src/auth.ts` (the login reads `users`), and `apps/cli/src/setup.ts` (creates the admin). The API's role therefore needs to read `users` and to read and write `sessions` besides the workflow and run tables. The worker's role needs neither.
@@ -343,7 +349,7 @@ Found in the review on 2026-12-04 (at `8a993e3`, nothing changed):
 - **The login.** A 10 KB body limit, bcrypt with cost 12, the same answer for an unknown user and a wrong password, and no count of failures. The API does not set Express's `trust proxy`, so behind a proxy `req.ip` is the proxy's address.
 - **The cookie.** `secureCookies` is `COOKIE_SECURE === 'true'` when the variable is set, and `NODE_ENV === 'production'` when it is not. `docker-compose.yml` sets the variable to `false` unless `.env` says otherwise, and `.env.example` says `false`. Whether `curl` sends a `Secure` cookie to `http://localhost` depends on its version; that matters for the walk-through of step 9 and is to be checked.
 
-To decide before any code. Each row has a suggestion; **none is approved yet**:
+The points that were to decide. **All ten were approved as suggested on 2026-12-04:**
 
 | #   | Question                                   | Suggestion                                                                                                                                                                                                                                                                                                                                                              |
 | --- | ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -358,11 +364,35 @@ To decide before any code. Each row has a suggestion; **none is approved yet**:
 | 9   | The default of the cookie flag             | `Secure` unless `COOKIE_SECURE=false`. Compose passes the variable through without a default of its own, and `.env.example` keeps `COOKIE_SECURE=false` with a comment that it is for `http://localhost` only. The alternative is today's default and a warning at startup.                                                                                             |
 | 10  | How the tests connect                      | `createTestDatabase` hands out a pool for each role besides the owner's. `makeDatabaseTestApp` uses the API's and the worker's integration tests the worker's, so every existing test also shows that the grants are enough; seeding stays on the owner's pool. The alternative is a few dedicated tests and everything else as the owner.                              |
 
-For the reviewer action on the Docker stack: after this step an existing installation needs two new passwords in `.env` and one more run of the setup wizard, which applies migration `005` and sets the roles up.
+One correction to point 4: under compose an existing installation does not keep starting by itself. Compose gives each service only its own connection string and refuses every command while one of the two role passwords is missing from `.env`. The fallback to `DATABASE_URL` works for a process started by hand.
+
+**Reviewer action on the Docker stack** (not done; the stack was not touched). An installation from before this step needs, in this order:
+
+1. `TINYFLOW_API_DB_PASSWORD` and `TINYFLOW_WORKER_DB_PASSWORD` in `.env`: at least 8 characters, letters, digits, and `- . _ ~` only.
+2. `COOKIE_SECURE=false` in `.env` if it is not there and the API is reached over plain HTTP: the cookie is `Secure` otherwise.
+3. `docker compose build`, then `docker compose run --rm setup` (applies the migrations that are missing, `005` among them, and sets the role passwords; the admin and the data stay), then `docker compose up -d api worker`.
+4. In the logs of `api` and `worker`: no warning that starts with "Connected to PostgreSQL as".
+
+The same steps are in the README under "Upgrading an installation from before the database roles".
+
+What the step leaves open, for the review:
+
+- **No real TLS connection was made.** What `pg` does with `sslmode` is pinned by a test; a connection to a server with a certificate comes with deployment (Phase 6).
+- **The compose stack was not run with the new file.** `docker compose config` renders it with placeholder values; the real processes were run by hand against the throwaway server, each as its role.
+- **The wizard's "Save DATABASE_URL to .env" offer** saves the owner's string only and is of little use since nothing on the host reads `.env`; left as it was.
+- **Known limits,** all in §12.1: fixed role names shared by every installation on a server; the role password inside an `ALTER ROLE` statement; a limit per address that many addresses get around; one advisory lock for all login attempts; the API's role can read password hashes.
 
 ### Step 9 — Proof and documentation
 
 As in the plan. It was step 8 until 2026-12-04. With access hardening before it, the API and the worker of the walk-through each connect with their own role, and the cookie flag of the walk-through follows point 9 above.
+
+What step 8 left for this step:
+
+- **The processes of the walk-through** get `API_DATABASE_URL` and `WORKER_DATABASE_URL`, after a run of the setup wizard with the two role passwords. Neither should log a warning about its role.
+- **The cookie.** `curl` 8.21.0 (the one on this machine) sends a `Secure` cookie from its jar back to `http://localhost`, and not to `http://127.0.0.1` (checked on 2026-12-04: `200` and `401`). The walk-through works with the default cookie on `localhost`; with `COOKIE_SECURE=false` it works under either name and with older versions of `curl`, and it matches the quick start.
+- **Ten failed logins from the walk-through's address block it for fifteen minutes.** `DELETE FROM login_failures` as the owner lifts the block.
+- **The README** describes the new startup, the configuration, and what to do before exposing the API. Its status table and its warning still say that workflows cannot be created through the API; that is this step's walk-through to correct.
+- **[architecture-diagram.md](architecture-diagram.md)** was not changed. It shows neither the three database roles nor the `LoginLimiter` in `packages/auth`, nor that the setup wizard sets the role passwords; the plan lists the diagram among this step's updates.
 
 What step 7 left for this step:
 
@@ -373,7 +403,7 @@ What step 7 left for this step:
 Two additions to the plan:
 
 - This file is replaced by the end-of-phase handoff (what to review, every judgment call, starting points for Phase 3, which is row-level security since 2026-12-04; the open decisions of that phase are listed in [system-design.md §12.1](system-design.md#121-database-access)).
-- Rebuilding the Docker stack stays a reviewer action. It needs migrations 003 and 004, and the Phase 1 Docker verification is still open ([PHASE_1_HANDOFF.md](PHASE_1_HANDOFF.md#1-verify-the-docker-stack-the-one-open-success-criterion)).
+- Rebuilding the Docker stack stays a reviewer action. It needs migrations 003, 004, and 005 and the steps listed under step 8 above, and the Phase 1 Docker verification is still open ([PHASE_1_HANDOFF.md](PHASE_1_HANDOFF.md#1-verify-the-docker-stack-the-one-open-success-criterion)).
 
 ---
 

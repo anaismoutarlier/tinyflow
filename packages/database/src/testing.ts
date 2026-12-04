@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { Pool } from "pg";
 import { runMigrations } from "./migrator.js";
 import { DatabaseClient } from "./queries.js";
+import { API_ROLE, WORKER_ROLE, roleConnectionString, setRoleLogin } from "./roles.js";
 
 /**
  * Helpers for integration tests that need a real PostgreSQL.
@@ -11,12 +12,28 @@ import { DatabaseClient } from "./queries.js";
  * can run in parallel against the same server without seeing each other.
  */
 export interface TestDatabase {
+	/** Connected as the role that owns the tables. For seeding and for looking at what a test left behind. */
 	pool: Pool;
 	db: DatabaseClient;
+	/** Connected as the API's role, with the API's grants only. What a test hands to the API. */
+	api: RoleConnection;
+	/** Connected as the worker's role, with the worker's grants only. What a test hands to a worker. */
+	worker: RoleConnection;
 	schema: string;
-	/** Drops the schema and closes the pool. */
+	/** Drops the schema and closes the pools. */
 	destroy(): Promise<void>;
 }
+
+export interface RoleConnection {
+	pool: Pool;
+	db: DatabaseClient;
+}
+
+/**
+ * The password the two roles have on a test server. Every test database of a
+ * server shares the roles, so no test may give them another one.
+ */
+export const TEST_ROLE_PASSWORD = "tinyflow-test-role";
 
 export interface TestDatabaseOptions {
 	/** Migrations to apply. Default: all of them. A test of a migration passes the ones before it. */
@@ -37,11 +54,30 @@ export async function createTestDatabase(connectionString: string, options: Test
 	const pool = new Pool({ connectionString, options: `-c search_path=${schema}` });
 	await runMigrations(pool, options.migrationsDir);
 
+	// The roles exist once migration 005 has run on this server. A test that
+	// applies only the migrations before it may find none; its role pools are
+	// then of no use, and it does not use them (a pool connects on first use).
+	const roles = await pool.query("SELECT rolname FROM pg_roles WHERE rolname = ANY($1)", [[API_ROLE, WORKER_ROLE]]);
+	if (roles.rows.length === 2) {
+		await setRoleLogin(pool, API_ROLE, TEST_ROLE_PASSWORD);
+		await setRoleLogin(pool, WORKER_ROLE, TEST_ROLE_PASSWORD);
+	}
+	const connectAs = (role: string): RoleConnection => {
+		const rolePool = new Pool({ connectionString: roleConnectionString(connectionString, role, TEST_ROLE_PASSWORD), options: `-c search_path=${schema}` });
+		return { pool: rolePool, db: new DatabaseClient(rolePool) };
+	};
+	const api = connectAs(API_ROLE);
+	const worker = connectAs(WORKER_ROLE);
+
 	return {
 		pool,
 		db: new DatabaseClient(pool),
+		api,
+		worker,
 		schema,
 		async destroy() {
+			await api.pool.end();
+			await worker.pool.end();
 			await pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
 			await pool.end();
 		},

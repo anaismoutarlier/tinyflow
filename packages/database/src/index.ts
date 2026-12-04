@@ -49,6 +49,15 @@ export {
   type StepDetail
 } from './queries.js';
 export { runMigrations, listMigrationFiles, defaultMigrationsDir, type MigrationResult } from './migrator.js';
+export {
+  API_ROLE,
+  WORKER_ROLE,
+  checkRole,
+  resolveConnectionString,
+  roleConnectionString,
+  setRoleLogin,
+  type ServiceDatabaseVariable
+} from './roles.js';
 
 export class Database {
   private pool: Pool;

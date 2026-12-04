@@ -37,6 +37,7 @@ TinyFlow is being built in phases. Phase 1 (the engine, without a UI) is impleme
 | PostgreSQL schema, migrations, job claiming with leases and fencing | ✅ Working |
 | Worker: multi-step runs, branching, retries, recovery after a crash | ✅ Working |
 | Setup wizard, admin login, database-backed sessions | ✅ Working |
+| Separate database roles for the API and the worker, a limit on failed logins, `Secure` session cookies | ✅ Working |
 | Docker Compose stack (Postgres, API, worker) | ✅ Working before the worker rewrite; not yet re-checked with it |
 | Workflow and run REST endpoints | 🚧 Stubs that return placeholder data; planned as Phase 2 |
 | Branches that join again (Merge) | 📋 Planned; rejected by validation today |
@@ -54,18 +55,23 @@ You need [Docker](https://docs.docker.com/get-docker/) with Compose.
 git clone <repository-url> tinyflow
 cd tinyflow
 
-# 1. Configure. Set POSTGRES_PASSWORD and the TINYFLOW_ADMIN_* values.
+# 1. Configure. Replace every change-me value in .env: the three database
+#    passwords (POSTGRES_PASSWORD, TINYFLOW_API_DB_PASSWORD,
+#    TINYFLOW_WORKER_DB_PASSWORD) and the TINYFLOW_ADMIN_* values.
 cp .env.example .env
 
 # 2. Start the database.
 docker compose up -d postgres
 
-# 3. Run migrations and create the admin user. Safe to run more than once.
+# 3. Run migrations, give the API's and the worker's database roles their
+#    passwords, and create the admin user. Safe to run more than once.
 docker compose run --rm setup
 
 # 4. Start the API and the worker.
 docker compose up -d api worker
 ```
+
+Step 1 needs three database passwords because TinyFlow connects to PostgreSQL as three roles. `POSTGRES_USER` owns the tables, and only the setup step connects as it. The API connects as `tinyflow_api` and the worker as `tinyflow_worker`; each may read and write the tables it needs and nothing else, and neither can change the schema. The setup step creates the two roles and sets their passwords from `.env`. A role password needs at least 8 characters and may contain only letters, digits, and `-` `.` `_` `~`, because Compose puts it into a connection string unchanged; `openssl rand -hex 24` makes a good one. Compose refuses to start anything while one of the required values is missing from `.env`, and says which.
 
 The API listens on <http://localhost:3000>. Check that it is up and log in:
 
@@ -79,6 +85,8 @@ curl -c cookies.txt -X POST http://localhost:3000/auth/login \
 curl -b cookies.txt http://localhost:3000/auth/me
 ```
 
+The login works over plain HTTP because `.env.example` sets `COOKIE_SECURE=false`. That setting is for `http://localhost` only; see [Before exposing it to a network](#before-exposing-it-to-a-network).
+
 Data lives in the `tinyflow-pgdata` Docker volume and survives `docker compose down`.
 
 After pulling a newer version, rebuild the images and run the setup step again so that new migrations are applied:
@@ -89,17 +97,42 @@ docker compose run --rm setup
 docker compose up -d api worker
 ```
 
+To change a database role's password, change it in `.env`, then run `docker compose run --rm setup` and `docker compose up -d api worker` again: the setup step sets the password in the database, and the second command restarts the service with it.
+
+#### Upgrading an installation from before the database roles
+
+An installation set up before this version has an `.env` without the two role passwords, and its API and worker connected as `POSTGRES_USER`. Before running any `docker compose` command:
+
+1. Add `TINYFLOW_API_DB_PASSWORD` and `TINYFLOW_WORKER_DB_PASSWORD` to `.env` (see `.env.example`).
+2. Add `COOKIE_SECURE=false` to `.env` if the API is reached over plain HTTP and the line is not there yet. The session cookie is now marked `Secure` unless this is set, and a client does not send a `Secure` cookie back over plain HTTP, with `localhost` as the one exception most browsers and `curl` make: under any other name or address, the login would answer `200` and the next request `401`.
+3. Run the three commands above. The setup step applies the new migration, which creates the two roles, and sets their passwords; the existing admin and all data stay as they are.
+
 ### Configuration
 
 | Variable | Purpose | Default |
 | --- | --- | --- |
-| `POSTGRES_USER`, `POSTGRES_DB` | Database user and name for the Postgres container | `tinyflow` |
-| `POSTGRES_PASSWORD` | Database password. **Required.** | — |
+| `POSTGRES_USER`, `POSTGRES_DB` | Name of the role that owns the tables, and of the database, for the Postgres container | `tinyflow` |
+| `POSTGRES_PASSWORD` | Password of that role. Used by the setup step only. **Required.** | — |
+| `TINYFLOW_API_DB_PASSWORD` | Password of the role `tinyflow_api`, which the API connects as. Set in the database by the setup step. **Required.** | — |
+| `TINYFLOW_WORKER_DB_PASSWORD` | Password of the role `tinyflow_worker`, which the worker connects as. Set in the database by the setup step. **Required.** | — |
 | `TINYFLOW_ADMIN_USERNAME` | Admin username created by the setup step. **Required.** | — |
 | `TINYFLOW_ADMIN_PASSWORD` | Admin password, at least 8 characters. **Required.** | — |
 | `PORT` | Host port for the API | `3000` |
-| `COOKIE_SECURE` | Set to `true` when serving over HTTPS | `false` |
-| `DATABASE_URL` | Connection string, used only when running outside Docker | — |
+| `COOKIE_SECURE` | `false` lets the session cookie travel over plain HTTP, for `http://localhost` only. Anything but `true`, `false`, or empty stops the API at startup. | `true` (`.env.example` sets `false`) |
+| `TRUST_PROXY` | For an API behind a reverse proxy: the number of proxies in front of it (`1`), or their addresses (`10.0.0.5, 10.1.0.0/16`), so that the client's address is read from `X-Forwarded-For`. `true` is refused. | none trusted |
+| `DATABASE_URL` | The owner's connection string, for the setup wizard when running outside Docker. Also what the API and the worker fall back to, with a warning. | — |
+| `API_DATABASE_URL`, `WORKER_DATABASE_URL` | Connection strings of the API and the worker when running outside Docker. Compose builds its own from the passwords above. | `DATABASE_URL` |
+
+### Before exposing it to a network
+
+The quick start is set up for one machine. For anything reachable by others:
+
+- **Serve the API over HTTPS and remove `COOKIE_SECURE=false`.** TinyFlow does not terminate TLS itself; put a reverse proxy in front of it. Without the setting, the session cookie is marked `Secure` and never travels over plain HTTP. The API logs a warning at startup for as long as `COOKIE_SECURE=false` is set.
+- **Set `TRUST_PROXY` when there is a reverse proxy.** After 10 failed logins within 15 minutes from one client address, the API answers further logins from that address with `429` (`RATE_LIMITED`) and a `Retry-After` header, right password or not, until the oldest failure is 15 minutes old. Behind a proxy that is not named in `TRUST_PROXY`, every client has the proxy's address, and ten failures by anyone lock everyone out. The limit slows down guessing from one address; it does not stop an attacker with many addresses, so the admin password still has to be a strong one.
+- **Encrypt the connection to a PostgreSQL on another machine.** Compose keeps the database on its own network without a published port, and the services reach it unencrypted there. For a database elsewhere, add `?sslmode=verify-full` to each connection string: the connection is then encrypted and the server's certificate checked against the certificate authorities Node.js trusts (add `&sslrootcert=/path/to/ca.pem` for a private one). `sslmode=no-verify` encrypts without checking who answers and is not a substitute.
+- **Keep the three passwords apart.** A service that is given `DATABASE_URL` instead of its own connection string still works, but as the owner of the tables; the API and the worker log a warning at startup when the role they are connected as is a superuser or may create tables.
+
+What the role names mean for a shared server: `tinyflow_api` and `tinyflow_worker` are fixed names, and roles belong to a PostgreSQL server, not to a database. Two TinyFlow installations on one server share them and their passwords. The role that runs the setup step must be allowed to create roles (`CREATEROLE`, or a superuser, which the Postgres container's `POSTGRES_USER` is).
 
 ## How it works
 
@@ -137,7 +170,7 @@ Nodes are plugins behind a typed contract: a `kind`, a Zod schema for configurat
 apps/
   api/        Express HTTP server: auth, workflow and run endpoints
   worker/     Background process that claims and executes jobs
-  cli/        Setup wizard: migrations and admin creation
+  cli/        Setup wizard: migrations, database role passwords, admin creation
   web/        Visual editor (placeholder, not started)
 packages/
   schemas/      Shared types, Zod schemas, typed errors
@@ -145,7 +178,7 @@ packages/
   engine/       Graph validation, execution planning, node executor, sanitizing
   nodes/        Node implementations
   database/     Migrations, queries, transactions
-  auth/         Password hashing and session store
+  auth/         Password hashing, session store, limit on failed logins
 docs/           Specification, design documents, phase status
 ```
 
@@ -169,15 +202,27 @@ TEST_DATABASE_URL=postgres://postgres:test@localhost:55432/postgres pnpm test
 docker stop tinyflow-test-pg
 ```
 
-To run the services on your machine instead of in Docker, point `DATABASE_URL` at your own PostgreSQL and start them individually:
+To run the services on your machine instead of in Docker, point `DATABASE_URL` at your own PostgreSQL, as a role that owns the database and may create roles, and run the setup wizard. It asks for the admin's credentials and for a password for each of the two database roles (or takes them from `TINYFLOW_API_DB_PASSWORD` and `TINYFLOW_WORKER_DB_PASSWORD`):
 
 ```bash
-export DATABASE_URL=postgresql://user:password@localhost:5432/tinyflow
+export DATABASE_URL=postgresql://owner:password@localhost:5432/tinyflow
+pnpm --filter @tinyflow/cli run setup
+```
 
-pnpm --filter @tinyflow/cli run setup   # interactive: prompts for admin credentials
+Then start each service with its own connection string, in a shell that does not have the owner's. Nothing reads `.env` here; the variables have to be in the environment:
+
+```bash
+# shell 1
+export API_DATABASE_URL=postgresql://tinyflow_api:<api role password>@localhost:5432/tinyflow
+export COOKIE_SECURE=false   # plain HTTP on localhost
 pnpm --filter @tinyflow/api dev
+
+# shell 2
+export WORKER_DATABASE_URL=postgresql://tinyflow_worker:<worker role password>@localhost:5432/tinyflow
 pnpm --filter @tinyflow/worker dev
 ```
+
+A service whose own variable is not set falls back to `DATABASE_URL` and says so with a warning at startup, since it then has the owner's rights. Leaving a role's password empty in the wizard skips that role, which is only useful together with that fallback.
 
 ## Roadmap
 

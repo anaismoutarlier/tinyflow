@@ -3,7 +3,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { input, password, confirm } from '@inquirer/prompts';
 import { Pool } from 'pg';
-import { runMigrations } from '@tinyflow/database';
+import { runMigrations, setRoleLogin } from '@tinyflow/database';
 import { hashPassword } from '@tinyflow/auth';
 import { runSetup, PoolLike } from './setup.js';
 
@@ -36,6 +36,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     },
     createPool: (connectionString) => new Pool({ connectionString }) as unknown as PoolLike,
     runMigrations: (pool) => runMigrations(pool as unknown as Pool),
+    setRoleLogin: (pool, role, password) => setRoleLogin(pool as unknown as Pool, role, password),
     hashPassword,
     randomUUID: () => crypto.randomUUID(),
     log: console.log,

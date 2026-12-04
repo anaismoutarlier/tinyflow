@@ -50,7 +50,7 @@ describe.skipIf(!url)("worker against PostgreSQL", { timeout: 30_000 }, () => {
 		const nodeLogs: NodeLogRecord[] = [];
 		const workerLogs: WorkerLogEntry[] = [];
 		const worker = new WorkflowWorker({
-			store: t.db,
+			store: t.worker.db,
 			registry,
 			logger: { log: (record) => nodeLogs.push(record) },
 			log: (entry) => workerLogs.push(entry),
@@ -333,18 +333,18 @@ describe.skipIf(!url)("worker against PostgreSQL", { timeout: 30_000 }, () => {
 			await worker.runOnce(); // the trigger step
 
 			// Worker A claims the step, starts it, and dies.
-			const job = await t.db.claimJob("worker-a", 30);
+			const job = await t.worker.db.claimJob("worker-a", 30);
 			if (!job) throw new Error("Expected a job to claim");
 			const lease = { jobId: job.id, workerId: "worker-a", leaseToken: job.lease_token, stepExecutionId: job.step_execution_id };
-			expect(await t.db.beginAttempt(lease)).toEqual({ attemptNo: 1 });
+			expect(await t.worker.db.beginAttempt(lease)).toEqual({ attemptNo: 1 });
 			await expireLease(t.pool, job.id);
 
 			expect(await runUntilOver(worker, runId)).toBe("succeeded");
 
-			await expect(t.db.completeStep({ ...lease, attemptNo: 1, output: { from: "a" }, next: [{ nodeId: id(3), input: { from: "a" } }], skippedNodeIds: [] })).rejects.toBeInstanceOf(
+			await expect(t.worker.db.completeStep({ ...lease, attemptNo: 1, output: { from: "a" }, next: [{ nodeId: id(3), input: { from: "a" } }], skippedNodeIds: [] })).rejects.toBeInstanceOf(
 				FencingError,
 			);
-			await expect(t.db.failStep({ ...lease, attemptNo: 1, error: "late", errorCode: "LATE" })).rejects.toBeInstanceOf(FencingError);
+			await expect(t.worker.db.failStep({ ...lease, attemptNo: 1, error: "late", errorCode: "LATE" })).rejects.toBeInstanceOf(FencingError);
 
 			const steps = await stepsOf(runId);
 			expect(steps[2].output_json).toEqual({ from: "b" });
@@ -363,9 +363,9 @@ describe.skipIf(!url)("worker against PostgreSQL", { timeout: 30_000 }, () => {
 
 			// Three workers in a row claim the step, start it, and die.
 			for (const workerId of ["dead-1", "dead-2", "dead-3"]) {
-				const job = await t.db.claimJob(workerId, 30);
+				const job = await t.worker.db.claimJob(workerId, 30);
 				if (!job) throw new Error("Expected a job to claim");
-				await t.db.beginAttempt({ jobId: job.id, workerId, leaseToken: job.lease_token, stepExecutionId: job.step_execution_id });
+				await t.worker.db.beginAttempt({ jobId: job.id, workerId, leaseToken: job.lease_token, stepExecutionId: job.step_execution_id });
 				await expireLease(t.pool, job.id);
 			}
 
