@@ -15,9 +15,10 @@ export const ApiErrorCodeSchema = z.enum([
 	"INVALID_CREDENTIALS", // 401: login refused
 	"NOT_FOUND", // 404: unknown route or resource, or a resource of another user
 	"DRAFT_CONFLICT", // 409: the draft was saved by someone else since the revision the request names
-	"WORKFLOW_ARCHIVED", // 409: the workflow is archived and takes no saves
+	"WORKFLOW_ARCHIVED", // 409: the workflow is archived and takes no saves or publishes
 	"PAYLOAD_TOO_LARGE", // 413
 	"UNSUPPORTED_MEDIA_TYPE", // 415: a body that is not application/json
+	"WORKFLOW_INVALID", // 422: the draft has structural errors and cannot be published
 	"INTERNAL_ERROR", // 500
 ]);
 
@@ -45,10 +46,10 @@ export type ValidationIssue = z.infer<typeof ValidationIssueSchema>;
 // Trimmed, then 1 to 255 characters (the column is VARCHAR(255)). Names need not be unique.
 export const WorkflowNameSchema = z.string().trim().min(1, "Name must not be empty").max(255, "Name must be at most 255 characters");
 
-// `workflow_drafts.revision` is an INTEGER; a larger number would be an error in the query.
-const MAX_REVISION = 2_147_483_647;
+// `workflow_drafts.revision` and `workflow_versions.version` are INTEGER columns; a larger number would be an error in the query.
+const MAX_INTEGER = 2_147_483_647;
 
-export const DraftRevisionSchema = z.number().int().min(1).max(MAX_REVISION);
+export const DraftRevisionSchema = z.number().int().min(1).max(MAX_INTEGER);
 
 // Without a definition the workflow starts with an empty draft. With one, the
 // server stores a copy under the new workflow's ID: `definition.id` must be a
@@ -141,6 +142,41 @@ export type SaveDraftResponse = z.infer<typeof SaveDraftResponseSchema>;
 export const DraftConflictDetailSchema = z.object({ revision: DraftRevisionSchema });
 
 export type DraftConflictDetail = z.infer<typeof DraftConflictDetailSchema>;
+
+// --- Publishing and versions ---
+
+// Versions are numbered from 1 per workflow. 0 is the draft.
+export const VersionNumberSchema = z.number().int().min(1).max(MAX_INTEGER);
+
+// The body of a POST that needs nothing from the caller. No body at all arrives as this too.
+export const EmptyRequestSchema = z.object({}).strict();
+
+// What is published is the saved draft. With a `revision`, only if the draft is
+// still at it: the caller publishes what it has seen. Without one, the draft as it is.
+export const PublishRequestSchema = z.object({ revision: DraftRevisionSchema.optional() }).strict();
+
+export type PublishRequest = z.infer<typeof PublishRequestSchema>;
+
+// A published version without its definition: one entry of the version list, and what a publish answers.
+export const VersionSummarySchema = z.object({
+	version: VersionNumberSchema,
+	publishedAt: TimestampSchema,
+});
+
+export type VersionSummary = z.infer<typeof VersionSummarySchema>;
+
+// Newest first. `nextCursor` goes into `?cursor=` to read the following page; null on the last one.
+export const VersionListResponseSchema = z.object({
+	versions: z.array(VersionSummarySchema),
+	nextCursor: z.string().nullable(),
+});
+
+export type VersionListResponse = z.infer<typeof VersionListResponseSchema>;
+
+// The definition is the draft as it was when it was published, with `version` set to the version's number.
+export const VersionResponseSchema = VersionSummarySchema.extend({ definition: WorkflowDefinitionSchema });
+
+export type VersionResponse = z.infer<typeof VersionResponseSchema>;
 
 // --- Workflow validation ---
 

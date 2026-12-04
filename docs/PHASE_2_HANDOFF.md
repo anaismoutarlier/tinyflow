@@ -1,6 +1,6 @@
-# TinyFlow Phase 2 Handoff (steps 4 to 8)
+# TinyFlow Phase 2 Handoff (steps 5 to 8)
 
-**Status (2026-12-03):** Phase 2 stands after step 3 of 8. Steps 1 and 2 are implemented, tested, and committed. Step 3 is implemented and tested; at its check-in the changes were in the working tree on top of `19008c3`, not committed. Step 4 waits for a go-ahead.
+**Status (2026-12-03):** Phase 2 stands after step 4 of 8. Steps 1 to 3 are implemented, tested, and committed. Step 4 is implemented and tested in the working tree and not committed yet. Step 5 is next; its "To decide" points in [section 5](#step-5--starting-runs) wait for approval.
 
 This document is for whoever continues the phase. It says where the work stands, the rules it is done under, how to run things, and what is known about each remaining step beyond what the plan already says. When step 8 is reached, this file is replaced by the end-of-phase handoff the plan describes.
 
@@ -19,20 +19,20 @@ This document is for whoever continues the phase. It says where the work stands,
 | ---- | --------------------------------------------------------- | ---------------------------------------- |
 | 1    | Migration 004 and the queries that must keep working      | Done 2026-12-01, committed as `2c4702a`  |
 | 2    | API foundations, node catalog, stateless validation       | Done 2026-12-02, committed as `e4503e1`  |
-| 3    | Workflows and drafts                                      | Done 2026-12-03, not committed at the check-in |
-| 4    | Validating the saved draft, publishing, versions          | **Next.** Not started                    |
-| 5    | Starting runs (manual start, test run, rerun)             | Not started                              |
+| 3    | Workflows and drafts                                      | Done 2026-12-03, committed as `d8e41de`  |
+| 4    | Validating the saved draft, publishing, versions          | Done 2026-12-03, not committed yet       |
+| 5    | Starting runs (manual start, test run, rerun)             | **Next.** Not started                    |
 | 6    | Run inspection                                            | Not started                              |
 | 7    | Cancellation                                              | Not started                              |
 | 8    | `curl` proof and documentation                            | Not started                              |
 
-Test numbers, measured at the step 3 check-in on 2026-12-03:
+Test numbers, measured at the step 4 check-in on 2026-12-03:
 
-- `pnpm test` with `TEST_DATABASE_URL`: 1,122 of 1,122 pass.
-- `pnpm test` without it: 952 pass, 170 database tests are skipped.
+- `pnpm test` with `TEST_DATABASE_URL`: 1,305 of 1,305 pass.
+- `pnpm test` without it: 1,039 pass, 266 database tests are skipped.
 - `pnpm typecheck`: clean.
 
-Routes that exist today: `POST /auth/login`, `POST /auth/logout`, `GET /auth/me`, `GET /health`, `GET /api/node-types`, `POST /api/workflows/validate`, `GET` and `POST /api/workflows`, `GET` and `PATCH /api/workflows/:id`, `GET` and `PUT /api/workflows/:id/draft`. Every other route in the endpoint list is still to be built.
+Routes that exist today: `POST /auth/login`, `POST /auth/logout`, `GET /auth/me`, `GET /health`, `GET /api/node-types`, `POST /api/workflows/validate`, `GET` and `POST /api/workflows`, `GET` and `PATCH /api/workflows/:id`, `GET` and `PUT /api/workflows/:id/draft`, `POST /api/workflows/:id/draft/validate`, `POST /api/workflows/:id/publish`, `GET /api/workflows/:id/versions`, `GET /api/workflows/:id/versions/:version`. Every other route in the endpoint list is still to be built.
 
 ---
 
@@ -40,7 +40,7 @@ Routes that exist today: `POST /auth/login`, `POST /auth/logout`, `GET /auth/me`
 
 These come from the plan and from the way the first two steps were run. They apply to the remaining steps unchanged.
 
-- **Decisions before code.** A1–A11, P1–P6, and the three cancellation readings were approved on 2026-12-01; the nine points of step 3 on 2026-12-02. Anything a step needs that they do not settle is raised and approved before it is coded. The points already known for steps 4 to 7 are collected per step in [section 5](#5-the-remaining-steps) under "To decide" and are not approved yet.
+- **Decisions before code.** A1–A11, P1–P6, and the three cancellation readings were approved on 2026-12-01; the nine points of step 3 on 2026-12-02; the eight points of step 4 on 2026-12-03. Anything a step needs that they do not settle is raised and approved before it is coded. The points already known for steps 5 to 7 are collected per step in [section 5](#5-the-remaining-steps) under "To decide" and are not approved yet.
 - **Decided on 2026-12-02: no maximum number of nodes.** The 1 MB body limit is the only limit on the size of a definition. Do not add a node count check.
 - **Test first.** The failing tests are written before the code. Features are built completely; no stubs.
 - **One step at a time, with a check-in after each.** The check-in reports what was built and why, the test numbers, every judgment call, and what comes next. The next step starts only after a go-ahead.
@@ -76,24 +76,24 @@ Things that cost time in steps 1 and 2:
 
 ---
 
-## 4. What steps 4 to 8 build on
+## 4. What steps 5 to 8 build on
 
 | File                                   | What it provides                                                                                                                                                                                                 |
 | -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `apps/api/src/main.ts`                 | `createApp({ db, store, sessions, registry, secureCookies })`; `store` is the `DatabaseClient`. Under `/api`: session check, then content-type check, then JSON parsing (1 MB), then the routers. Ends with the JSON `404` and the error handler. |
 | `apps/api/src/errors.ts`               | `ApiError(status, code, message, details?)`, `sendError`, `errorHandler`. Anything that is not an `ApiError` or a body-parser error is logged and answered with `500 INTERNAL_ERROR`.                           |
 | `apps/api/src/http.ts`                 | `parseBody(schema, body)` and `parseQuery(schema, req.query)` (the only places a Zod error becomes a `400`), `assertStorable(value, path)` (a `400` for what PostgreSQL cannot store, built on `findJsonProblem`), `uuidParam` for `router.param` (a non-UUID is a `404`), `asyncHandler` (needed for every async handler in Express 4), `notFound`. |
-| `apps/api/src/pagination.ts`           | `pageQuery` (the `limit` and `cursor` parameters, to spread into a strict query schema), `encodeCursor`, `decodeCursor`. Made for the run list of step 6 as well.                                                |
-| `apps/api/src/workflows.ts`            | `createWorkflowsRouter({ registry, store })` with `POST /workflows/validate` and the six routes of step 3. The workflow routes of steps 4 and 5 go here. `workflowNotFound()` is the one `404` for a missing or foreign workflow. |
+| `apps/api/src/pagination.ts`           | `pageQuery` (the `limit` and `cursor` parameters, to spread into a strict query schema), `encodeCursor`, `decodeCursor`: the `[createdAt, id]` cursor, made for the run list of step 6 as well. `versionPageQuery`, `encodeVersionCursor`, `decodeVersionCursor`: the same for the version list, whose cursor is a version number. |
+| `apps/api/src/workflows.ts`            | `createWorkflowsRouter({ registry, store })` with `POST /workflows/validate`, the six routes of step 3, and the four of step 4. The workflow routes of step 5 go here. `workflowNotFound()` is the one `404` for a missing or foreign workflow. `validateStored(definition)` parses a stored definition and runs the validator; a definition that does not parse becomes a `500`. |
 | `apps/api/src/nodeTypes.ts`            | The node catalog. Complete.                                                                                                                                                                                      |
 | `apps/api/src/test-helpers.ts`         | `makeTestApp()` (real registry, one signed-in user, no store: for requests answered before a workflow is looked up), `makeDatabaseTestApp(t)` (the app on a test database with two signed-in users, `alice` and `bob`), and the builders `id(n)`, `node`, `edge`, `definition`. |
-| `packages/schemas/src/api.ts`          | `ApiErrorCodeSchema` (ten codes; it types `ApiError.code`, so a new code must be added here first), the error response, the validate and catalog schemas, and the request and response schemas of the workflow and draft routes (`RunModeSchema` with `published` and `test` among them). Request schemas are `.strict()`. |
-| `packages/database/src/queries.ts`     | `DatabaseClient`: `query`, `transaction`, the queue methods (`createRun`, `claimJob`, `beginAttempt`, `loadStepContext`, `completeStep`, `failStep`), and `createWorkflow`, `listWorkflows`, `getWorkflow`, `updateWorkflow`, `getDraft`, `saveDraft`, each with the owner's ID as its first parameter. |
+| `packages/schemas/src/api.ts`          | `ApiErrorCodeSchema` (eleven codes; it types `ApiError.code`, so a new code must be added here first), the error response, the validate and catalog schemas, and the request and response schemas of the workflow, draft, publish, and version routes (`RunModeSchema` with `published` and `test`, `EmptyRequestSchema` for a `POST` without input, and `VersionNumberSchema` among them). Request schemas are `.strict()`. |
+| `packages/database/src/queries.ts`     | `DatabaseClient`: `query`, `transaction`, the queue methods (`createRun`, `claimJob`, `beginAttempt`, `loadStepContext`, `completeStep`, `failStep`), and `createWorkflow`, `listWorkflows`, `getWorkflow`, `updateWorkflow`, `getDraft`, `saveDraft`, `publishDraft`, `listVersions`, `getVersion`, each with the owner's ID as its first parameter. |
 | `packages/database/src/testing.ts`     | `createTestDatabase`, `seedUser`, `seedWorkflowVersion` (user, workflow, draft, version 1; the definition is stored as given, without validation), `expireLease`.                                                |
 | `packages/database/migrations/004_http_api.sql` | Everything Phase 2 needs from the schema is already there: `workflow_drafts.revision`, `workflows.archived_at`, `draft_snapshots`, `runs.workflow_id`, `runs.draft_snapshot_id`, `runs.rerun_of_run_id`, and the two list indexes. No further migration is planned. |
 | `packages/engine` (`validateWorkflow`, `findJsonProblem`, `LIMITS`) | The structural validator, and the check that a value can be stored as JSONB within a size limit.                                                                                    |
 
-The judgment calls made in steps 1 to 3 are listed in the "Done" notes of the plan. They are part of the Phase 2 review and are not repeated here.
+The judgment calls made in steps 1 to 4 are listed in the "Done" notes of the plan. They are part of the Phase 2 review and are not repeated here.
 
 ---
 
@@ -136,6 +136,8 @@ Decided on 2026-12-02 (every suggestion was approved as written):
 
 ### Step 4 — Validating the saved draft, publishing, versions
 
+**Done 2026-12-03.** What was built, and every choice made beyond the approved decisions, is in the "Done" note of [PHASE_2_PLAN.md, step 4](PHASE_2_PLAN.md#step-4--validating-the-saved-draft-publishing-versions). The rest of this section is kept as the record of what the step started from.
+
 - **`saveDraft` holds the workflow row `FOR SHARE` while it saves.** A publish that locks the same row `FOR UPDATE` (as §11.3 describes) therefore waits for a save in flight, and a save waits for a publish in flight; neither sees half of the other. An archive (`updateWorkflow`) waits the same way.
 - New error code: `WORKFLOW_INVALID` (`422`, with the validator's errors in `details`).
 - `publishDraft` receives the validator as a function, so `packages/database` keeps not depending on `packages/engine`. It may use `@tinyflow/schemas`, which it already depends on.
@@ -144,11 +146,36 @@ Decided on 2026-12-02 (every suggestion was approved as written):
 - A stored draft is not guaranteed to match `WorkflowDefinitionSchema`. Drafts written by the API do. Rows written by `seedWorkflowVersion` in tests, or present before the API existed, may not. By the rule from step 2, a stored document that fails its schema is a `500`, not a `400`; if that is not wanted for the validate and publish routes, it needs a decision.
 - The test "a published version does not change when the draft is saved again" depends on step 3's save.
 
-To decide: the `Location` header of a created version (suggestion: `/api/workflows/:id/versions/:version`).
+Found while preparing on 2026-12-03 (at `515ec59`, tree clean):
+
+- **The lock of a publish should be `FOR NO KEY UPDATE`, not `FOR UPDATE`.** Both make a publish wait for a save (`FOR SHARE`), an archive (an `UPDATE`), and another publish, and make those wait for it. `FOR UPDATE` also conflicts with the `FOR KEY SHARE` lock that every insert into `runs` and `draft_snapshots` takes on the workflow row for its foreign key, so starting a run (step 5) would wait for a publish in flight without a reason.
+- **`published_at` from the column default is the time the transaction began**, not the time it got the lock. Of two publishes at the same moment, the one that began first can get the lock second, and version `n + 1` would then carry an earlier time than version `n`. The insert writes `clock_timestamp()` while it holds the lock. The list is ordered by version number in any case.
+- **`workflow_versions.published_at` is nullable** (a default, no `NOT NULL`). A row without one is dated from the creation of its workflow, as step 3 does for `updated_at`.
+- **Validating the saved draft needs no new query:** `getDraft`, parse with `WorkflowDefinitionSchema`, `validateWorkflow`. The worker parses a stored definition the same way before it runs it (`parseDefinition` in `apps/worker/src/worker.ts`).
+- **`publishDraft` reports its outcome as a status**, like `saveDraft`: `published` (version, time), `not_found`, `archived`, `conflict` (current revision), `invalid` (the errors the validator function returned). The function gets the stored definition as `unknown` and returns the error list; if it throws, the transaction is rolled back and the error reaches the caller.
+- **The version is a copy of the draft row made in SQL** (`definition_json || jsonb_build_object('version', n)`), in the transaction that holds the lock, so what was validated is what is stored. The number is `COALESCE(MAX(version), 0) + 1`, read under the lock.
+- **The cursor of `pagination.ts` is `[createdAt, id]`.** Versions are ordered by their number, so a paged version list needs a cursor of its own form (the number).
+- **The `publish` helpers of the step 3 tests** insert `{}` as the definition of a version. The step 4 tests publish through `publishDraft` and the route instead.
+- **The table-driven checks of `apps/api/src/workflows.test.ts`** (session required, an ID that is not a UUID, another user's workflow answered like a missing one) have to cover the four new routes. That file has 873 lines; the step 4 tests go into files of their own (`apps/api/src/versions.test.ts`, `packages/database/src/versions.test.ts`).
+- New request schema: `{ revision? }`, strict, for publish. The comment of `WORKFLOW_ARCHIVED` in `ApiErrorCodeSchema` ("takes no saves") grows by "or publishes".
+
+Decided on 2026-12-03 (every suggestion was approved as written):
+
+| #   | Question                                                                       | Decision                                                                                                                                                                                                                                |
+| --- | ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | The `Location` header of a created version                                     | `/api/workflows/:id/versions/:version`.                                                                                                                                                                                                 |
+| 2   | A stored draft that fails `WorkflowDefinitionSchema`, on validate and publish  | `500 INTERNAL_ERROR`, logged: the rule from step 2. A draft written through the API cannot be in that state. The alternative is a `422` with an error code that is not one of the validator's.                                          |
+| 3   | Whether the version list is paged                                              | Yes, like every collection (§11.2): `{ versions, nextCursor }` with `limit` and `cursor`, newest first, keyed on the version number. The number of versions has no limit. The alternative is to return all versions in one answer.      |
+| 4   | The order of the refusals of a publish                                         | `404`, then `409 WORKFLOW_ARCHIVED`, then `409 DRAFT_CONFLICT`, then `422 WORKFLOW_INVALID`. A stale revision on an invalid draft is therefore a `409`. The conflict carries `details: [{ "revision": n }]`, as a save does.            |
+| 5   | A body on the two `POST` routes                                                | Validate takes no body or `{}`; publish takes no body, `{}`, or `{ revision }`. Any other key is a `400`, as on every route.                                                                                                             |
+| 6   | Validating the draft of an archived workflow                                   | Allowed: it reads and changes nothing. Publishing stays refused with `409`.                                                                                                                                                             |
+| 7   | A version that does not exist, and a `:version` that is not a number           | `404 NOT_FOUND` with "Version not found" for a workflow the caller owns; another user's workflow is answered like a missing workflow. Only digits without a leading zero, up to 2,147,483,647, count as a number; `01` and `1.0` are a `404`. |
+| 8   | What a publish changes besides the new version                                 | Nothing. The draft keeps its revision, its `updatedAt`, and `version: 0`; the workflow's `updatedAt` stays the last rename, archive, or restore (step 3). `latestVersion` and the version's `publishedAt` show the publish.              |
 
 ### Step 5 — Starting runs
 
-- New error codes: `NOT_PUBLISHED`, `TRIGGER_NOT_MANUAL`, `RUN_NOT_FINISHED` (rerun of a run that is still active, P4). `WORKFLOW_ARCHIVED` and `WORKFLOW_INVALID` exist by then.
+- New error codes: `NOT_PUBLISHED`, `TRIGGER_NOT_MANUAL`, `RUN_NOT_FINISHED` (rerun of a run that is still active, P4). `WORKFLOW_ARCHIVED` and `WORKFLOW_INVALID` exist.
+- **What step 4 left for this step.** `validateStored` in `workflows.ts` is what a test run validates its draft with. `publishDraft` shows the pattern for `createTestRun`: lock the workflow row, read the draft, compare the revision, call the validator that was passed in, copy the draft row in SQL. The lock of a publish (`FOR NO KEY UPDATE`) does not block the foreign-key lock an insert into `runs` or `draft_snapshots` takes; a start that locks the workflow row `FOR SHARE` to check the archive state, as a save does, waits for a publish in flight. `VersionNumberSchema` is the type of `version` in the body of a manual start.
 - The existing `createRun({ workflowVersionId, triggerNodeId, triggerPayload })` is called by `queries.test.ts` and `worker.integration.test.ts` and keeps its signature. The three new methods share its insert.
 - The trigger node ID is not stored anywhere; the start has to find the trigger node in the definition it is about to run.
 - **The payload must be typed `z.unknown()` in the request schema.** Zod drops a `__proto__` key inside `z.record`, and the refusal the design asks for would then never be reached. `findJsonProblem(payload, { maxBytes: LIMITS.nodeOutputBytes })` reports that key, NUL characters, and the size.

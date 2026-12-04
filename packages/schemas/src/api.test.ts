@@ -3,9 +3,15 @@ import {
 	ApiErrorCodeSchema,
 	CreateWorkflowRequestSchema,
 	DraftResponseSchema,
+	EmptyRequestSchema,
+	PublishRequestSchema,
 	SaveDraftRequestSchema,
 	SaveDraftResponseSchema,
 	UpdateWorkflowRequestSchema,
+	VersionListResponseSchema,
+	VersionNumberSchema,
+	VersionResponseSchema,
+	VersionSummarySchema,
 	WorkflowListResponseSchema,
 	WorkflowMetadataSchema,
 	WorkflowNameSchema,
@@ -23,7 +29,7 @@ function issuePaths(schema: { safeParse(value: unknown): unknown }, value: unkno
 }
 
 describe("ApiErrorCodeSchema", () => {
-	it.each(["DRAFT_CONFLICT", "WORKFLOW_ARCHIVED"])("knows %s", (code) => {
+	it.each(["DRAFT_CONFLICT", "WORKFLOW_ARCHIVED", "WORKFLOW_INVALID"])("knows %s", (code) => {
 		expect(ApiErrorCodeSchema.safeParse(code).success).toBe(true);
 	});
 });
@@ -127,6 +133,62 @@ describe("SaveDraftRequestSchema", () => {
 	});
 });
 
+describe("EmptyRequestSchema", () => {
+	it("accepts an object without keys", () => {
+		expect(EmptyRequestSchema.parse({})).toEqual({});
+	});
+
+	it.each([
+		["a key", { revision: 1 }],
+		["an array", []],
+		["null", null],
+		["text", "{}"],
+	])("refuses %s", (_label, body) => {
+		expect(issuePaths(EmptyRequestSchema, body)).toEqual([""]);
+	});
+});
+
+describe("PublishRequestSchema", () => {
+	it("needs no revision", () => {
+		expect(PublishRequestSchema.parse({})).toEqual({});
+	});
+
+	it("accepts the revision the draft is expected to be at", () => {
+		expect(PublishRequestSchema.parse({ revision: 3 })).toEqual({ revision: 3 });
+		expect(PublishRequestSchema.safeParse({ revision: 2_147_483_647 }).success).toBe(true);
+	});
+
+	it.each([
+		["revision 0", { revision: 0 }, ["revision"]],
+		["a negative revision", { revision: -1 }, ["revision"]],
+		["a fractional revision", { revision: 1.5 }, ["revision"]],
+		["a revision as a string", { revision: "1" }, ["revision"]],
+		["a revision that is null", { revision: null }, ["revision"]],
+		["a revision above the INTEGER range", { revision: 2_147_483_648 }, ["revision"]],
+		["an unknown key", { revision: 1, force: true }, [""]],
+		["a definition: what is published is the saved draft", { definition: empty }, [""]],
+	])("refuses %s", (_label, body, paths) => {
+		expect(issuePaths(PublishRequestSchema, body)).toEqual(paths);
+	});
+});
+
+describe("VersionNumberSchema", () => {
+	it.each([1, 2, 2_147_483_647])("accepts %d", (version) => {
+		expect(VersionNumberSchema.safeParse(version).success).toBe(true);
+	});
+
+	it.each([
+		["0, the number of the draft", 0],
+		["a negative number", -1],
+		["a fraction", 1.5],
+		["a number above the INTEGER range", 2_147_483_648],
+		["text", "1"],
+		["null", null],
+	])("refuses %s", (_label, version) => {
+		expect(VersionNumberSchema.safeParse(version).success).toBe(false);
+	});
+});
+
 describe("response schemas", () => {
 	const at = "2026-12-02T10:00:00.000Z";
 
@@ -150,5 +212,29 @@ describe("response schemas", () => {
 	it("DraftResponseSchema and SaveDraftResponseSchema describe a draft and a save", () => {
 		expect(DraftResponseSchema.strict().safeParse({ definition: empty, revision: 4, updatedAt: at }).success).toBe(true);
 		expect(SaveDraftResponseSchema.strict().safeParse({ revision: 5, updatedAt: at }).success).toBe(true);
+	});
+
+	it("VersionSummarySchema describes a published version without its definition", () => {
+		expect(VersionSummarySchema.strict().safeParse({ version: 1, publishedAt: at }).success).toBe(true);
+		expect(VersionSummarySchema.safeParse({ version: 0, publishedAt: at }).success).toBe(false);
+		expect(VersionSummarySchema.safeParse({ version: 1, publishedAt: null }).success).toBe(false);
+	});
+
+	it("VersionListResponseSchema describes a page", () => {
+		const versions = [
+			{ version: 2, publishedAt: at },
+			{ version: 1, publishedAt: at },
+		];
+
+		expect(VersionListResponseSchema.strict().safeParse({ versions, nextCursor: null }).success).toBe(true);
+		expect(VersionListResponseSchema.safeParse({ versions: [], nextCursor: "WzFd" }).success).toBe(true);
+		expect(VersionListResponseSchema.safeParse({ versions }).success).toBe(false);
+	});
+
+	it("VersionResponseSchema describes a published version with its definition", () => {
+		const version = { version: 2, publishedAt: at, definition: { ...empty, version: 2 } };
+
+		expect(VersionResponseSchema.strict().safeParse(version).success).toBe(true);
+		expect(VersionResponseSchema.safeParse({ version: 2, publishedAt: at }).success).toBe(false);
 	});
 });

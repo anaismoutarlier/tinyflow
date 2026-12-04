@@ -1,24 +1,31 @@
 import { Router, type Request } from "express";
 import { z } from "zod";
-import type { DatabaseClient, WorkflowListEntry, WorkflowRecord } from "@tinyflow/database";
+import type { DatabaseClient, VersionListEntry, WorkflowListEntry, WorkflowRecord } from "@tinyflow/database";
 import { validateWorkflow, type NodeRegistry } from "@tinyflow/engine";
 import {
 	CreateWorkflowRequestSchema,
+	EmptyRequestSchema,
+	PublishRequestSchema,
 	SaveDraftRequestSchema,
 	UpdateWorkflowRequestSchema,
 	ValidateWorkflowRequestSchema,
+	VersionNumberSchema,
+	WorkflowDefinitionSchema,
 	type DraftConflictDetail,
 	type SaveDraftResponse,
 	type ValidateWorkflowResponse,
 	type ValidationIssue,
+	type VersionListResponse,
+	type VersionSummary,
 	type WorkflowListResponse,
 	type WorkflowMetadata,
 	type WorkflowSummary,
+	type WorkflowValidationError,
 } from "@tinyflow/schemas";
 import type { AuthenticatedRequest } from "./auth.js";
 import { ApiError } from "./errors.js";
 import { assertStorable, asyncHandler, parseBody, parseQuery, uuidParam } from "./http.js";
-import { encodeCursor, pageQuery } from "./pagination.js";
+import { encodeCursor, encodeVersionCursor, pageQuery, versionPageQuery } from "./pagination.js";
 
 export interface WorkflowsRouterOptions {
 	registry: NodeRegistry;
@@ -36,10 +43,24 @@ const ListWorkflowsQuerySchema = z
 	})
 	.strict();
 
+const ListVersionsQuerySchema = z.object({ ...versionPageQuery }).strict();
+
 const userOf = (req: Request): string => (req as AuthenticatedRequest).userId;
 
 /** A workflow that does not exist and one that belongs to someone else get this same answer. */
 const workflowNotFound = (): ApiError => new ApiError(404, "NOT_FOUND", "Workflow not found");
+
+/**
+ * The number in `/versions/:version`, or null for text that is not one. Only
+ * the spelling the API hands out counts: digits without a leading zero, within
+ * the range of the column. `01` and `1.0` are not version 1.
+ */
+function versionNumber(text: string): number | null {
+	if (!/^[1-9]\d*$/.test(text)) return null;
+
+	const parsed = VersionNumberSchema.safeParse(Number(text));
+	return parsed.success ? parsed.data : null;
+}
 
 function toMetadata(workflow: WorkflowRecord): WorkflowMetadata {
 	return {
@@ -65,11 +86,22 @@ function toSummary(workflow: WorkflowListEntry): WorkflowSummary {
 	};
 }
 
+function toVersionSummary(version: VersionListEntry): VersionSummary {
+	return { version: version.version, publishedAt: version.publishedAt.toISOString() };
+}
+
 /** Workflow routes (system-design §11.3). */
 export function createWorkflowsRouter({ registry, store }: WorkflowsRouterOptions): Router {
 	const router = Router();
 
 	router.param("id", uuidParam);
+
+	/**
+	 * What keeps a stored draft from being published. Every draft was parsed
+	 * when it was saved, so one that does not parse now is not the caller's
+	 * mistake: the error is not caught here and becomes a 500.
+	 */
+	const validateStored = (stored: unknown): ValidateWorkflowResponse => validateWorkflow(WorkflowDefinitionSchema.parse(stored), registry);
 
 	// Validates a definition that is not saved anywhere. A body of the wrong
 	// shape is a 400; structural errors are the answer, so they come with a 200.
@@ -175,6 +207,89 @@ export function createWorkflowsRouter({ registry, store }: WorkflowsRouterOption
 					throw new ApiError(409, "DRAFT_CONFLICT", "Draft has changed since the revision this save is based on", [current]);
 				}
 			}
+		}),
+	);
+
+	// Validates the draft as it is saved, the way a publish would. It changes
+	// nothing, so the draft of an archived workflow can be validated too.
+	// Structural errors are the answer, as on `POST /workflows/validate`.
+	router.post(
+		"/workflows/:id/draft/validate",
+		asyncHandler(async (req, res) => {
+			parseBody(EmptyRequestSchema, req.body);
+
+			const draft = await store.getDraft(userOf(req), req.params.id);
+			if (!draft) throw workflowNotFound();
+
+			res.json(validateStored(draft.definition));
+		}),
+	);
+
+	// Publishes the saved draft as the next version. With a `revision` in the
+	// body, only if the draft is still at it. The draft stays as it is, and an
+	// unchanged draft can be published again. Refusals come in this order:
+	// 404, archived, stale revision, invalid draft.
+	router.post(
+		"/workflows/:id/publish",
+		asyncHandler(async (req, res) => {
+			const { revision } = parseBody(PublishRequestSchema, req.body);
+
+			const result = await store.publishDraft<WorkflowValidationError>(userOf(req), req.params.id, {
+				revision,
+				validate: (stored) => validateStored(stored).errors,
+			});
+
+			switch (result.status) {
+				case "published": {
+					const body: VersionSummary = toVersionSummary(result);
+					res.status(201).location(`/api/workflows/${req.params.id}/versions/${result.version}`).json(body);
+					return;
+				}
+				case "not_found":
+					throw workflowNotFound();
+				case "archived":
+					throw new ApiError(409, "WORKFLOW_ARCHIVED", "Workflow is archived. Restore it to publish its draft");
+				case "conflict": {
+					const current: DraftConflictDetail = { revision: result.currentRevision };
+					throw new ApiError(409, "DRAFT_CONFLICT", "Draft has changed since the revision this publish is based on", [current]);
+				}
+				case "invalid":
+					// The same list `POST /workflows/:id/draft/validate` returns as `errors`.
+					throw new ApiError(422, "WORKFLOW_INVALID", "Draft is not valid and cannot be published", result.errors);
+			}
+		}),
+	);
+
+	router.get(
+		"/workflows/:id/versions",
+		asyncHandler(async (req, res) => {
+			const { limit, cursor } = parseQuery(ListVersionsQuerySchema, req.query);
+
+			const page = await store.listVersions(userOf(req), req.params.id, { limit, after: cursor });
+			if (!page) throw workflowNotFound();
+
+			const body: VersionListResponse = {
+				versions: page.versions.map(toVersionSummary),
+				nextCursor: page.next === null ? null : encodeVersionCursor(page.next),
+			};
+			res.json(body);
+		}),
+	);
+
+	router.get(
+		"/workflows/:id/versions/:version",
+		asyncHandler(async (req, res) => {
+			const number = versionNumber(req.params.version);
+
+			const version = number === null ? null : await store.getVersion(userOf(req), req.params.id, number);
+			if (!version) {
+				// Only the owner of the workflow is told that it is the version that is missing.
+				const workflow = await store.getWorkflow(userOf(req), req.params.id);
+				throw workflow ? new ApiError(404, "NOT_FOUND", "Version not found") : workflowNotFound();
+			}
+
+			// The definition goes out as it is stored, like a draft.
+			res.json({ ...toVersionSummary(version), definition: version.definition });
 		}),
 	);
 

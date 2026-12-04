@@ -2,13 +2,25 @@ import { describe, it, expect } from "vitest";
 import { z } from "zod";
 import { ApiError } from "./errors.js";
 import { parseQuery } from "./http.js";
-import { DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, decodeCursor, encodeCursor, pageQuery } from "./pagination.js";
+import { DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, decodeCursor, decodeVersionCursor, encodeCursor, encodeVersionCursor, pageQuery, versionPageQuery } from "./pagination.js";
 import { id } from "./test-helpers.js";
 
 const cursor = { createdAt: "2026-12-03T03:25:28.463401Z", id: id(1) };
 
 /** A cursor string that decodes to this JSON value, as a client could forge it. */
 const forged = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+
+/** The `details` of the 400 a query string is refused with. */
+function refusalOf(schema: z.ZodTypeAny, query: unknown): unknown {
+	try {
+		parseQuery(schema, query);
+	} catch (error) {
+		expect(error).toBeInstanceOf(ApiError);
+		expect(error).toMatchObject({ status: 400, code: "VALIDATION_FAILED", message: "Query string is not valid" });
+		return (error as ApiError).details;
+	}
+	throw new Error("Expected the query string to be refused");
+}
 
 describe("cursor", () => {
 	it("survives the round trip with all six digits of the fraction", () => {
@@ -50,23 +62,48 @@ describe("cursor", () => {
 	it.each(["1000-01-01T00:00:00.000000Z", "2024-02-29T23:59:59.999999Z", "9999-12-31T23:59:59.999999Z"])("accepts the time %s", (createdAt) => {
 		expect(decodeCursor(forged([createdAt, cursor.id]))).toEqual({ createdAt, id: cursor.id });
 	});
+
+	it("refuses a cursor of the version list", () => {
+		expect(decodeCursor(encodeVersionCursor(7))).toBeNull();
+	});
+});
+
+describe("version cursor", () => {
+	it.each([1, 7, 2_147_483_647])("survives the round trip with version %d", (version) => {
+		expect(decodeVersionCursor(encodeVersionCursor(version))).toBe(version);
+	});
+
+	it("is opaque text that needs no escaping in a URL", () => {
+		expect(encodeVersionCursor(1234567)).toMatch(/^[A-Za-z0-9_-]+$/);
+		expect(encodeVersionCursor(1234567)).not.toContain("1234567");
+	});
+
+	it.each([
+		["an empty string", ""],
+		["text that is not base64", "!!!"],
+		["a number that is not encoded", "7"],
+		["base64 of something that is not JSON", Buffer.from("not json").toString("base64url")],
+		["a number outside an array", forged(7)],
+		["an object", forged({ version: 7 })],
+		["an empty array", forged([])],
+		["an array with two parts", forged([7, 8])],
+		["a number as text", forged(["7"])],
+		["a number with SQL after it", forged(["7 OR 1=1"])],
+		["null", forged([null])],
+		["zero", forged([0])],
+		["a negative number", forged([-1])],
+		["a fraction", forged([1.5])],
+		["a number above the INTEGER range", forged([2_147_483_648])],
+		["a cursor of the workflow list", encodeCursor(cursor)],
+	])("refuses %s", (_label, text) => {
+		expect(decodeVersionCursor(text)).toBeNull();
+	});
 });
 
 describe("pageQuery", () => {
 	const schema = z.object(pageQuery).strict();
 	const parse = (query: unknown) => parseQuery(schema, query);
-
-	/** The `details` of the 400 a query string is refused with. */
-	function refusal(query: unknown): unknown {
-		try {
-			parse(query);
-		} catch (error) {
-			expect(error).toBeInstanceOf(ApiError);
-			expect(error).toMatchObject({ status: 400, code: "VALIDATION_FAILED", message: "Query string is not valid" });
-			return (error as ApiError).details;
-		}
-		throw new Error("Expected the query string to be refused");
-	}
+	const refusal = (query: unknown) => refusalOf(schema, query);
 
 	it("uses a page size of 50 and no cursor when nothing is given", () => {
 		expect(DEFAULT_PAGE_SIZE).toBe(50);
@@ -106,5 +143,32 @@ describe("pageQuery", () => {
 
 	it("reports every problem of a query string", () => {
 		expect(refusal({ limit: "0", cursor: "abc" })).toHaveLength(2);
+	});
+});
+
+describe("versionPageQuery", () => {
+	const schema = z.object(versionPageQuery).strict();
+	const parse = (query: unknown) => parseQuery(schema, query);
+	const refusal = (query: unknown) => refusalOf(schema, query);
+
+	it("uses a page size of 50 and no cursor when nothing is given", () => {
+		expect(parse({})).toEqual({ limit: 50 });
+	});
+
+	it("reads the limit like every collection", () => {
+		expect(parse({ limit: "200" })).toEqual({ limit: 200 });
+		expect(refusal({ limit: "201" })).toEqual([{ path: ["limit"], message: expect.any(String) }]);
+	});
+
+	it("decodes the cursor to the version the page before ended with", () => {
+		expect(parse({ cursor: encodeVersionCursor(7), limit: "10" })).toEqual({ limit: 10, cursor: 7 });
+	});
+
+	it.each(["", "abc", "7", forged([0]), encodeCursor(cursor), "A".repeat(10_000)])("refuses the cursor %j", (text) => {
+		expect(refusal({ cursor: text })).toEqual([{ path: ["cursor"], message: "Cursor is not valid" }]);
+	});
+
+	it("refuses a parameter it does not know", () => {
+		expect(refusal({ archived: "true" })).toEqual([{ path: [], message: expect.stringContaining("archived") }]);
 	});
 });

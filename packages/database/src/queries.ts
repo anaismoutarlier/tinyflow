@@ -141,6 +141,52 @@ export type SaveDraftResult =
 	/** The draft is not at the revision the save was based on. */
 	| { status: "conflict"; currentRevision: number };
 
+export interface PublishDraftParams<TProblem> {
+	/** Publish only if the draft is at this revision. Omit to publish the draft as it is. */
+	revision?: number;
+	/**
+	 * Decides whether the draft may be published. It is handed the stored
+	 * definition and returns what is wrong with it; an empty list lets the
+	 * publish go ahead. A throw publishes nothing and is passed on. Called
+	 * inside the transaction, with the workflow locked: it must not wait for anything.
+	 */
+	validate: (definition: unknown) => TProblem[];
+}
+
+export type PublishDraftResult<TProblem> =
+	| { status: "published"; version: number; publishedAt: Date }
+	/** No such workflow, or it belongs to someone else. */
+	| { status: "not_found" }
+	| { status: "archived" }
+	/** A revision was given and the draft is not at it. */
+	| { status: "conflict"; currentRevision: number }
+	/** What the validator found. */
+	| { status: "invalid"; errors: TProblem[] };
+
+/** A published version without its definition. */
+export interface VersionListEntry {
+	version: number;
+	publishedAt: Date;
+}
+
+export interface ListVersionsParams {
+	limit: number;
+	/** The `next` of the page before: the number of its last version. Omit for the first page. */
+	after?: number;
+}
+
+export interface VersionPage {
+	/** Newest first. */
+	versions: VersionListEntry[];
+	/** null on the last page. */
+	next: number | null;
+}
+
+export interface VersionRecord extends VersionListEntry {
+	/** As stored. Written through `publishDraft` it is the draft of that moment, with the version's number as its `version`. */
+	definition: unknown;
+}
+
 /** The columns of a WorkflowRecord, for a query that has the workflow as `w` and its draft as `d`. */
 const WORKFLOW_RECORD_COLUMNS = `
 	w.id, w.name, w.created_at, COALESCE(w.updated_at, w.created_at) AS updated_at, w.archived_at,
@@ -665,9 +711,10 @@ export class DatabaseClient {
 	 * Two saves based on the same revision cannot both win: the second update
 	 * waits for the first, then finds the revision changed and matches no row.
 	 * The lock on the workflow row is shared, so saves do not wait for each
-	 * other there; it makes an archive wait until the save is through, and a
-	 * save wait for an archive that is in progress. The workflow's own
-	 * updated_at is not touched: that would need the row exclusively.
+	 * other there; it makes an archive or a publish wait until the save is
+	 * through, and a save wait for one of them that is in progress. The
+	 * workflow's own updated_at is not touched: that would need the row
+	 * exclusively.
 	 */
 	async saveDraft(ownerId: string, workflowId: string, params: SaveDraftParams): Promise<SaveDraftResult> {
 		return this.transaction(async (client) => {
@@ -700,6 +747,129 @@ export class DatabaseClient {
 			}
 			return { status: "conflict", currentRevision: current.rows[0].revision };
 		});
+	}
+
+	// --- Publishing and versions ---
+	//
+	// A version is a copy of the draft that does not change afterwards. Versions
+	// are numbered from 1 within their workflow, and the stored definition of
+	// each carries that number as its `version`.
+
+	/**
+	 * Publishes the draft as the next version, provided the workflow is not
+	 * archived, the draft is at the revision the caller names (if it names
+	 * one), and the validator finds nothing wrong with it. The checks are made
+	 * in that order. Nothing is written otherwise, and the result says why.
+	 *
+	 * The workflow row stays locked until the transaction ends. Publishes of
+	 * one workflow therefore run one after the other, and each takes the number
+	 * after the last. A save holds the same row shared, so it is either through
+	 * before the draft is read here or starts after the version is written:
+	 * the draft that was validated is the draft that is copied. The lock is the
+	 * one an update of the row takes (FOR NO KEY UPDATE), which does not hold
+	 * up inserts that only refer to the workflow, such as a run being started.
+	 *
+	 * Only the version is written. The draft keeps its revision, and the
+	 * workflow its updated_at.
+	 */
+	async publishDraft<TProblem>(ownerId: string, workflowId: string, params: PublishDraftParams<TProblem>): Promise<PublishDraftResult<TProblem>> {
+		return this.transaction(async (client) => {
+			const workflow = await client.query<{ archived_at: Date | null }>(
+				"SELECT archived_at FROM workflows WHERE id = $2 AND owner_id = $1 FOR NO KEY UPDATE",
+				[ownerId, workflowId],
+			);
+			if (workflow.rows.length === 0) return { status: "not_found" };
+			if (workflow.rows[0].archived_at !== null) return { status: "archived" };
+
+			const draft = await client.query<{ definition_json: unknown; revision: number }>(
+				"SELECT definition_json, revision FROM workflow_drafts WHERE workflow_id = $1",
+				[workflowId],
+			);
+			if (draft.rows.length === 0) {
+				throw new Error(`Workflow ${workflowId} has no draft`);
+			}
+			const { definition_json: definition, revision } = draft.rows[0];
+			if (params.revision !== undefined && params.revision !== revision) {
+				return { status: "conflict", currentRevision: revision };
+			}
+
+			const errors = params.validate(definition);
+			if (errors.length > 0) return { status: "invalid", errors };
+
+			// Copied in SQL, so the version is the draft exactly as it is stored.
+			// published_at is the time of this statement. The column default is the
+			// time the transaction started, and a publish that waited for the lock
+			// would be dated before the version it follows.
+			const published = await client.query<{ version: number; published_at: Date }>(
+				`
+				INSERT INTO workflow_versions (workflow_id, version, definition_json, published_at)
+				SELECT d.workflow_id, n.version, d.definition_json || jsonb_build_object('version', n.version), clock_timestamp()
+				FROM workflow_drafts d,
+					(SELECT COALESCE(MAX(version), 0) + 1 AS version FROM workflow_versions WHERE workflow_id = $1) n
+				WHERE d.workflow_id = $1
+				RETURNING version, published_at
+				`,
+				[workflowId],
+			);
+
+			return { status: "published", version: published.rows[0].version, publishedAt: published.rows[0].published_at };
+		});
+	}
+
+	/**
+	 * One page of the versions of a workflow, newest first, without their
+	 * definitions. Returns null if the user has no such workflow.
+	 *
+	 * Paged by keyset on the version number: the next page starts below the
+	 * last version of this one, so a version published in the meantime neither
+	 * repeats a row nor hides one.
+	 */
+	async listVersions(ownerId: string, workflowId: string, params: ListVersionsParams): Promise<VersionPage | null> {
+		if (!Number.isInteger(params.limit) || params.limit < 1) {
+			throw new RangeError(`limit must be a positive integer, got ${params.limit}`);
+		}
+
+		// One statement answers both questions: no row means no such workflow, and
+		// a workflow without versions on this page comes back as one row without a version.
+		// One version more than asked for tells whether there is a next page.
+		const result = await this.pool.query<{ version: number | null; published_at: Date }>(
+			`
+			SELECT v.version, COALESCE(v.published_at, w.created_at) AS published_at
+			FROM workflows w
+			LEFT JOIN LATERAL (
+				SELECT version, published_at
+				FROM workflow_versions
+				WHERE workflow_id = w.id AND ($4::integer IS NULL OR version < $4::integer)
+				ORDER BY version DESC
+				LIMIT $3
+			) v ON true
+			WHERE w.id = $2 AND w.owner_id = $1
+			ORDER BY v.version DESC
+			`,
+			[ownerId, workflowId, params.limit + 1, params.after ?? null],
+		);
+		if (result.rows.length === 0) return null;
+
+		const found = result.rows.flatMap((row) => (row.version === null ? [] : [{ version: row.version, publishedAt: row.published_at }]));
+		const versions = found.slice(0, params.limit);
+
+		return { versions, next: found.length > params.limit ? versions[versions.length - 1].version : null };
+	}
+
+	/** One version with its definition. Returns null if the workflow has no such version, or the user no such workflow. */
+	async getVersion(ownerId: string, workflowId: string, version: number): Promise<VersionRecord | null> {
+		const result = await this.pool.query<{ version: number; definition_json: unknown; published_at: Date }>(
+			`
+			SELECT v.version, v.definition_json, COALESCE(v.published_at, w.created_at) AS published_at
+			FROM workflow_versions v
+			JOIN workflows w ON w.id = v.workflow_id
+			WHERE w.id = $2 AND w.owner_id = $1 AND v.version = $3
+			`,
+			[ownerId, workflowId, version],
+		);
+
+		const row = result.rows[0];
+		return row ? { version: row.version, publishedAt: row.published_at, definition: row.definition_json } : null;
 	}
 
 	async close(): Promise<void> {

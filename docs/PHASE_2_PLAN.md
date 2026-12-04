@@ -164,6 +164,25 @@ Every step is test-first: the failing tests are written before the code. Every s
 - The stored version carries its own number in `definition.version`.
 - Tests: an invalid draft is refused with `422` and the same error list the validate route returns; `revision` mismatch is a `409`; two publishes at the same moment produce versions `n` and `n + 1`, never a duplicate or an error; a published version does not change when the draft is saved again; archived workflow refuses.
 
+**Done 2026-12-03.** 1,305 tests pass with a database (1,122 existing + 183 new: 28 schema, 39 database, 116 API); 1,039 pass and 266 are skipped without one. `pnpm typecheck` is clean. The eight points this step needed a decision on were approved on 2026-12-03 as suggested; they are listed in [PHASE_2_HANDOFF.md §5](PHASE_2_HANDOFF.md#step-4--validating-the-saved-draft-publishing-versions). Where the result differs from the list above, and the choices the approved decisions did not settle:
+
+- **The lock of a publish is `FOR NO KEY UPDATE`**, not the `FOR UPDATE` the design names. It makes a publish and a save, an archive, or another publish wait for each other, and leaves inserts that reference the workflow (`draft_snapshots`, `runs`) alone, so starting a run in step 5 does not wait for a publish.
+- **`publishedAt` is `clock_timestamp()` read under the lock**, not the column default (the start of the transaction). Version `n + 1` is therefore never dated before version `n`.
+- **Validation runs inside the transaction, while the lock is held.** The validator is synchronous and gets the definition read in that transaction; the version is then copied from the draft row in SQL (`definition_json || jsonb_build_object('version', n)`), so what was validated is what is stored. If the validator throws, nothing is stored and the lock is released.
+- **`publishDraft` reports a status**, like `saveDraft`: `published`, `not_found`, `archived`, `conflict` (with the current revision), `invalid` (with the validator's list). It is generic over the type of the validator's problems and knows nothing about them. A stale revision is answered without calling the validator.
+- **A revision ahead of the draft is a `409 DRAFT_CONFLICT`** like a stale one, as on a save.
+- **The version list has a cursor of its own form** (`pagination.ts`): base64url of `[version]`, the number of the last version of the page. A workflow-list cursor is refused by the version list and the other way round (`400`). `versionPageQuery` is the counterpart of `pageQuery`; the query string is strict, so `?archived=` is a `400` here.
+- **One response shape, `{ version, publishedAt }`** (`VersionSummarySchema`), is both an entry of the version list and the answer of a publish. `GET …/versions/:version` adds `definition`, returned as stored, without parsing it again (as `GET …/draft` does).
+- **`listVersions` answers in one statement** whether the workflow exists for this user (`null` if not) and what the page is. **`getVersion` returns `null`** for a missing version and for a missing workflow alike; the route then asks `getWorkflow` to choose between "Version not found" and "Workflow not found". That second query runs only on the way to a `404`.
+- **A version without `published_at`** (the column is nullable) is dated from the creation of its workflow.
+- **`:version` in the path** counts as a number only as digits without a leading zero, up to 2,147,483,647. `0`, `01`, `1.0`, `1e0`, `+1`, `latest`, and `2147483648` are a `404` "Version not found" for the owner and "Workflow not found" for anyone else.
+- **The body is checked before the workflow is looked up**, as in step 3: a bad body or query string is a `400` whether or not the workflow exists. `EmptyRequestSchema` (`{}`, strict) is the body of the validate route.
+- **`Location` repeats the workflow ID as it was written in the URL** (upper case stays upper case).
+- **A stored draft that does not parse** is a `500 INTERNAL_ERROR`, logged once, on validate and on publish; a publish stores nothing in that case.
+- **Error codes:** `WORKFLOW_INVALID` is the eleventh. `MAX_REVISION` in `packages/schemas/src/api.ts` is now `MAX_INTEGER`, because it bounds version numbers too (`VersionNumberSchema`).
+- **Tests are in files of their own:** `apps/api/src/versions.test.ts` and `packages/database/src/versions.test.ts`. The `publish` helpers of the step 3 tests still insert a version row directly and were left as they are.
+- **Test-first, with one remark:** every new test file was run before its code existed. 9 of the 116 new API tests passed in that run already, because the session check, the content-type check, and the `404` for an unknown path answer before a route is reached (session required and a non-UUID ID on the four routes, and the `415` of a publish).
+
 ### Step 5 — Starting runs
 
 - `DatabaseClient`: `startRun` (published version), `createTestRun` (snapshot), `rerunRun`. Each is one transaction that checks ownership and archive state, optionally records the idempotency key, and inserts run, trigger step, and job. They share the insert with the existing `createRun`.

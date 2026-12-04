@@ -23,7 +23,13 @@ export {
   type WorkflowPage,
   type DraftRecord,
   type SaveDraftParams,
-  type SaveDraftResult
+  type SaveDraftResult,
+  type PublishDraftParams,
+  type PublishDraftResult,
+  type VersionListEntry,
+  type ListVersionsParams,
+  type VersionPage,
+  type VersionRecord
 } from './queries.js';
 export { runMigrations, listMigrationFiles, defaultMigrationsDir, type MigrationResult } from './migrator.js';
 

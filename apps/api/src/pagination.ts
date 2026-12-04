@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { PageCursor } from "@tinyflow/database";
+import { VersionNumberSchema } from "@tinyflow/schemas";
 
 /** Collections return this many entries unless `?limit=` says otherwise (system-design §11.2). */
 export const DEFAULT_PAGE_SIZE = 50;
@@ -18,7 +19,7 @@ const UuidSchema = z.string().uuid();
  * the sort key of the last entry of the page; clients do not read it.
  */
 export function encodeCursor(cursor: PageCursor): string {
-	return Buffer.from(JSON.stringify([cursor.createdAt, cursor.id])).toString("base64url");
+	return encodeParts([cursor.createdAt, cursor.id]);
 }
 
 /**
@@ -26,6 +27,39 @@ export function encodeCursor(cursor: PageCursor): string {
  * have produced, so that what reaches a query is a real timestamp and a UUID.
  */
 export function decodeCursor(text: string): PageCursor | null {
+	const parts = decodeParts(text);
+	if (parts === null || parts.length !== 2) return null;
+
+	const [createdAt, id] = parts;
+	if (typeof createdAt !== "string" || typeof id !== "string") return null;
+	if (!isCursorTime(createdAt) || !UuidSchema.safeParse(id).success) return null;
+
+	return { createdAt, id };
+}
+
+/**
+ * The cursor of a version list, which is sorted by version number: the number
+ * of the last version of the page. A cursor of one list is not one of another.
+ */
+export function encodeVersionCursor(version: number): string {
+	return encodeParts([version]);
+}
+
+/** Reads a version cursor back. Returns null for anything that is not a version number `encodeVersionCursor` wrapped. */
+export function decodeVersionCursor(text: string): number | null {
+	const parts = decodeParts(text);
+	if (parts === null || parts.length !== 1) return null;
+
+	const version = VersionNumberSchema.safeParse(parts[0]);
+	return version.success ? version.data : null;
+}
+
+function encodeParts(parts: unknown[]): string {
+	return Buffer.from(JSON.stringify(parts)).toString("base64url");
+}
+
+/** The sort key inside a cursor, or null for text that does not hold one. */
+function decodeParts(text: string): unknown[] | null {
 	if (text.length > MAX_CURSOR_LENGTH || !BASE64URL.test(text)) return null;
 
 	let parts: unknown;
@@ -35,12 +69,7 @@ export function decodeCursor(text: string): PageCursor | null {
 		return null;
 	}
 
-	if (!Array.isArray(parts) || parts.length !== 2) return null;
-	const [createdAt, id] = parts;
-	if (typeof createdAt !== "string" || typeof id !== "string") return null;
-	if (!isCursorTime(createdAt) || !UuidSchema.safeParse(id).success) return null;
-
-	return { createdAt, id };
+	return Array.isArray(parts) ? parts : null;
 }
 
 function isCursorTime(text: string): boolean {
@@ -51,6 +80,8 @@ function isCursorTime(text: string): boolean {
 	const date = new Date(`${seconds}Z`);
 	return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 19) === seconds;
 }
+
+const INVALID_CURSOR = "Cursor is not valid";
 
 /**
  * The query parameters every collection takes, for `z.object({ ...pageQuery }).strict()`.
@@ -73,10 +104,26 @@ export const pageQuery = {
 		.transform((text, ctx) => {
 			const cursor = decodeCursor(text);
 			if (!cursor) {
-				ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Cursor is not valid" });
+				ctx.addIssue({ code: z.ZodIssueCode.custom, message: INVALID_CURSOR });
 				return z.NEVER;
 			}
 			return cursor;
+		})
+		.optional(),
+};
+
+/** The same two parameters for a version list, whose cursor is a version number. */
+export const versionPageQuery = {
+	limit: pageQuery.limit,
+	cursor: z
+		.string()
+		.transform((text, ctx) => {
+			const version = decodeVersionCursor(text);
+			if (version === null) {
+				ctx.addIssue({ code: z.ZodIssueCode.custom, message: INVALID_CURSOR });
+				return z.NEVER;
+			}
+			return version;
 		})
 		.optional(),
 };
