@@ -40,7 +40,7 @@ function issuePaths(schema: { safeParse(value: unknown): unknown }, value: unkno
 }
 
 describe("ApiErrorCodeSchema", () => {
-	it.each(["DRAFT_CONFLICT", "WORKFLOW_ARCHIVED", "WORKFLOW_INVALID", "NOT_PUBLISHED", "TRIGGER_NOT_MANUAL", "RUN_NOT_FINISHED"])("knows %s", (code) => {
+	it.each(["DRAFT_CONFLICT", "WORKFLOW_ARCHIVED", "WORKFLOW_INVALID", "NOT_PUBLISHED", "TRIGGER_NOT_MANUAL", "RUN_NOT_FINISHED", "RUN_FINISHED"])("knows %s", (code) => {
 		expect(ApiErrorCodeSchema.safeParse(code).success).toBe(true);
 	});
 });
@@ -377,6 +377,7 @@ describe("response schemas", () => {
 		createdAt: at,
 		startedAt: at,
 		finishedAt: at,
+		cancellationRequestedAt: null,
 	};
 	const testRun = { ...run, version: null, mode: "test", status: "queued", rerunOfRunId: WORKFLOW_ID, startedAt: null, finishedAt: null };
 
@@ -388,6 +389,17 @@ describe("response schemas", () => {
 		expect(RunSummarySchema.safeParse({ ...run, mode: "draft" }).success).toBe(false);
 		expect(RunSummarySchema.safeParse({ ...run, createdAt: null }).success).toBe(false);
 		expect(issuePaths(RunSummarySchema, { ...run, finishedAt: undefined })).toEqual(["finishedAt"]);
+	});
+
+	it("RunSummarySchema has the time a cancel was requested, or null", () => {
+		const canceled = { ...run, status: "canceled", cancellationRequestedAt: at };
+		const stopping = { ...run, status: "running", finishedAt: null, cancellationRequestedAt: at };
+
+		expect(RunSummarySchema.strict().safeParse(canceled).success).toBe(true);
+		expect(RunSummarySchema.strict().safeParse(stopping).success).toBe(true);
+		expect(issuePaths(RunSummarySchema, { ...run, cancellationRequestedAt: undefined })).toEqual(["cancellationRequestedAt"]);
+		expect(issuePaths(RunSummarySchema, { ...run, cancellationRequestedAt: "yesterday" })).toEqual(["cancellationRequestedAt"]);
+		expect(issuePaths(RunSummarySchema, { ...run, cancellationRequestedAt: true })).toEqual(["cancellationRequestedAt"]);
 	});
 
 	it("RunListResponseSchema describes a page", () => {

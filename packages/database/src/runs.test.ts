@@ -228,6 +228,7 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 					createdAt: (await runRow(runId)).created_at,
 					startedAt: null,
 					finishedAt: null,
+					cancellationRequestedAt: null,
 				} satisfies RunRecord,
 			]);
 			expect(runs[0].createdAt).toBeInstanceOf(Date);

@@ -79,6 +79,7 @@ function toRunSummary(run: RunRecord): RunSummary {
 		createdAt: run.createdAt.toISOString(),
 		startedAt: run.startedAt?.toISOString() ?? null,
 		finishedAt: run.finishedAt?.toISOString() ?? null,
+		cancellationRequestedAt: run.cancellationRequestedAt?.toISOString() ?? null,
 	};
 }
 
@@ -210,6 +211,31 @@ export function createRunsRouter({ store }: RunsRouterOptions): Router {
 					throw new ApiError(409, "RUN_NOT_FINISHED", "Run is not finished. Only a run that succeeded, failed, or was canceled can be rerun");
 				case "not_published":
 					throw notPublished();
+			}
+		}),
+	);
+
+	// Asks for the run to be canceled, and answers with the run as the list
+	// shows it. 200: it is canceled, by this request or already. 202: a step is
+	// still executing; it is not interrupted, and the run is canceled once it
+	// has ended. The request can be repeated as it is, so no `Idempotency-Key`
+	// is read. A run of an archived workflow can be canceled. After the request
+	// and the 404, the one refusal is a run that has succeeded or failed.
+	router.post(
+		"/runs/:runId/cancel",
+		asyncHandler(async (req, res) => {
+			parseBody(EmptyRequestSchema, req.body);
+
+			const result = await store.cancelRun(userOf(req), req.params.runId);
+
+			switch (result.status) {
+				case "accepted":
+					res.status(result.run.status === "canceled" ? 200 : 202).json(toRunSummary(result.run));
+					return;
+				case "not_found":
+					throw runNotFound();
+				case "finished":
+					throw new ApiError(409, "RUN_FINISHED", `Run has already ${result.runStatus} and cannot be canceled`);
 			}
 		}),
 	);

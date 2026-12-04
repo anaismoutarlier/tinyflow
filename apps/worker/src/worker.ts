@@ -171,7 +171,7 @@ export class WorkflowWorker {
 
 	private async process(lease: Lease, leaseEndsAt: number): Promise<void> {
 		const attempt = await this.store.beginAttempt(lease);
-		if (!attempt) return; // The run finished in the meantime; the job is gone.
+		if (!attempt) return; // The run finished, or a cancel was requested, in the meantime; the job is gone.
 		const { attemptNo } = attempt;
 
 		// Storage errors from here on are deliberately not caught by `execute`:

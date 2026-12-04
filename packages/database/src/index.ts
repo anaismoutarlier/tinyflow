@@ -38,6 +38,7 @@ export {
   type RerunRunParams,
   type RerunRunResult,
   type RunRecord,
+  type CancelRunResult,
   type ListRunsParams,
   type RunPage,
   type RunOutput,

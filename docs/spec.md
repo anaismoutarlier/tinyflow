@@ -135,6 +135,7 @@ Workflow run:
                    -> failed
                    -> canceled
                    -> waiting -> running
+  queued -> canceled
 
 Node attempt:
   pending -> running -> succeeded

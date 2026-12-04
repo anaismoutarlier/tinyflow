@@ -1,8 +1,8 @@
-# TinyFlow Phase 2 Handoff (steps 7 and 8)
+# TinyFlow Phase 2 Handoff (step 8)
 
-**Status (2026-12-03):** Phase 2 stands after step 6 of 8. Steps 1 to 5 are implemented, tested, and committed. Step 6 (run inspection) is implemented and tested and was not committed when this was written. Step 7 (cancellation) is next. It has no go-ahead yet, and its one open point in [section 5](#step-7--cancellation) is not approved.
+**Status (2026-12-04):** Phase 2 stands after step 7 of 8. Steps 1 to 6 are implemented, tested, and committed. Step 7 (cancellation) is implemented and tested, and was in the working tree, not committed, when this was written (HEAD `2175a92`). Step 8 (the `curl` proof and the documents) is next and needs its go-ahead.
 
-This document is for whoever continues the phase. It says where the work stands, the rules it is done under, how to run things, and what is known about each remaining step beyond what the plan already says. When step 8 is reached, this file is replaced by the end-of-phase handoff the plan describes.
+This document is for whoever continues the phase. It says where the work stands, the rules it is done under, how to run things, and what is known about the remaining step beyond what the plan already says. When step 8 is reached, this file is replaced by the end-of-phase handoff the plan describes.
 
 | Document                                         | Use it for                                                                                        |
 | ------------------------------------------------ | ------------------------------------------------------------------------------------------------- |
@@ -22,17 +22,17 @@ This document is for whoever continues the phase. It says where the work stands,
 | 3    | Workflows and drafts                                      | Done 2026-12-03, committed as `d8e41de`  |
 | 4    | Validating the saved draft, publishing, versions          | Done 2026-12-03, committed as `d072447`  |
 | 5    | Starting runs (manual start, test run, rerun)             | Done 2026-12-03, committed as `4d7494f`  |
-| 6    | Run inspection                                            | Done 2026-12-03, not committed yet       |
-| 7    | Cancellation                                              | **Next.** Needs a go-ahead               |
-| 8    | `curl` proof and documentation                            | Not started                              |
+| 6    | Run inspection                                            | Done 2026-12-03, committed as `2175a92`  |
+| 7    | Cancellation                                              | Done 2026-12-04, not committed yet       |
+| 8    | `curl` proof and documentation                            | **Next.** Not started                    |
 
-Test numbers, measured at the step 6 check-in on 2026-12-03:
+Test numbers, measured at the step 7 check-in on 2026-12-04:
 
-- `pnpm test` with `TEST_DATABASE_URL`: 1,794 of 1,794 pass.
-- `pnpm test` without it: 1,207 pass, 587 database tests are skipped.
+- `pnpm test` with `TEST_DATABASE_URL`: 1,867 of 1,867 pass.
+- `pnpm test` without it: 1,216 pass, 651 database tests are skipped.
 - `pnpm typecheck`: clean.
 
-Routes that exist today: `POST /auth/login`, `POST /auth/logout`, `GET /auth/me`, `GET /health`, `GET /api/node-types`, `POST /api/workflows/validate`, `GET` and `POST /api/workflows`, `GET` and `PATCH /api/workflows/:id`, `GET` and `PUT /api/workflows/:id/draft`, `POST /api/workflows/:id/draft/validate`, `POST /api/workflows/:id/publish`, `GET /api/workflows/:id/versions`, `GET /api/workflows/:id/versions/:version`, `POST /api/workflows/:id/runs`, `POST /api/workflows/:id/draft/runs`, `POST /api/runs/:runId/rerun`, `GET /api/runs`, `GET /api/runs/:runId`, `GET /api/runs/:runId/steps`, `GET /api/runs/:runId/steps/:stepId`. Of the Phase 2 endpoint list, only `POST /api/runs/:runId/cancel` is still to be built.
+Routes that exist today: `POST /auth/login`, `POST /auth/logout`, `GET /auth/me`, `GET /health`, `GET /api/node-types`, `POST /api/workflows/validate`, `GET` and `POST /api/workflows`, `GET` and `PATCH /api/workflows/:id`, `GET` and `PUT /api/workflows/:id/draft`, `POST /api/workflows/:id/draft/validate`, `POST /api/workflows/:id/publish`, `GET /api/workflows/:id/versions`, `GET /api/workflows/:id/versions/:version`, `POST /api/workflows/:id/runs`, `POST /api/workflows/:id/draft/runs`, `POST /api/runs/:runId/rerun`, `GET /api/runs`, `GET /api/runs/:runId`, `GET /api/runs/:runId/steps`, `GET /api/runs/:runId/steps/:stepId`, `POST /api/runs/:runId/cancel`. The Phase 2 endpoint list is complete.
 
 ---
 
@@ -40,7 +40,7 @@ Routes that exist today: `POST /auth/login`, `POST /auth/logout`, `GET /auth/me`
 
 These come from the plan and from the way the first steps were run. They apply to the remaining steps unchanged.
 
-- **Decisions before code.** A1–A11, P1–P6, and the three cancellation readings were approved on 2026-12-01; the nine points of step 3 on 2026-12-02; the eight points of step 4, the twelve points of step 5, and the ten points of step 6 on 2026-12-03. Anything a step needs that they do not settle is raised and approved before it is coded. The point of step 7 is in [section 5](#step-7--cancellation) under "To decide" and is not approved yet.
+- **Decisions before code.** A1–A11, P1–P6, and the three cancellation readings were approved on 2026-12-01; the nine points of step 3 on 2026-12-02; the eight points of step 4, the twelve points of step 5, and the ten points of step 6 on 2026-12-03; the ten points of step 7 on 2026-12-04, when the three cancellation readings were confirmed again. Anything a step needs that they do not settle is raised and approved before it is coded.
 - **Decided on 2026-12-02: no maximum number of nodes.** The 1 MB body limit is the only limit on the size of a definition. Do not add a node count check.
 - **Test first.** The failing tests are written before the code. Features are built completely; no stubs.
 - **One step at a time, with a check-in after each.** The check-in reports what was built and why, the test numbers, every judgment call, and what comes next. The next step starts only after a go-ahead.
@@ -76,7 +76,7 @@ Things that cost time in steps 1 and 2:
 
 ---
 
-## 4. What steps 7 and 8 build on
+## 4. What step 8 builds on
 
 | File                                   | What it provides                                                                                                                                                                                                 |
 | -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -85,22 +85,22 @@ Things that cost time in steps 1 and 2:
 | `apps/api/src/http.ts`                 | `parseBody(schema, body)` and `parseQuery(schema, req.query)` (the only places a Zod error becomes a `400`), `assertStorable(value, path)` (a `400` for what PostgreSQL cannot store, built on `findJsonProblem`), `uuidParam` for `router.param` (a non-UUID is a `404`), `asyncHandler` (needed for every async handler in Express 4), `notFound`. |
 | `apps/api/src/pagination.ts`           | `pageQuery` (the `limit` and `cursor` parameters, to spread into a strict query schema), `encodeCursor`, `decodeCursor`: the `[createdAt, id]` cursor, made for the run list of step 6 as well. `versionPageQuery`, `encodeVersionCursor`, `decodeVersionCursor`: the same for the version list, whose cursor is a version number. |
 | `apps/api/src/workflows.ts`            | `createWorkflowsRouter({ registry, store })` with `POST /workflows/validate`, the six routes of step 3, the four of step 4, and the manual start and the test run of step 5. `workflowNotFound()` is the one `404` for a missing or foreign workflow. `validateStored(definition)` parses a stored definition and runs the validator; a definition that does not parse becomes a `500`. |
-| `apps/api/src/runs.ts`                 | `createRunsRouter({ store })` with the four read routes of step 6 and `POST /runs/:runId/rerun`. The cancel route of step 7 goes here. Its param handler answers a `:runId` that is not a UUID with `404` "Run not found", and `runNotFound()` is the one `404` for a missing or foreign run. `toRunSummary` and `toStepSummary` turn what the database returns into the response shapes. |
+| `apps/api/src/runs.ts`                 | `createRunsRouter({ store })` with the four read routes of step 6, `POST /runs/:runId/rerun`, and `POST /runs/:runId/cancel`. Its param handler answers a `:runId` that is not a UUID with `404` "Run not found", and `runNotFound()` is the one `404` for a missing or foreign run. `toRunSummary` and `toStepSummary` turn what the database returns into the response shapes. |
 | `apps/api/src/runStarts.ts`            | What the three starts share: `payloadOf(req)` (`400` or `413`), `idempotencyKeyOf(req)`, `triggerOf(stored)` (the one trigger node of a stored definition; a throw that becomes a `500` otherwise), `sendRunStart(res, result)` (`202` or `200`), and the `WORKFLOW_ARCHIVED` and `NOT_PUBLISHED` errors of a start. |
 | `apps/api/src/nodeTypes.ts`            | The node catalog. Complete.                                                                                                                                                                                      |
 | `apps/api/src/test-helpers.ts`         | `makeTestApp()` (real registry, one signed-in user, no store: for requests answered before a workflow is looked up), `makeDatabaseTestApp(t)` (the app on a test database with two signed-in users, `alice` and `bob`), and the builders `id(n)`, `node`, `edge`, `definition`. |
-| `packages/schemas/src/api.ts`          | `ApiErrorCodeSchema` (fourteen codes; it types `ApiError.code`, so a new code must be added here first), the error response, the validate and catalog schemas, and the request and response schemas of the workflow, draft, publish, version, and start routes (`RunModeSchema` with `published` and `test`, `EmptyRequestSchema` for a `POST` without input, `VersionNumberSchema`, `IdempotencyKeySchema`, and `RunStartResponseSchema` among them), and the response schemas of the read routes (`RunSummarySchema`, `RunListResponseSchema`, `RunResponseSchema`, `StepSummarySchema`, `StepListResponseSchema`, `StepResponseSchema`). Request schemas are `.strict()`. |
-| `packages/database/src/queries.ts`     | `DatabaseClient`: `query`, `transaction`, the queue methods (`createRun`, `claimJob`, `beginAttempt`, `loadStepContext`, `completeStep`, `failStep`), and `createWorkflow`, `listWorkflows`, `getWorkflow`, `updateWorkflow`, `getDraft`, `saveDraft`, `publishDraft`, `listVersions`, `getVersion`, `startRun`, `createTestRun`, `rerunRun`, `listRuns`, `getRun`, `listSteps`, `getStep`, each with the owner's ID as its first parameter. The columns of a run as the read routes return it are in `RUN_RECORD_COLUMNS`. |
+| `packages/schemas/src/api.ts`          | `ApiErrorCodeSchema` (fifteen codes; it types `ApiError.code`, so a new code must be added here first), the error response, the validate and catalog schemas, and the request and response schemas of the workflow, draft, publish, version, and start routes (`RunModeSchema` with `published` and `test`, `EmptyRequestSchema` for a `POST` without input, `VersionNumberSchema`, `IdempotencyKeySchema`, and `RunStartResponseSchema` among them), and the response schemas of the read routes (`RunSummarySchema`, `RunListResponseSchema`, `RunResponseSchema`, `StepSummarySchema`, `StepListResponseSchema`, `StepResponseSchema`). Request schemas are `.strict()`. |
+| `packages/database/src/queries.ts`     | `DatabaseClient`: `query`, `transaction`, the queue methods (`createRun`, `claimJob`, `beginAttempt`, `loadStepContext`, `completeStep`, `failStep`), and `createWorkflow`, `listWorkflows`, `getWorkflow`, `updateWorkflow`, `getDraft`, `saveDraft`, `publishDraft`, `listVersions`, `getVersion`, `startRun`, `createTestRun`, `rerunRun`, `listRuns`, `getRun`, `listSteps`, `getStep`, `cancelRun`, each with the owner's ID as its first parameter. The columns of a run as the read routes return it are in `RUN_RECORD_COLUMNS`. |
 | `packages/database/src/testing.ts`     | `createTestDatabase`, `seedUser`, `seedWorkflowVersion` (user, workflow, draft, version 1; the definition is stored as given, without validation), `expireLease`.                                                |
 | `packages/database/migrations/004_http_api.sql` | Everything Phase 2 needs from the schema is already there: `workflow_drafts.revision`, `workflows.archived_at`, `draft_snapshots`, `runs.workflow_id`, `runs.draft_snapshot_id`, `runs.rerun_of_run_id`, and the two list indexes. No further migration is planned. |
 | `packages/engine` (`validateWorkflow`, `findTriggerNodes`, `findJsonProblem`, `jsonByteLength`, `LIMITS`) | The structural validator, the trigger nodes of a definition, and the check that a value can be stored as JSONB within a size limit. |
-| `@tinyflow/worker` (dev dependency of `apps/api`) | `WorkflowWorker`, for API tests that let a real worker run what the API created. `work(runId)` in `apps/api/src/runStarts.test.ts` and in `apps/api/src/runs.test.ts` runs one until a run is over; the second file also has helpers that read a run and its steps through the routes (`stepsOf`) and that make a node fail (`failLogNodeWith`). |
+| `@tinyflow/worker` (dev dependency of `apps/api`) | `WorkflowWorker`, for API tests that let a real worker run what the API created. `work(runId)` in `apps/api/src/runStarts.test.ts` and in `apps/api/src/runs.test.ts` runs one until a run is over; the second file also has helpers that read a run and its steps through the routes (`stepsOf`) and that make a node fail (`failLogNodeWith`). `apps/api/src/cancel.test.ts` has `hold(kind)`, which keeps a node's `execute` open until the test releases it, and `workUntilHeld`. |
 
-The judgment calls made in steps 1 to 6 are listed in the "Done" notes of the plan. They are part of the Phase 2 review and are not repeated here.
+The judgment calls made in steps 1 to 7 are listed in the "Done" notes of the plan. They are part of the Phase 2 review and are not repeated here.
 
 ---
 
-## 5. The remaining steps
+## 5. The steps, and what remains
 
 The scope of each step is in [PHASE_2_PLAN.md §3](PHASE_2_PLAN.md#3-steps) and is not copied here. What follows is what the plan does not say: facts found in the code while preparing, traps, and the points that still need a decision.
 
@@ -268,7 +268,9 @@ Also decided on 2026-12-03, before any step 6 code was written (every suggestion
 
 ### Step 7 — Cancellation
 
-This is the only step that changes the Phase 1 state machine. The three readings from [PHASE_2_PLAN.md §2.2](PHASE_2_PLAN.md#22-new-choices-the-design-does-not-settle) were approved and **are to be repeated at this step's check-in before coding**:
+**Done 2026-12-04.** What was built, and every choice made beyond the approved decisions, is in the "Done" note of [PHASE_2_PLAN.md, step 7](PHASE_2_PLAN.md#step-7--cancellation); how a cancel behaves is in [system-design.md §11.4](system-design.md#114-runs) under "Canceling a run, in detail". The rest of this section is kept as the record of what the step started from.
+
+This is the only step that changes the Phase 1 state machine. The three readings from [PHASE_2_PLAN.md §2.2](PHASE_2_PLAN.md#22-new-choices-the-design-does-not-settle) were approved on 2026-12-01 and, as agreed then, repeated and confirmed on 2026-12-04 before any code:
 
 1. A job that is claimed but whose attempt has not begun: `beginAttempt` refuses, the step becomes `skipped`, the run `canceled`.
 2. A step waiting for a retry: its job is removed and the step becomes `failed_terminal`.
@@ -278,11 +280,11 @@ What step 6 left for this step:
 
 - **The read routes are what show a cancel.** The tests of this step can read a run and its steps through `GET /api/runs/:runId` and `GET /api/runs/:runId/steps` instead of from the tables. `apps/api/src/runs.test.ts` has the helpers (a workflow with a branch, a real worker, a log node that fails or is retried).
 - **`cancellationRequestedAt` is not in a run yet** (step 6, decision 1: "added by step 7"). It goes into `RUN_RECORD_COLUMNS` and `RunRecord` in `queries.ts`, `RunSummarySchema` in `packages/schemas/src/api.ts`, and `toRunSummary` in `apps/api/src/runs.ts`. The tests of step 6 compare whole run objects and change with it.
-- **`failedStep` is `null` for a run that is not `failed`.** With reading 3, a step that fails after the cancel is `failed_terminal` in a `canceled` run: the step list shows its error, the run detail names no failed step. If the run detail should name it, that needs a decision.
+- **`failedStep` is `null` for a run that is not `failed`.** With reading 3, a step that fails after the cancel is `failed_terminal` in a `canceled` run: the step list shows its error, the run detail names no failed step. Decided on 2026-12-04: it stays that way, because that failure did not end the run.
 - **`failedStep` relies on what `failStep` writes today:** the attempt that ends a run and the run get the same `finished_at`, in one transaction. A change to the terminal branch of `failStep` has to keep that, or the lookup falls back to its second rule (the earliest `failed_terminal` attempt).
 - **The status of a run is one of six**, and the `status` filter of the list takes `canceled` already.
 
-What the code does today, in `packages/database/src/queries.ts`:
+What the code did before the step, in `packages/database/src/queries.ts`:
 
 - New error code: `RUN_FINISHED`.
 - `lockRun` selects only `id` and `status`. It has to return `cancellation_requested_at` as well.
@@ -291,11 +293,49 @@ What the code does today, in `packages/database/src/queries.ts`:
 - `completeStep` stops after recording the result when the run is not `running`. `failStep` decides between retry and terminal with `isFinished(run.status)`. Both need the cancellation case.
 - The lock order stays run, then job.
 
-To decide: with two branches in flight when the cancel arrives, whether the run becomes `canceled` when the first of them finishes or when the last one does. Suggestion: when the last one does, so that a `canceled` run never has a step still executing.
+Decided on 2026-12-04 (both suggestions were approved as written):
+
+| Question                                                         | Decision                                                                                                              |
+| ---------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| Two branches in flight when the cancel arrives                   | The run becomes `canceled` when the last of them finishes, so a `canceled` run never has a step still executing.      |
+| `failedStep` of a `canceled` run in which a step failed after the cancel | `null`. The step list shows the step's error; the run detail names a failed step only for a run that is `failed`. |
+
+Found while preparing on 2026-12-04 (at `2175a92`, tree clean):
+
+- **The worker needs no change.** It makes four storage calls per step and already drops a job when `beginAttempt` answers `null`. Everything a cancel does happens in `cancelRun` and in the three transactions of `beginAttempt`, `completeStep`, and `failStep`. The fake store of `apps/worker/src/worker.test.ts` is not affected.
+- **The node that is executing is not told about the cancel.** Its abort signal fires only when the lease ends. A cancel therefore takes effect when the node returns or the lease runs out.
+- **"No job is left" is the test for "the run is over".** After `settleUnfinishedSteps`, every step that is `pending`, `running`, or `failed_retryable` has a job with a live lease, and every job belongs to such a step. The run becomes `canceled` in the transaction that removes the last job: in `cancelRun`, or in the `beginAttempt`, `completeStep`, or `failStep` of the last worker that held one.
+- **`settleUnfinishedSteps` treats a job whose lease has expired like a job nobody holds.** It removes the job, closes the attempt as `ATTEMPT_ABANDONED`, and fails the step. A worker that is alive but past its lease then gets a `FencingError` at its write, and its result is dropped. That is what happens today when a run fails.
+- **A worker that died between `claimJob` and its last write leaves a job with a live lease.** The run stays in "cancellation requested" until the lease ends. Then either a worker claims the job and `beginAttempt` refuses it, or a second cancel removes it. Without any worker running, a second cancel after the lease has ended is what finishes the cancel.
+- **`beginAttempt` on a finished run already does what reading 1 asks:** it removes its job and calls `settleUnfinishedSteps`, which turns a `pending` step into `skipped` and a step with earlier attempts into `failed_terminal`. The cancel case adds the check of `cancellation_requested_at` and the move to `canceled`.
+- **A queued run that is canceled at once goes from `queued` to `canceled`.** The state diagram in [system-design.md §7](system-design.md#run-state-machine) only has the arrow from `running`.
+- **No code sets the run status `waiting`** (it is for delays, Phase 3). `cancelRun` treats it like `running`.
+- **`cancelRun` needs no workflow lock.** It locks the run `FOR UPDATE`, as the worker's transactions do, and then touches jobs: the lock order run, then job is kept. A start does not lock runs.
+- **A cancel request always ends in `canceled`.** Once `cancellation_requested_at` is set, no transaction moves the run to `succeeded` or `failed` any more.
+- **The run of a rerun link and of an idempotency key is not affected:** a run with a cancel requested is not finished (`RUN_NOT_FINISHED` for a rerun), and a canceled run is.
+
+Decided on 2026-12-04 as well ("I approve these choices": all eight as suggested):
+
+| #   | Question                                                  | Decision                                                                                                                                                                                                                                                                                                                                   |
+| --- | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 1   | The answer of a cancel                                    | The run as the run list shows it (the summary, now with `cancellationRequestedAt`): `200` when its status is `canceled`, `202` when a step is still in flight and the status is still `queued` or `running`. The alternative is `{ runId, status }`, like a start.                                                                         |
+| 2   | `cancellationRequestedAt`                                 | A field of every run in the list and the detail: the time of the first cancel request, `null` for a run nobody asked to cancel. It stays set after the run is `canceled`.                                                                                                                                                                  |
+| 3   | A cancel that is repeated                                 | While the run is still stopping: `202` again, and `cancellationRequestedAt` keeps the first time. The repeat removes the jobs whose lease has ended since, so it can be the request that finishes the cancel. Once the run is `canceled`: `200`, nothing changes.                                                                          |
+| 4   | The request and the order of the refusals                 | No body or `{}`; any key is a `400`, as on a publish. An `Idempotency-Key` header is not read: a cancel can be repeated as it is. Then `404` "Run not found" (missing, foreign, not a UUID), then `409 RUN_FINISHED` for a run that succeeded or failed, with a message that names the status and no `details`.                         |
+| 5   | A run of an archived workflow                             | Can be canceled. Archiving refuses saves, publishes, and starts; stopping a run must stay possible. The alternative is `409 WORKFLOW_ARCHIVED`.                                                                                                                                                                                            |
+| 6   | A step in flight that succeeds after the cancel           | Its output is stored and its attempt is `succeeded`. No row is created for any node after it: not for the next steps, and no `skipped` rows for a branch that was not taken. The step list ends where the run stopped. The run becomes `canceled` also when that step was the last one of the run; `outputs` then holds the output of an End step in a canceled run. The alternative for that last case is `succeeded`. |
+| 7   | A job whose lease has ended when the cancel arrives       | It counts as held by nobody, as when a run fails: the job is removed, the attempt closed as `ATTEMPT_ABANDONED`, the step `failed_terminal`, and the run can be `canceled` at once. A worker that is alive but past its lease loses its result. The alternative is to leave the job for a worker to claim and refuse; a cancel then depends on a worker being up. |
+| 8   | What a cancel does not do                                 | It does not interrupt the node that is executing, and the worker is not changed. The run is `canceled` when that node returns or its lease ends. Interrupting a node belongs with lease renewal in Phase 3. A queued run that is canceled before a worker took it has a `skipped` trigger step and no `startedAt`; the state diagram gains the arrow from `queued` to `canceled`. |
 
 ### Step 8 — Proof and documentation
 
-As in the plan. Two additions:
+As in the plan. What step 7 left for this step:
+
+- **The walk-through can show a cancel.** With the API and a worker process running, a cancel of a run that is executing answers `202` and the run is `canceled` once the step has ended; with no worker running, a cancel of a queued run answers `200` at once. Whether the walk-through includes one is not decided: the roadmap's acceptance list does not name it.
+- **The status note of [system-design.md §11](system-design.md#11-api-surface)** still says "proposed" and "nothing here is implemented"; the plan lists it among the updates of this step, with the decision table of §11.8.
+- **The Phase 2 entry of the roadmap in [spec.md §14](spec.md) says cancellation comes "including the worker changes that make it take effect".** The worker process was not changed; what changed is what its three writes do in the database.
+
+Two additions to the plan:
 
 - This file is replaced by the end-of-phase handoff (what to review, every judgment call, starting points for Phase 3).
 - Rebuilding the Docker stack stays a reviewer action. It needs migrations 003 and 004, and the Phase 1 Docker verification is still open ([PHASE_1_HANDOFF.md](PHASE_1_HANDOFF.md#1-verify-the-docker-stack-the-one-open-success-criterion)).

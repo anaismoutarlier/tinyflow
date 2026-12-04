@@ -282,6 +282,8 @@ export interface RunRecord {
 	createdAt: Date;
 	startedAt: Date | null;
 	finishedAt: Date | null;
+	/** When a cancel was first asked for. It stays once the run is `canceled`. */
+	cancellationRequestedAt: Date | null;
 }
 
 export interface ListRunsParams {
@@ -334,6 +336,18 @@ export interface RunDetail extends RunRecord {
 	/** null unless the run is `failed`. */
 	failedStep: FailedStep | null;
 }
+
+export type CancelRunResult =
+	/**
+	 * The cancel is on record, from this call or an earlier one. The run is
+	 * `canceled`, or it keeps the status it had because a worker still holds a
+	 * job of it: it becomes `canceled` when the last such job is gone.
+	 */
+	| { status: "accepted"; run: RunRecord }
+	/** No such run, or it belongs to someone else. */
+	| { status: "not_found" }
+	/** The run ended before anyone asked to cancel it. Nothing was written. */
+	| { status: "finished"; runStatus: "succeeded" | "failed" };
 
 /** One execution of a step. */
 export interface StepAttemptRecord {
@@ -392,7 +406,7 @@ interface WorkflowRecordRow {
 /** The columns of a RunRecord, for a query that has the run as `r`, its workflow as `w`, and its version, if it has one, as `v`. */
 const RUN_RECORD_COLUMNS = `
 	r.id, r.workflow_id, w.name AS workflow_name, v.version, r.draft_snapshot_id IS NOT NULL AS is_test,
-	r.status, r.rerun_of_run_id, r.created_at, r.started_at, r.finished_at
+	r.status, r.rerun_of_run_id, r.created_at, r.started_at, r.finished_at, r.cancellation_requested_at
 `;
 
 interface RunRecordRow {
@@ -406,6 +420,7 @@ interface RunRecordRow {
 	created_at: Date;
 	started_at: Date | null;
 	finished_at: Date | null;
+	cancellation_requested_at: Date | null;
 }
 
 /**
@@ -482,6 +497,13 @@ export class FencingError extends Error {
  * Lock order is always run row, then job row. Two branches of one run that
  * finish at the same moment are serialized by the run lock, which is what
  * makes "is this the last unfinished step?" safe to ask.
+ *
+ * Cancellation. `cancelRun` records the request on the run and closes what
+ * nobody is working on. A step that a worker is executing is not interrupted:
+ * its result is recorded, nothing is scheduled after it, a failure is not
+ * retried, and a job that was claimed but not begun is refused. The run
+ * becomes canceled in the transaction that removes its last job. From the
+ * request on, no transaction moves the run to succeeded or failed.
  */
 export class DatabaseClient {
 	constructor(private pool: Pool) {}
@@ -563,8 +585,8 @@ export class DatabaseClient {
 
 	/**
 	 * Records that a worker is about to execute a step and returns the attempt
-	 * number, or null if there is nothing to execute (the run has finished in
-	 * the meantime; the job is removed).
+	 * number, or null if there is nothing to execute (the run has finished, or
+	 * a cancel was requested, in the meantime; the job is removed).
 	 *
 	 * An attempt that is still marked running at this point belongs to a worker
 	 * that died: it is closed as abandoned, and this attempt is numbered after
@@ -579,9 +601,12 @@ export class DatabaseClient {
 			const step = await client.query<Pick<StepExecution, "status">>("SELECT status FROM step_executions WHERE id = $1", [lease.stepExecutionId]);
 			const stepFinished = ["succeeded", "skipped", "failed_terminal"].includes(step.rows[0].status);
 
-			if (isFinished(run.status) || stepFinished) {
+			if (isFinished(run.status) || isCanceling(run) || stepFinished) {
 				await client.query("DELETE FROM jobs WHERE id = $1", [lease.jobId]);
-				if (isFinished(run.status)) {
+				if (isCanceling(run)) {
+					// The step this job stood for is closed like one nobody had taken: skipped if it never ran.
+					await this.stopCanceledRun(client, run.id);
+				} else if (isFinished(run.status)) {
 					await this.settleUnfinishedSteps(client, run.id);
 				}
 				return null;
@@ -667,6 +692,10 @@ export class DatabaseClient {
 	 * removed, next steps and their jobs created, untaken branches marked
 	 * skipped, run marked succeeded if nothing is left — or, if the worker no
 	 * longer holds the job, none of it (FencingError).
+	 *
+	 * For a run with a cancel requested the result is stored and nothing
+	 * follows: no next step, no skipped branch, and the run is not marked
+	 * succeeded even if this was its last step.
 	 */
 	async completeStep(params: CompleteStepParams): Promise<void> {
 		return this.transaction(async (client) => {
@@ -680,6 +709,11 @@ export class DatabaseClient {
 			]);
 			await this.finishAttempt(client, params, "succeeded", null, null);
 			await client.query("DELETE FROM jobs WHERE id = $1", [params.jobId]);
+
+			if (isCanceling(run)) {
+				await this.stopCanceledRun(client, run.id);
+				return;
+			}
 
 			// A run that already failed (a sibling branch hit a terminal error while
 			// this step was executing) keeps this step's result but goes no further.
@@ -731,14 +765,18 @@ export class DatabaseClient {
 	 * time. Without it the failure is terminal: the step and the run fail, and
 	 * every step of the run that has not finished is settled so that nothing
 	 * is left waiting on a run that is over.
+	 *
+	 * For a run with a cancel requested `retryAt` is ignored: the step fails
+	 * for good with its own error, and the run does not fail. It is on its way
+	 * to canceled.
 	 */
 	async failStep(params: FailStepParams): Promise<void> {
 		return this.transaction(async (client) => {
 			const run = await this.lockRun(client, params);
 			await this.assertLease(client, params);
 
-			// There is no point retrying a step of a run that is already over.
-			const retryAt = isFinished(run.status) ? undefined : params.retryAt;
+			// There is no point retrying a step of a run that is already over, or that is being canceled.
+			const retryAt = isFinished(run.status) || isCanceling(run) ? undefined : params.retryAt;
 			const status = retryAt ? "failed_retryable" : "failed_terminal";
 
 			await this.finishAttempt(client, params, status, params.error.slice(0, MAX_ERROR_LENGTH), params.errorCode);
@@ -751,7 +789,9 @@ export class DatabaseClient {
 
 			await client.query("DELETE FROM jobs WHERE id = $1", [params.jobId]);
 
-			if (!isFinished(run.status)) {
+			if (isCanceling(run)) {
+				await this.stopCanceledRun(client, run.id);
+			} else if (!isFinished(run.status)) {
 				await client.query("UPDATE runs SET status = 'failed', finished_at = NOW() WHERE id = $1", [run.id]);
 				await this.settleUnfinishedSteps(client, run.id);
 			}
@@ -1292,6 +1332,62 @@ export class DatabaseClient {
 		});
 	}
 
+	/**
+	 * Asks for a run to be canceled. A run that has succeeded or failed is
+	 * refused. Otherwise the time of the request is recorded, once: a repeated
+	 * cancel keeps the first time.
+	 *
+	 * What nobody is working on is closed at once (see settleUnfinishedSteps):
+	 * a step that never ran becomes skipped, and a step that is waiting for a
+	 * retry, or whose worker let its lease run out, has failed for good. If no
+	 * job is left after that the run is canceled in this transaction.
+	 *
+	 * A job with a live lease is left to its worker, and the run keeps its
+	 * status until that worker's next write (beginAttempt, completeStep, or
+	 * failStep), which is where it becomes canceled. If the worker is gone,
+	 * that write never comes: once the lease has ended, the worker that claims
+	 * the job, or a repeated cancel, ends the run instead.
+	 *
+	 * The workflow is not locked and may be archived: stopping a run stays
+	 * possible. Lock order is run, then jobs, as for a worker's writes.
+	 */
+	async cancelRun(ownerId: string, runId: string): Promise<CancelRunResult> {
+		return this.transaction(async (client) => {
+			const locked = await client.query<Pick<Run, "status">>(
+				`
+				SELECT r.status
+				FROM runs r
+				JOIN workflows w ON w.id = r.workflow_id
+				WHERE r.id = $2 AND w.owner_id = $1
+				FOR UPDATE OF r
+				`,
+				[ownerId, runId],
+			);
+			if (locked.rows.length === 0) return { status: "not_found" };
+
+			const { status } = locked.rows[0];
+			if (status === "succeeded" || status === "failed") return { status: "finished", runStatus: status };
+
+			// A canceled run has no job left, and nothing about it changes.
+			if (status !== "canceled") {
+				await client.query("UPDATE runs SET cancellation_requested_at = COALESCE(cancellation_requested_at, NOW()) WHERE id = $1", [runId]);
+				await this.stopCanceledRun(client, runId);
+			}
+
+			const run = await client.query<RunRecordRow>(
+				`
+				SELECT ${RUN_RECORD_COLUMNS}
+				FROM runs r
+				JOIN workflows w ON w.id = r.workflow_id
+				LEFT JOIN workflow_versions v ON v.id = r.workflow_version_id
+				WHERE r.id = $1
+				`,
+				[runId],
+			);
+			return { status: "accepted", run: toRunRecord(run.rows[0]) };
+		});
+	}
+
 	// --- Reading runs ---
 	//
 	// A run belongs to the user its workflow belongs to. Every method below
@@ -1379,7 +1475,7 @@ export class DatabaseClient {
 			WITH run AS (${OWNED_RUN}),
 			node AS (${RUN_NODES})
 			SELECT run.id, run.workflow_id, run.workflow_name, run.version, run.is_test, run.status, run.rerun_of_run_id,
-				run.created_at, run.started_at, run.finished_at, run.trigger_payload_json,
+				run.created_at, run.started_at, run.finished_at, run.cancellation_requested_at, run.trigger_payload_json,
 				(
 					SELECT COALESCE(
 						jsonb_agg(jsonb_build_object('nodeId', s.node_id, 'nodeName', n.name, 'output', s.output_json) ORDER BY s.created_at, s.id),
@@ -1652,10 +1748,10 @@ export class DatabaseClient {
 	 * Locks the run a step belongs to for the rest of the transaction.
 	 * Always called first, before the job row is locked.
 	 */
-	private async lockRun(client: PoolClient, lease: Lease): Promise<Pick<Run, "id" | "status">> {
-		const result = await client.query<Pick<Run, "id" | "status">>(
+	private async lockRun(client: PoolClient, lease: Lease): Promise<LockedRun> {
+		const result = await client.query<LockedRun>(
 			`
-			SELECT id, status
+			SELECT id, status, cancellation_requested_at
 			FROM runs
 			WHERE id = (SELECT run_id FROM step_executions WHERE id = $1)
 			FOR UPDATE
@@ -1714,13 +1810,41 @@ export class DatabaseClient {
 	}
 
 	/**
-	 * Called once a run is over. Removes the jobs nobody is working on and
-	 * closes the steps they belonged to: a step that never ran becomes
-	 * skipped; a step that ran without succeeding (waiting for a retry, or
-	 * abandoned by a dead worker) becomes failed_terminal.
+	 * Called, with the run locked, by every transaction that could be the last
+	 * one of a run with a cancel requested: the cancel itself, and each write
+	 * of a worker that has just removed its job. Closes what nobody is working
+	 * on, and marks the run canceled if no job is left. "No job" is the test
+	 * for "nothing is executing and nothing will": after the settling every
+	 * unfinished step has a job with a live lease, and only a step that
+	 * completes can create a job, which it does not do for this run any more.
+	 */
+	private async stopCanceledRun(client: PoolClient, runId: string): Promise<void> {
+		await this.settleUnfinishedSteps(client, runId);
+
+		await client.query(
+			`
+			UPDATE runs
+			SET status = 'canceled', finished_at = NOW()
+			WHERE id = $1
+				AND status NOT IN ('succeeded', 'failed', 'canceled')
+				AND NOT EXISTS (
+					SELECT 1 FROM jobs j JOIN step_executions s ON s.id = j.step_execution_id
+					WHERE s.run_id = $1
+				)
+			`,
+			[runId],
+		);
+	}
+
+	/**
+	 * Called once a run is over, or is being canceled. Removes the jobs nobody
+	 * is working on and closes the steps they belonged to: a step that never
+	 * ran becomes skipped; a step that ran without succeeding (waiting for a
+	 * retry, or abandoned by a dead worker) becomes failed_terminal.
 	 *
 	 * A job with a live lease is left alone. Its worker is in the middle of the
-	 * step, will find the run finished at its next write, and settles it then.
+	 * step, will find the run finished or being canceled at its next write, and
+	 * settles it then.
 	 */
 	private async settleUnfinishedSteps(client: PoolClient, runId: string): Promise<void> {
 		await client.query(
@@ -1760,8 +1884,16 @@ export class DatabaseClient {
 	}
 }
 
+/** The run a worker's transaction holds the lock of. */
+type LockedRun = Pick<Run, "id" | "status" | "cancellation_requested_at">;
+
 function isFinished(runStatus: string): boolean {
 	return runStatus === "succeeded" || runStatus === "failed" || runStatus === "canceled";
+}
+
+/** A cancel was requested and the run has not ended yet: it can only become canceled. */
+function isCanceling(run: LockedRun): boolean {
+	return run.cancellation_requested_at !== null && !isFinished(run.status);
 }
 
 function toWorkflowRecord(row: WorkflowRecordRow): WorkflowRecord {
@@ -1788,6 +1920,7 @@ function toRunRecord(row: RunRecordRow): RunRecord {
 		createdAt: row.created_at,
 		startedAt: row.started_at,
 		finishedAt: row.finished_at,
+		cancellationRequestedAt: row.cancellation_requested_at,
 	};
 }
 

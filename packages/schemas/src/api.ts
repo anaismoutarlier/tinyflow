@@ -19,6 +19,7 @@ export const ApiErrorCodeSchema = z.enum([
 	"NOT_PUBLISHED", // 409: the workflow has no published version to run
 	"TRIGGER_NOT_MANUAL", // 409: the version does not start with a manual trigger, so it cannot be started by hand
 	"RUN_NOT_FINISHED", // 409: the run is still in progress and cannot be rerun yet
+	"RUN_FINISHED", // 409: the run has succeeded or failed and can no longer be canceled
 	"PAYLOAD_TOO_LARGE", // 413: the request body, or the trigger payload in it
 	"UNSUPPORTED_MEDIA_TYPE", // 415: a body that is not application/json
 	"WORKFLOW_INVALID", // 422: the draft has structural errors and cannot be published or run
@@ -236,6 +237,9 @@ export const RunSummarySchema = z.object({
 	startedAt: TimestampSchema.nullable(),
 	// When the run succeeded, failed, or was canceled; null until then.
 	finishedAt: TimestampSchema.nullable(),
+	// When a cancel was first asked for; null for a run nobody asked to cancel. A run that has this
+	// time and is not `canceled` yet is waiting for the step that was executing to end.
+	cancellationRequestedAt: TimestampSchema.nullable(),
 });
 
 export type RunSummary = z.infer<typeof RunSummarySchema>;
