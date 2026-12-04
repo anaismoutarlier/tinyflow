@@ -82,7 +82,7 @@ A node receives: its config, its input (the output of the node before it), and a
 
 ## Guarantees
 
-Each of these has a test against a real PostgreSQL (`apps/worker/src/worker.integration.test.ts`, `packages/database/src/queries.test.ts`).
+Each of these has a test against a real PostgreSQL (`apps/worker/src/__tests__/worker.integration.test.ts`, `packages/database/src/__tests__/queries.test.ts`).
 
 - A job is held by at most one worker at a time, and a worker that lost its lease cannot change anything.
 - A step's result and the scheduling of its successors are stored together or not at all.

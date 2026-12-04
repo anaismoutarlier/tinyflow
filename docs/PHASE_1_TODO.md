@@ -23,7 +23,7 @@
 
 ## The Integration Tests (Prove Durability)
 
-All in `apps/worker/src/worker.integration.test.ts`; they need `TEST_DATABASE_URL` and are skipped without it.
+All in `apps/worker/src/__tests__/worker.integration.test.ts`; they need `TEST_DATABASE_URL` and are skipped without it.
 
 - [x] Multi-step workflow with data flowing through expressions (trigger → set → log → end)
 - [x] Branching: the selected branch runs, every node of the other one is `skipped`
@@ -35,7 +35,7 @@ All in `apps/worker/src/worker.integration.test.ts`; they need `TEST_DATABASE_UR
 - [x] Four workers, twelve runs: every step executed exactly once
 - [x] Graceful stop: the step in flight is committed, the next one stays queued
 
-`packages/database/src/queries.test.ts` covers the same guarantees one level down (claiming under concurrency, fencing, atomic transitions, uniqueness).
+`packages/database/src/__tests__/queries.test.ts` covers the same guarantees one level down (claiming under concurrency, fencing, atomic transitions, uniqueness).
 
 ---
 
