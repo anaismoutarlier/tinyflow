@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { NodeCategorySchema, NodeKindSchema, RunStatusSchema, WorkflowDefinitionSchema } from "./workflow.js";
+import { NodeCategorySchema, NodeKindSchema, RunStatusSchema, StepStatusSchema, WorkflowDefinitionSchema } from "./workflow.js";
 
 // Request and response bodies of the HTTP API (system-design §11). They live
 // here rather than in apps/api so that the web app can parse the same shapes.
@@ -216,6 +216,120 @@ export const RunStartResponseSchema = z.object({
 });
 
 export type RunStartResponse = z.infer<typeof RunStartResponseSchema>;
+
+// --- Reading runs ---
+
+// A run without what it was given and what it produced: one entry of the run list.
+export const RunSummarySchema = z.object({
+	id: z.string().uuid(),
+	workflowId: z.string().uuid(),
+	// The name the workflow has now.
+	workflowName: z.string(),
+	// Number of the published version the run executes; null for a test run, which executes a copy of the draft.
+	version: VersionNumberSchema.nullable(),
+	mode: RunModeSchema,
+	status: RunStatusSchema,
+	// The run this one repeats; null for a run that is not a rerun.
+	rerunOfRunId: z.string().uuid().nullable(),
+	createdAt: TimestampSchema,
+	// When a worker began the first step; null for a run that is still queued.
+	startedAt: TimestampSchema.nullable(),
+	// When the run succeeded, failed, or was canceled; null until then.
+	finishedAt: TimestampSchema.nullable(),
+});
+
+export type RunSummary = z.infer<typeof RunSummarySchema>;
+
+// Newest first. `nextCursor` goes into `?cursor=` to read the following page; null on the last one.
+export const RunListResponseSchema = z.object({
+	runs: z.array(RunSummarySchema),
+	nextCursor: z.string().nullable(),
+});
+
+export type RunListResponse = z.infer<typeof RunListResponseSchema>;
+
+// What one End node ended its branch with.
+export const RunOutputSchema = z.object({
+	nodeId: z.string(),
+	// Null for a node without a name.
+	nodeName: z.string().nullable(),
+	output: z.unknown(),
+});
+
+export type RunOutput = z.infer<typeof RunOutputSchema>;
+
+// The step whose failure ended the run, with the error of its last attempt.
+// `nodeName` is null for a node without a name. `nodeKind` is text and not one
+// of the known kinds, and both are null for a node that cannot be found in the
+// stored definition: a run can always be read, whatever was stored for it.
+export const FailedStepSchema = z.object({
+	id: z.string().uuid(),
+	nodeId: z.string(),
+	nodeName: z.string().nullable(),
+	nodeKind: z.string().nullable(),
+	errorCode: z.string().nullable(),
+	error: z.string().nullable(),
+});
+
+export type FailedStep = z.infer<typeof FailedStepSchema>;
+
+export const RunResponseSchema = RunSummarySchema.extend({
+	// What the run was started with; null for a run without a payload.
+	payload: z.unknown(),
+	// One entry per End step that succeeded, in the order the steps were created. A run
+	// that is still running has the ones so far, and a failed run keeps the ones it has.
+	outputs: z.array(RunOutputSchema),
+	// Null unless the run is `failed`.
+	failedStep: FailedStepSchema.nullable(),
+});
+
+export type RunResponse = z.infer<typeof RunResponseSchema>;
+
+// One execution of a step, as a run's steps show it. A step that is retried has several.
+export const StepAttemptSummarySchema = z.object({
+	attemptNo: z.number().int().min(1),
+	status: z.enum(["pending", "running", "succeeded", "failed_retryable", "failed_terminal"]),
+	startedAt: TimestampSchema,
+	// Null while the attempt is running.
+	finishedAt: TimestampSchema.nullable(),
+	// Both null unless the attempt failed.
+	errorCode: z.string().nullable(),
+	error: z.string().nullable(),
+});
+
+export type StepAttemptSummary = z.infer<typeof StepAttemptSummarySchema>;
+
+// A step without its input and output: one entry of a run's steps.
+export const StepSummarySchema = z.object({
+	id: z.string().uuid(),
+	nodeId: z.string(),
+	// As for the failed step of a run: null for a node without a name, or one that cannot be found.
+	nodeName: z.string().nullable(),
+	nodeKind: z.string().nullable(),
+	status: StepStatusSchema,
+	createdAt: TimestampSchema,
+	// Start of the first attempt; null for a step that never ran (still pending, or skipped).
+	startedAt: TimestampSchema.nullable(),
+	// When the step succeeded, was skipped, or failed for good; null until then.
+	finishedAt: TimestampSchema.nullable(),
+	// In the order they were made. Empty for a step that never ran.
+	attempts: z.array(StepAttemptSummarySchema),
+});
+
+export type StepSummary = z.infer<typeof StepSummarySchema>;
+
+// All the steps of the run in the order they were created. This list is not paged.
+export const StepListResponseSchema = z.object({ steps: z.array(StepSummarySchema) });
+
+export type StepListResponse = z.infer<typeof StepListResponseSchema>;
+
+export const StepResponseSchema = StepSummarySchema.extend({
+	// What the step was given and what it produced; null for none.
+	input: z.unknown(),
+	output: z.unknown(),
+});
+
+export type StepResponse = z.infer<typeof StepResponseSchema>;
 
 // --- Workflow validation ---
 

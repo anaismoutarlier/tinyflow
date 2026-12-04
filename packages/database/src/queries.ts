@@ -1,5 +1,5 @@
 import type { Pool, PoolClient, QueryResult, QueryResultRow } from "pg";
-import type { Job, Run, StepExecution } from "./schema.js";
+import type { Job, Run, StepAttempt, StepExecution } from "./schema.js";
 
 export type { Job, Run, StepExecution, WorkflowVersion } from "./schema.js";
 
@@ -266,6 +266,109 @@ export type RerunRunResult =
 	/** `latest` was asked for and the workflow has no version. */
 	| { status: "not_published" };
 
+/** A run without what it was given and what it produced. */
+export interface RunRecord {
+	id: string;
+	workflowId: string;
+	/** The name the workflow has now. */
+	workflowName: string;
+	/** The number of the version the run executes. null for a test run. */
+	version: number | null;
+	/** `test` for a run of a draft snapshot. */
+	mode: "published" | "test";
+	status: Run["status"];
+	/** The run this one repeats. */
+	rerunOfRunId: string | null;
+	createdAt: Date;
+	startedAt: Date | null;
+	finishedAt: Date | null;
+}
+
+export interface ListRunsParams {
+	/** Only the runs of this workflow. One the user does not have matches nothing. */
+	workflowId?: string;
+	status?: Run["status"];
+	mode?: "published" | "test";
+	/** Only runs created at this moment or later. */
+	createdAfter?: Date;
+	/** Only runs created before this moment. */
+	createdBefore?: Date;
+	limit: number;
+	/** The `next` of the page before. Omit for the first page. */
+	after?: PageCursor;
+}
+
+export interface RunPage {
+	/** Newest first. */
+	runs: RunRecord[];
+	/** null on the last page. */
+	next: PageCursor | null;
+}
+
+/** What one End step of a run ended its branch with. */
+export interface RunOutput {
+	nodeId: string;
+	/** null for a node without a name. */
+	nodeName: string | null;
+	output: unknown;
+}
+
+/** The step whose failure ended a run, with the error of its last attempt. */
+export interface FailedStep {
+	id: string;
+	nodeId: string;
+	/** null for a node without a name, and for one that is not in the stored definition. */
+	nodeName: string | null;
+	/** As stored: not checked against the kinds that exist. null for a node that is not in the stored definition. */
+	nodeKind: string | null;
+	/** Both null for a step without an attempt, which a worker does not leave behind. */
+	errorCode: string | null;
+	error: string | null;
+}
+
+export interface RunDetail extends RunRecord {
+	/** What the run was started with. null for none. */
+	payload: unknown;
+	/** One entry per End step that succeeded, in the order the steps were created. */
+	outputs: RunOutput[];
+	/** null unless the run is `failed`. */
+	failedStep: FailedStep | null;
+}
+
+/** One execution of a step. */
+export interface StepAttemptRecord {
+	attemptNo: number;
+	status: StepAttempt["status"];
+	startedAt: Date;
+	/** null while the attempt is running. */
+	finishedAt: Date | null;
+	errorCode: string | null;
+	error: string | null;
+}
+
+/** A step without its input and output. */
+export interface StepRecord {
+	id: string;
+	nodeId: string;
+	/** As for `FailedStep`. */
+	nodeName: string | null;
+	nodeKind: string | null;
+	status: StepExecution["status"];
+	createdAt: Date;
+	/** Start of the first attempt. null for a step that never ran. */
+	startedAt: Date | null;
+	/** When the step reached `succeeded`, `skipped`, or `failed_terminal`. null until then. */
+	finishedAt: Date | null;
+	/** In the order they were made. */
+	attempts: StepAttemptRecord[];
+}
+
+export interface StepDetail extends StepRecord {
+	/** What the step was given and what it produced. null for none. */
+	input: unknown;
+	output: unknown;
+}
+
 /** The `source` of the rows in trigger_deliveries that hold the idempotency keys of the API's starts. */
 const API_DELIVERY_SOURCE = "api";
 
@@ -285,6 +388,63 @@ interface WorkflowRecordRow {
 	draft_revision: number;
 	latest_version: number | null;
 }
+
+/** The columns of a RunRecord, for a query that has the run as `r`, its workflow as `w`, and its version, if it has one, as `v`. */
+const RUN_RECORD_COLUMNS = `
+	r.id, r.workflow_id, w.name AS workflow_name, v.version, r.draft_snapshot_id IS NOT NULL AS is_test,
+	r.status, r.rerun_of_run_id, r.created_at, r.started_at, r.finished_at
+`;
+
+interface RunRecordRow {
+	id: string;
+	workflow_id: string;
+	workflow_name: string;
+	version: number | null;
+	is_test: boolean;
+	status: Run["status"];
+	rerun_of_run_id: string | null;
+	created_at: Date;
+	started_at: Date | null;
+	finished_at: Date | null;
+}
+
+/**
+ * The run `$2` of the user `$1` with the definition it executes: the one of
+ * its version, or for a test run the one of its draft snapshot. No row for a
+ * run the user does not have.
+ */
+const OWNED_RUN = `
+	SELECT ${RUN_RECORD_COLUMNS}, r.trigger_payload_json, COALESCE(v.definition_json, ds.definition_json) AS definition_json
+	FROM runs r
+	JOIN workflows w ON w.id = r.workflow_id
+	LEFT JOIN workflow_versions v ON v.id = r.workflow_version_id
+	LEFT JOIN draft_snapshots ds ON ds.id = r.draft_snapshot_id
+	WHERE r.id = $2 AND w.owner_id = $1
+`;
+
+/**
+ * The nodes of the definition of `run` (see OWNED_RUN): id, name, and kind,
+ * each as text or NULL.
+ *
+ * A stored definition is read as it is, not parsed: whatever it holds, a run
+ * can be read. One that has no list of nodes yields no row, an entry without
+ * a text id is left out, and of two entries with the same id the first one
+ * counts, so that a step never appears twice.
+ */
+const RUN_NODES = `
+	SELECT DISTINCT ON (e.value->>'id') e.value->>'id' AS id,
+		CASE WHEN jsonb_typeof(e.value->'name') = 'string' THEN e.value->>'name' END AS name,
+		CASE WHEN jsonb_typeof(e.value->'kind') = 'string' THEN e.value->>'kind' END AS kind
+	FROM run,
+		jsonb_array_elements(
+			CASE WHEN jsonb_typeof(run.definition_json->'nodes') = 'array' THEN run.definition_json->'nodes' ELSE '[]'::jsonb END
+		) WITH ORDINALITY AS e(value, ord)
+	WHERE jsonb_typeof(e.value) = 'object' AND jsonb_typeof(e.value->'id') = 'string'
+	ORDER BY e.value->>'id', e.ord
+`;
+
+/** The `kind` of the nodes whose output is a result of the run. */
+const END_NODE_KIND = "end";
 
 /**
  * A worker tried to write on behalf of a job it no longer holds: its lease
@@ -1132,8 +1292,256 @@ export class DatabaseClient {
 		});
 	}
 
+	// --- Reading runs ---
+	//
+	// A run belongs to the user its workflow belongs to. Every method below
+	// takes that user's id first and treats a run of someone else as one that
+	// does not exist. Each is one statement: what it returns is the run at one
+	// moment, also while a worker is writing to it.
+
+	/**
+	 * One page of a user's runs across all their workflows, newest first. The
+	 * runs of archived workflows are part of it. Every filter that is given
+	 * narrows the list.
+	 *
+	 * Paged by keyset on (created_at, id), like the workflow list. With
+	 * `workflowId` that is the order of idx_runs_workflow_created. Without it
+	 * no index has the order, and the runs of all the user's workflows are
+	 * sorted for each page.
+	 */
+	async listRuns(ownerId: string, params: ListRunsParams): Promise<RunPage> {
+		if (!Number.isInteger(params.limit) || params.limit < 1) {
+			throw new RangeError(`limit must be a positive integer, got ${params.limit}`);
+		}
+
+		// One row more than asked for tells whether there is a next page.
+		const values: unknown[] = [ownerId, params.limit + 1];
+		const conditions: string[] = [];
+		const value = (given: unknown): string => `$${values.push(given)}`;
+
+		if (params.workflowId !== undefined) conditions.push(`r.workflow_id = ${value(params.workflowId)}::uuid`);
+		if (params.status !== undefined) conditions.push(`r.status = ${value(params.status)}`);
+		if (params.mode !== undefined) conditions.push(`(r.draft_snapshot_id IS NOT NULL) = ${value(params.mode === "test")}::boolean`);
+		if (params.createdAfter !== undefined) conditions.push(`r.created_at >= ${value(params.createdAfter)}::timestamptz`);
+		if (params.createdBefore !== undefined) conditions.push(`r.created_at < ${value(params.createdBefore)}::timestamptz`);
+		if (params.after) conditions.push(`(r.created_at, r.id) < (${value(params.after.createdAt)}::timestamptz, ${value(params.after.id)}::uuid)`);
+
+		const result = await this.pool.query<RunRecordRow & { cursor_created_at: string }>(
+			`
+			SELECT ${RUN_RECORD_COLUMNS},
+				to_char(r.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_created_at
+			FROM runs r
+			JOIN workflows w ON w.id = r.workflow_id
+			LEFT JOIN workflow_versions v ON v.id = r.workflow_version_id
+			WHERE ${["w.owner_id = $1", ...conditions].join(" AND ")}
+			ORDER BY r.created_at DESC, r.id DESC
+			LIMIT $2
+			`,
+			values,
+		);
+
+		const rows = result.rows.slice(0, params.limit);
+		const last = rows[rows.length - 1];
+
+		return {
+			runs: rows.map(toRunRecord),
+			next: result.rows.length > params.limit ? { createdAt: last.cursor_created_at, id: last.id } : null,
+		};
+	}
+
+	/**
+	 * One run with what it was started with, what its End steps produced so
+	 * far, and, once it has failed, the step whose failure ended it. Returns
+	 * null if the user has no such run.
+	 *
+	 * A failed run can hold several failed steps: the one that ended the run,
+	 * and the ones that were unfinished then and were closed with it. The one
+	 * that ended it is the one whose last attempt failed for good at the moment
+	 * the run finished (both are written in one transaction, with one clock
+	 * reading) and was not abandoned. For rows a worker would not have written,
+	 * a step whose last attempt failed for good comes before one whose did not,
+	 * and then the one whose attempt finished first.
+	 */
+	async getRun(ownerId: string, runId: string): Promise<RunDetail | null> {
+		const result = await this.pool.query<
+			RunRecordRow & {
+				trigger_payload_json: unknown;
+				outputs: RunOutput[];
+				failed_step_id: string | null;
+				failed_node_id: string;
+				failed_node_name: string | null;
+				failed_node_kind: string | null;
+				failed_error_code: string | null;
+				failed_error: string | null;
+			}
+		>(
+			`
+			WITH run AS (${OWNED_RUN}),
+			node AS (${RUN_NODES})
+			SELECT run.id, run.workflow_id, run.workflow_name, run.version, run.is_test, run.status, run.rerun_of_run_id,
+				run.created_at, run.started_at, run.finished_at, run.trigger_payload_json,
+				(
+					SELECT COALESCE(
+						jsonb_agg(jsonb_build_object('nodeId', s.node_id, 'nodeName', n.name, 'output', s.output_json) ORDER BY s.created_at, s.id),
+						'[]'::jsonb
+					)
+					FROM step_executions s
+					JOIN node n ON n.id = s.node_id
+					WHERE s.run_id = run.id AND s.status = 'succeeded' AND n.kind = $3
+				) AS outputs,
+				f.id AS failed_step_id, f.node_id AS failed_node_id, f.node_name AS failed_node_name, f.node_kind AS failed_node_kind,
+				f.error_code AS failed_error_code, f.error AS failed_error
+			FROM run
+			LEFT JOIN LATERAL (
+				SELECT s.id, s.node_id, n.name AS node_name, n.kind AS node_kind, a.error_code, a.error
+				FROM step_executions s
+				LEFT JOIN node n ON n.id = s.node_id
+				LEFT JOIN LATERAL (
+					SELECT status, error, error_code, finished_at
+					FROM step_attempts
+					WHERE step_execution_id = s.id
+					ORDER BY attempt_no DESC
+					LIMIT 1
+				) a ON true
+				WHERE s.run_id = run.id AND s.status = 'failed_terminal'
+				ORDER BY
+					COALESCE(a.status = 'failed_terminal' AND a.finished_at = run.finished_at AND a.error_code IS DISTINCT FROM $4, false) DESC,
+					COALESCE(a.status = 'failed_terminal', false) DESC,
+					a.finished_at NULLS LAST,
+					s.created_at,
+					s.id
+				LIMIT 1
+			) f ON run.status = 'failed'
+			`,
+			[ownerId, runId, END_NODE_KIND, ABANDONED_CODE],
+		);
+
+		const row = result.rows[0];
+		if (!row) return null;
+
+		return {
+			...toRunRecord(row),
+			// SQL NULL (no payload) and JSON null are both null here.
+			payload: row.trigger_payload_json ?? null,
+			outputs: row.outputs,
+			failedStep:
+				row.failed_step_id === null
+					? null
+					: {
+							id: row.failed_step_id,
+							nodeId: row.failed_node_id,
+							nodeName: row.failed_node_name,
+							nodeKind: row.failed_node_kind,
+							errorCode: row.failed_error_code,
+							error: row.failed_error,
+						},
+		};
+	}
+
+	/**
+	 * All the steps of a run in the order they were created, each with its
+	 * attempts and the name and kind of its node, without inputs and outputs.
+	 * Steps that were created together (the ones that follow one step) keep the
+	 * same order among themselves from one call to the next. Returns null if
+	 * the user has no such run.
+	 */
+	async listSteps(ownerId: string, runId: string): Promise<StepRecord[] | null> {
+		const steps = await this.readSteps(ownerId, runId, null);
+		return steps && steps.map(({ step }) => step);
+	}
+
+	/**
+	 * One step with its input and output. Returns null if the run has no such
+	 * step, or the user no such run: `getRun` tells the two apart.
+	 */
+	async getStep(ownerId: string, runId: string, stepId: string): Promise<StepDetail | null> {
+		const found = (await this.readSteps(ownerId, runId, stepId))?.[0];
+		return found ? { ...found.step, input: found.input, output: found.output } : null;
+	}
+
 	async close(): Promise<void> {
 		await this.pool.end();
+	}
+
+	/**
+	 * The steps of a run, or with `stepId` that one step of it. Inputs and
+	 * outputs are read for one step only, and are null otherwise. Returns null
+	 * if the user has no such run.
+	 */
+	private async readSteps(ownerId: string, runId: string, stepId: string | null): Promise<Array<{ step: StepRecord; input: unknown; output: unknown }> | null> {
+		// One row per attempt, and one for a step without attempts. A run without
+		// a step to return still comes back as one row, without a step.
+		const result = await this.pool.query<{
+			id: string | null;
+			node_id: string;
+			node_name: string | null;
+			node_kind: string | null;
+			status: StepExecution["status"];
+			created_at: Date;
+			finished_at: Date | null;
+			input_json: unknown;
+			output_json: unknown;
+			attempt_no: number | null;
+			attempt_status: StepAttempt["status"];
+			attempt_started_at: Date;
+			attempt_finished_at: Date | null;
+			error_code: string | null;
+			error: string | null;
+		}>(
+			`
+			WITH run AS (${OWNED_RUN}),
+			node AS (${RUN_NODES})
+			SELECT s.id, s.node_id, n.name AS node_name, n.kind AS node_kind, s.status,
+				COALESCE(s.created_at, run.created_at) AS created_at,
+				-- A step is written for the last time when it reaches its last status.
+				CASE WHEN s.status IN ('succeeded', 'skipped', 'failed_terminal') THEN COALESCE(s.updated_at, s.created_at, run.created_at) END AS finished_at,
+				${stepId === null ? "NULL::jsonb AS input_json, NULL::jsonb AS output_json" : "s.input_json, s.output_json"},
+				a.attempt_no, a.status AS attempt_status,
+				COALESCE(a.started_at, a.created_at, s.created_at, run.created_at) AS attempt_started_at,
+				a.finished_at AS attempt_finished_at, a.error_code, a.error
+			FROM run
+			LEFT JOIN step_executions s ON s.run_id = run.id AND ($3::uuid IS NULL OR s.id = $3::uuid)
+			LEFT JOIN node n ON n.id = s.node_id
+			LEFT JOIN step_attempts a ON a.step_execution_id = s.id
+			ORDER BY s.created_at, s.id, a.attempt_no
+			`,
+			[ownerId, runId, stepId],
+		);
+		if (result.rows.length === 0) return null;
+
+		const steps: Array<{ step: StepRecord; input: unknown; output: unknown }> = [];
+		for (const row of result.rows) {
+			if (row.id === null) continue;
+
+			let step = steps[steps.length - 1]?.step;
+			if (step?.id !== row.id) {
+				step = {
+					id: row.id,
+					nodeId: row.node_id,
+					nodeName: row.node_name,
+					nodeKind: row.node_kind,
+					status: row.status,
+					createdAt: row.created_at,
+					// The rows of a step come in the order of its attempts.
+					startedAt: row.attempt_no === null ? null : row.attempt_started_at,
+					finishedAt: row.finished_at,
+					attempts: [],
+				};
+				steps.push({ step, input: row.input_json ?? null, output: row.output_json ?? null });
+			}
+
+			if (row.attempt_no !== null) {
+				step.attempts.push({
+					attemptNo: row.attempt_no,
+					status: row.attempt_status,
+					startedAt: row.attempt_started_at,
+					finishedAt: row.attempt_finished_at,
+					errorCode: row.error_code,
+					error: row.error,
+				});
+			}
+		}
+		return steps;
 	}
 
 	/** The run an idempotency key of this workflow started, or null for a key that is new. */
@@ -1365,6 +1773,21 @@ function toWorkflowRecord(row: WorkflowRecordRow): WorkflowRecord {
 		archivedAt: row.archived_at,
 		latestVersion: row.latest_version,
 		draftRevision: row.draft_revision,
+	};
+}
+
+function toRunRecord(row: RunRecordRow): RunRecord {
+	return {
+		id: row.id,
+		workflowId: row.workflow_id,
+		workflowName: row.workflow_name,
+		version: row.version,
+		mode: row.is_test ? "test" : "published",
+		status: row.status,
+		rerunOfRunId: row.rerun_of_run_id,
+		createdAt: row.created_at,
+		startedAt: row.started_at,
+		finishedAt: row.finished_at,
 	};
 }
 

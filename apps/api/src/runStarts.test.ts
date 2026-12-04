@@ -287,7 +287,7 @@ describe.skipIf(!url)("run start routes", { timeout: 30_000 }, () => {
 		expect(res.body).toEqual({ runId: expect.any(String), status: "queued", mode });
 		expect(res.status).toBe(202);
 		expect(RunStartResponseSchema.strict().safeParse(res.body).success).toBe(true);
-		// A run cannot be read over HTTP yet, and the id is in the body.
+		// The id is in the body: a start does not point at the run with a header.
 		expect(res.headers.location).toBeUndefined();
 		return res.body.runId;
 	}

@@ -7,11 +7,17 @@ import {
 	IdempotencyKeySchema,
 	PublishRequestSchema,
 	RerunRequestSchema,
+	RunListResponseSchema,
+	RunResponseSchema,
 	RunStartResponseSchema,
+	RunSummarySchema,
 	SaveDraftRequestSchema,
 	SaveDraftResponseSchema,
 	StartRunRequestSchema,
 	StartTestRunRequestSchema,
+	StepListResponseSchema,
+	StepResponseSchema,
+	StepSummarySchema,
 	UpdateWorkflowRequestSchema,
 	VersionListResponseSchema,
 	VersionNumberSchema,
@@ -358,5 +364,91 @@ describe("response schemas", () => {
 		expect(RunStartResponseSchema.safeParse({ runId: NODE_ID, status: "queued" }).success).toBe(false);
 		expect(RunStartResponseSchema.safeParse({ runId: NODE_ID, status: "started", mode: "test" }).success).toBe(false);
 		expect(RunStartResponseSchema.safeParse({ runId: "7", status: "queued", mode: "test" }).success).toBe(false);
+	});
+
+	const run = {
+		id: NODE_ID,
+		workflowId: WORKFLOW_ID,
+		workflowName: "Invoices",
+		version: 2,
+		mode: "published",
+		status: "failed",
+		rerunOfRunId: null,
+		createdAt: at,
+		startedAt: at,
+		finishedAt: at,
+	};
+	const testRun = { ...run, version: null, mode: "test", status: "queued", rerunOfRunId: WORKFLOW_ID, startedAt: null, finishedAt: null };
+
+	it("RunSummarySchema describes a run of a version and a test run", () => {
+		expect(RunSummarySchema.strict().safeParse(run).success).toBe(true);
+		expect(RunSummarySchema.strict().safeParse(testRun).success).toBe(true);
+		expect(RunSummarySchema.safeParse({ ...run, version: 0 }).success).toBe(false);
+		expect(RunSummarySchema.safeParse({ ...run, status: "done" }).success).toBe(false);
+		expect(RunSummarySchema.safeParse({ ...run, mode: "draft" }).success).toBe(false);
+		expect(RunSummarySchema.safeParse({ ...run, createdAt: null }).success).toBe(false);
+		expect(issuePaths(RunSummarySchema, { ...run, finishedAt: undefined })).toEqual(["finishedAt"]);
+	});
+
+	it("RunListResponseSchema describes a page", () => {
+		expect(RunListResponseSchema.strict().safeParse({ runs: [run, testRun], nextCursor: null }).success).toBe(true);
+		expect(RunListResponseSchema.safeParse({ runs: [], nextCursor: "b3BhcXVl" }).success).toBe(true);
+		expect(RunListResponseSchema.safeParse({ runs: [] }).success).toBe(false);
+	});
+
+	it("RunResponseSchema adds the payload, the outputs, and the step that failed", () => {
+		const failedStep = { id: NODE_ID, nodeId: NODE_ID, nodeName: "check", nodeKind: "ifElse", errorCode: "EXPR_TYPE_MISMATCH", error: "Not a boolean" };
+		const outputs = [
+			{ nodeId: NODE_ID, nodeName: "done", output: { total: 3 } },
+			{ nodeId: NODE_ID, nodeName: null, output: null },
+		];
+
+		expect(RunResponseSchema.strict().safeParse({ ...run, payload: { order: 7 }, outputs, failedStep }).success).toBe(true);
+		expect(RunResponseSchema.strict().safeParse({ ...testRun, payload: null, outputs: [], failedStep: null }).success).toBe(true);
+		// What a stored definition that cannot be read leaves: no name and no kind. A step set to failed by hand has no attempt to take an error from.
+		const bare = { ...failedStep, nodeName: null, nodeKind: null, errorCode: null, error: null };
+		expect(RunResponseSchema.strict().safeParse({ ...run, payload: 1, outputs: [], failedStep: bare }).success).toBe(true);
+		expect(issuePaths(RunResponseSchema, { ...run, payload: null, outputs: [] })).toEqual(["failedStep"]);
+		expect(issuePaths(RunResponseSchema, { ...run, payload: null, failedStep: null })).toEqual(["outputs"]);
+		expect(issuePaths(RunResponseSchema, { ...run, payload: null, outputs: [{ nodeId: NODE_ID, output: 1 }], failedStep: null })).toEqual(["outputs.0.nodeName"]);
+	});
+
+	const attempt = { attemptNo: 1, status: "failed_retryable", startedAt: at, finishedAt: at, errorCode: "UNKNOWN_ERROR", error: "Connection reset" };
+	const step = {
+		id: NODE_ID,
+		nodeId: NODE_ID,
+		nodeName: "fetch",
+		nodeKind: "log",
+		status: "succeeded",
+		createdAt: at,
+		startedAt: at,
+		finishedAt: at,
+		attempts: [attempt, { attemptNo: 2, status: "succeeded", startedAt: at, finishedAt: at, errorCode: null, error: null }],
+	};
+	const skipped = { ...step, nodeName: null, status: "skipped", startedAt: null, attempts: [] };
+
+	it("StepSummarySchema describes a step with its attempts", () => {
+		const running = { ...step, status: "running", finishedAt: null, attempts: [{ ...attempt, status: "running", finishedAt: null, errorCode: null, error: null }] };
+
+		expect(StepSummarySchema.strict().safeParse(step).success).toBe(true);
+		expect(StepSummarySchema.strict().safeParse(skipped).success).toBe(true);
+		expect(StepSummarySchema.strict().safeParse(running).success).toBe(true);
+		expect(StepSummarySchema.safeParse({ ...step, status: "failed" }).success).toBe(false);
+		expect(issuePaths(StepSummarySchema, { ...step, attempts: [{ ...attempt, attemptNo: 0 }] })).toEqual(["attempts.0.attemptNo"]);
+		expect(issuePaths(StepSummarySchema, { ...step, attempts: [{ ...attempt, status: "skipped" }] })).toEqual(["attempts.0.status"]);
+		expect(issuePaths(StepSummarySchema, { ...step, attempts: undefined })).toEqual(["attempts"]);
+	});
+
+	it("StepListResponseSchema is all the steps of a run: it has no cursor", () => {
+		expect(StepListResponseSchema.strict().safeParse({ steps: [step, skipped] }).success).toBe(true);
+		expect(StepListResponseSchema.strict().safeParse({ steps: [] }).success).toBe(true);
+		expect(StepListResponseSchema.strict().safeParse({ steps: [], nextCursor: null }).success).toBe(false);
+		// The input and the output of a step are read one step at a time.
+		expect(StepSummarySchema.strict().safeParse({ ...step, input: {}, output: {} }).success).toBe(false);
+	});
+
+	it("StepResponseSchema adds the input and the output", () => {
+		expect(StepResponseSchema.strict().safeParse({ ...step, input: { order: 7 }, output: [1, 2] }).success).toBe(true);
+		expect(StepResponseSchema.strict().safeParse({ ...skipped, input: null, output: null }).success).toBe(true);
 	});
 });

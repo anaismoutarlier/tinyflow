@@ -1,6 +1,6 @@
-# TinyFlow Phase 2 Handoff (steps 6 to 8)
+# TinyFlow Phase 2 Handoff (steps 7 and 8)
 
-**Status (2026-12-03):** Phase 2 stands after step 5 of 8. Steps 1 to 4 are implemented, tested, and committed. Step 5 is implemented and tested and is in the working tree, not committed yet. Step 6 is next; its "To decide" point in [section 5](#step-6--run-inspection) is not approved yet.
+**Status (2026-12-03):** Phase 2 stands after step 6 of 8. Steps 1 to 5 are implemented, tested, and committed. Step 6 (run inspection) is implemented and tested and was not committed when this was written. Step 7 (cancellation) is next. It has no go-ahead yet, and its one open point in [section 5](#step-7--cancellation) is not approved.
 
 This document is for whoever continues the phase. It says where the work stands, the rules it is done under, how to run things, and what is known about each remaining step beyond what the plan already says. When step 8 is reached, this file is replaced by the end-of-phase handoff the plan describes.
 
@@ -21,26 +21,26 @@ This document is for whoever continues the phase. It says where the work stands,
 | 2    | API foundations, node catalog, stateless validation       | Done 2026-12-02, committed as `e4503e1`  |
 | 3    | Workflows and drafts                                      | Done 2026-12-03, committed as `d8e41de`  |
 | 4    | Validating the saved draft, publishing, versions          | Done 2026-12-03, committed as `d072447`  |
-| 5    | Starting runs (manual start, test run, rerun)             | Done 2026-12-03, not committed yet       |
-| 6    | Run inspection                                            | **Next.** Not started                    |
-| 7    | Cancellation                                              | Not started                              |
+| 5    | Starting runs (manual start, test run, rerun)             | Done 2026-12-03, committed as `4d7494f`  |
+| 6    | Run inspection                                            | Done 2026-12-03, not committed yet       |
+| 7    | Cancellation                                              | **Next.** Needs a go-ahead               |
 | 8    | `curl` proof and documentation                            | Not started                              |
 
-Test numbers, measured at the step 5 check-in on 2026-12-03:
+Test numbers, measured at the step 6 check-in on 2026-12-03:
 
-- `pnpm test` with `TEST_DATABASE_URL`: 1,586 of 1,586 pass.
-- `pnpm test` without it: 1,151 pass, 435 database tests are skipped.
+- `pnpm test` with `TEST_DATABASE_URL`: 1,794 of 1,794 pass.
+- `pnpm test` without it: 1,207 pass, 587 database tests are skipped.
 - `pnpm typecheck`: clean.
 
-Routes that exist today: `POST /auth/login`, `POST /auth/logout`, `GET /auth/me`, `GET /health`, `GET /api/node-types`, `POST /api/workflows/validate`, `GET` and `POST /api/workflows`, `GET` and `PATCH /api/workflows/:id`, `GET` and `PUT /api/workflows/:id/draft`, `POST /api/workflows/:id/draft/validate`, `POST /api/workflows/:id/publish`, `GET /api/workflows/:id/versions`, `GET /api/workflows/:id/versions/:version`, `POST /api/workflows/:id/runs`, `POST /api/workflows/:id/draft/runs`, `POST /api/runs/:runId/rerun`. Every other route in the endpoint list is still to be built. A run can be started over HTTP and not read yet: until step 6, what a run did is visible only in the database.
+Routes that exist today: `POST /auth/login`, `POST /auth/logout`, `GET /auth/me`, `GET /health`, `GET /api/node-types`, `POST /api/workflows/validate`, `GET` and `POST /api/workflows`, `GET` and `PATCH /api/workflows/:id`, `GET` and `PUT /api/workflows/:id/draft`, `POST /api/workflows/:id/draft/validate`, `POST /api/workflows/:id/publish`, `GET /api/workflows/:id/versions`, `GET /api/workflows/:id/versions/:version`, `POST /api/workflows/:id/runs`, `POST /api/workflows/:id/draft/runs`, `POST /api/runs/:runId/rerun`, `GET /api/runs`, `GET /api/runs/:runId`, `GET /api/runs/:runId/steps`, `GET /api/runs/:runId/steps/:stepId`. Of the Phase 2 endpoint list, only `POST /api/runs/:runId/cancel` is still to be built.
 
 ---
 
 ## 2. Rules the work is done under
 
-These come from the plan and from the way the first two steps were run. They apply to the remaining steps unchanged.
+These come from the plan and from the way the first steps were run. They apply to the remaining steps unchanged.
 
-- **Decisions before code.** A1–A11, P1–P6, and the three cancellation readings were approved on 2026-12-01; the nine points of step 3 on 2026-12-02; the eight points of step 4 and the twelve points of step 5 on 2026-12-03. Anything a step needs that they do not settle is raised and approved before it is coded. The points already known for steps 6 and 7 are collected per step in [section 5](#5-the-remaining-steps) under "To decide" and are not approved yet.
+- **Decisions before code.** A1–A11, P1–P6, and the three cancellation readings were approved on 2026-12-01; the nine points of step 3 on 2026-12-02; the eight points of step 4, the twelve points of step 5, and the ten points of step 6 on 2026-12-03. Anything a step needs that they do not settle is raised and approved before it is coded. The point of step 7 is in [section 5](#step-7--cancellation) under "To decide" and is not approved yet.
 - **Decided on 2026-12-02: no maximum number of nodes.** The 1 MB body limit is the only limit on the size of a definition. Do not add a node count check.
 - **Test first.** The failing tests are written before the code. Features are built completely; no stubs.
 - **One step at a time, with a check-in after each.** The check-in reports what was built and why, the test numbers, every judgment call, and what comes next. The next step starts only after a go-ahead.
@@ -76,7 +76,7 @@ Things that cost time in steps 1 and 2:
 
 ---
 
-## 4. What steps 6 to 8 build on
+## 4. What steps 7 and 8 build on
 
 | File                                   | What it provides                                                                                                                                                                                                 |
 | -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -85,18 +85,18 @@ Things that cost time in steps 1 and 2:
 | `apps/api/src/http.ts`                 | `parseBody(schema, body)` and `parseQuery(schema, req.query)` (the only places a Zod error becomes a `400`), `assertStorable(value, path)` (a `400` for what PostgreSQL cannot store, built on `findJsonProblem`), `uuidParam` for `router.param` (a non-UUID is a `404`), `asyncHandler` (needed for every async handler in Express 4), `notFound`. |
 | `apps/api/src/pagination.ts`           | `pageQuery` (the `limit` and `cursor` parameters, to spread into a strict query schema), `encodeCursor`, `decodeCursor`: the `[createdAt, id]` cursor, made for the run list of step 6 as well. `versionPageQuery`, `encodeVersionCursor`, `decodeVersionCursor`: the same for the version list, whose cursor is a version number. |
 | `apps/api/src/workflows.ts`            | `createWorkflowsRouter({ registry, store })` with `POST /workflows/validate`, the six routes of step 3, the four of step 4, and the manual start and the test run of step 5. `workflowNotFound()` is the one `404` for a missing or foreign workflow. `validateStored(definition)` parses a stored definition and runs the validator; a definition that does not parse becomes a `500`. |
-| `apps/api/src/runs.ts`                 | `createRunsRouter({ store })` with `POST /runs/:runId/rerun`. The run routes of steps 6 and 7 go here. Its param handler answers a `:runId` that is not a UUID with `404` "Run not found", and `runNotFound()` is the one `404` for a missing or foreign run. |
+| `apps/api/src/runs.ts`                 | `createRunsRouter({ store })` with the four read routes of step 6 and `POST /runs/:runId/rerun`. The cancel route of step 7 goes here. Its param handler answers a `:runId` that is not a UUID with `404` "Run not found", and `runNotFound()` is the one `404` for a missing or foreign run. `toRunSummary` and `toStepSummary` turn what the database returns into the response shapes. |
 | `apps/api/src/runStarts.ts`            | What the three starts share: `payloadOf(req)` (`400` or `413`), `idempotencyKeyOf(req)`, `triggerOf(stored)` (the one trigger node of a stored definition; a throw that becomes a `500` otherwise), `sendRunStart(res, result)` (`202` or `200`), and the `WORKFLOW_ARCHIVED` and `NOT_PUBLISHED` errors of a start. |
 | `apps/api/src/nodeTypes.ts`            | The node catalog. Complete.                                                                                                                                                                                      |
 | `apps/api/src/test-helpers.ts`         | `makeTestApp()` (real registry, one signed-in user, no store: for requests answered before a workflow is looked up), `makeDatabaseTestApp(t)` (the app on a test database with two signed-in users, `alice` and `bob`), and the builders `id(n)`, `node`, `edge`, `definition`. |
-| `packages/schemas/src/api.ts`          | `ApiErrorCodeSchema` (fourteen codes; it types `ApiError.code`, so a new code must be added here first), the error response, the validate and catalog schemas, and the request and response schemas of the workflow, draft, publish, version, and start routes (`RunModeSchema` with `published` and `test`, `EmptyRequestSchema` for a `POST` without input, `VersionNumberSchema`, `IdempotencyKeySchema`, and `RunStartResponseSchema` among them). Request schemas are `.strict()`. |
-| `packages/database/src/queries.ts`     | `DatabaseClient`: `query`, `transaction`, the queue methods (`createRun`, `claimJob`, `beginAttempt`, `loadStepContext`, `completeStep`, `failStep`), and `createWorkflow`, `listWorkflows`, `getWorkflow`, `updateWorkflow`, `getDraft`, `saveDraft`, `publishDraft`, `listVersions`, `getVersion`, `startRun`, `createTestRun`, `rerunRun`, each with the owner's ID as its first parameter. |
+| `packages/schemas/src/api.ts`          | `ApiErrorCodeSchema` (fourteen codes; it types `ApiError.code`, so a new code must be added here first), the error response, the validate and catalog schemas, and the request and response schemas of the workflow, draft, publish, version, and start routes (`RunModeSchema` with `published` and `test`, `EmptyRequestSchema` for a `POST` without input, `VersionNumberSchema`, `IdempotencyKeySchema`, and `RunStartResponseSchema` among them), and the response schemas of the read routes (`RunSummarySchema`, `RunListResponseSchema`, `RunResponseSchema`, `StepSummarySchema`, `StepListResponseSchema`, `StepResponseSchema`). Request schemas are `.strict()`. |
+| `packages/database/src/queries.ts`     | `DatabaseClient`: `query`, `transaction`, the queue methods (`createRun`, `claimJob`, `beginAttempt`, `loadStepContext`, `completeStep`, `failStep`), and `createWorkflow`, `listWorkflows`, `getWorkflow`, `updateWorkflow`, `getDraft`, `saveDraft`, `publishDraft`, `listVersions`, `getVersion`, `startRun`, `createTestRun`, `rerunRun`, `listRuns`, `getRun`, `listSteps`, `getStep`, each with the owner's ID as its first parameter. The columns of a run as the read routes return it are in `RUN_RECORD_COLUMNS`. |
 | `packages/database/src/testing.ts`     | `createTestDatabase`, `seedUser`, `seedWorkflowVersion` (user, workflow, draft, version 1; the definition is stored as given, without validation), `expireLease`.                                                |
 | `packages/database/migrations/004_http_api.sql` | Everything Phase 2 needs from the schema is already there: `workflow_drafts.revision`, `workflows.archived_at`, `draft_snapshots`, `runs.workflow_id`, `runs.draft_snapshot_id`, `runs.rerun_of_run_id`, and the two list indexes. No further migration is planned. |
 | `packages/engine` (`validateWorkflow`, `findTriggerNodes`, `findJsonProblem`, `jsonByteLength`, `LIMITS`) | The structural validator, the trigger nodes of a definition, and the check that a value can be stored as JSONB within a size limit. |
-| `@tinyflow/worker` (dev dependency of `apps/api`) | `WorkflowWorker`, for API tests that let a real worker run what the API created. `work(runId)` in `apps/api/src/runStarts.test.ts` runs one until a run is over. |
+| `@tinyflow/worker` (dev dependency of `apps/api`) | `WorkflowWorker`, for API tests that let a real worker run what the API created. `work(runId)` in `apps/api/src/runStarts.test.ts` and in `apps/api/src/runs.test.ts` runs one until a run is over; the second file also has helpers that read a run and its steps through the routes (`stepsOf`) and that make a node fail (`failLogNodeWith`). |
 
-The judgment calls made in steps 1 to 5 are listed in the "Done" notes of the plan. They are part of the Phase 2 review and are not repeated here.
+The judgment calls made in steps 1 to 6 are listed in the "Done" notes of the plan. They are part of the Phase 2 review and are not repeated here.
 
 ---
 
@@ -222,6 +222,8 @@ Also decided on 2026-12-03, before any step 5 code was written (every suggestion
 
 ### Step 6 — Run inspection
 
+**Done 2026-12-03.** What was built, and every choice made beyond the approved decisions, is in the "Done" note of [PHASE_2_PLAN.md, step 6](PHASE_2_PLAN.md#step-6--run-inspection); how the routes behave is in [system-design.md §11.4](system-design.md#114-runs). The rest of this section is kept as the record of what the step started from.
+
 - **What step 5 left for this step.** `apps/api/src/runs.ts` holds the run router, its `:runId` param handler, and `runNotFound()`. A run's owner is found through its workflow (`runs.workflow_id`, then `workflows.owner_id`), as `rerunRun` does. `findRunOfKey` in `queries.ts` already computes a run's mode in SQL (`draft_snapshot_id IS NOT NULL`). The step 5 tests read runs and steps straight from the database (`runRow`, `stepsOf` in `apps/api/src/runStarts.test.ts`); once the read routes exist, the worker tests of step 8 can read through the API instead. A start sends no `Location` header; whether it should once `GET /api/runs/:runId` exists was decided as "no" for step 5 and can be raised again.
 - `mode` is `test` when `draft_snapshot_id` is set, otherwise the run is one of a published version. The version number comes from a join and is `null` for a test run.
 - The pagination helper and the query-string parser from step 3 are reused. The run list of an owner joins `runs` to `workflows`; `idx_runs_workflow_created` serves the list of one workflow.
@@ -229,7 +231,40 @@ Also decided on 2026-12-03, before any step 5 code was written (every suggestion
 - `stepId` in the path is `step_executions.id`, a UUID. `step_executions.node_id` is a `VARCHAR`.
 - Errors are sanitized by the worker before they are stored (`sanitizeErrorMessage` in `apps/worker/src/worker.ts`), and `step_attempts.error` is cut at 1,000 characters.
 
-To decide: which step is "the step that failed" when more than one is `failed_terminal`. `settleUnfinishedSteps` closes steps that were abandoned or waiting for a retry as `failed_terminal` when a run ends, so a failed run can hold several. Suggestion: the one whose last attempt finished first, which is the failure that ended the run.
+Decided on 2026-12-03: **"the step that failed" is the step whose failure ended the run.** `settleUnfinishedSteps` closes steps that were abandoned or waiting for a retry as `failed_terminal` when a run ends, so a failed run can hold several.
+
+How that step is found. The suggestion first written here, "the one whose last attempt finished first", names the wrong step in one case and is replaced:
+
+- A run becomes `failed` in one place, the terminal branch of `failStep`. One transaction closes the attempt, fails the step, and sets the run's `finished_at`, all with `NOW()`, which has one value per transaction (checked). The attempt that ended the run therefore has status `failed_terminal` and a `finished_at` equal to the run's.
+- A step that was waiting for a retry when the run failed becomes `failed_terminal` too, but its last attempt keeps the status `failed_retryable` and finished _before_ the failure that ended the run. "Finished first" would pick it.
+- An attempt that `settleUnfinishedSteps` closes in the same transaction has the same `finished_at` as the one that ended the run. It carries the code `ATTEMPT_ABANDONED`.
+- A step that was in flight with a live lease is settled later, with a later `finished_at`.
+
+So: among the `failed_terminal` steps of a `failed` run, the one whose last attempt is `failed_terminal`, finished at the run's `finished_at`, and is not `ATTEMPT_ABANDONED`. For rows the worker did not write (tests set statuses directly), the order falls back to: last attempt `failed_terminal` first, then earliest `finished_at`, then the step's `created_at` and `id`. `failedStep` is `null` when the run is not `failed` or holds no `failed_terminal` step.
+
+Found while preparing on 2026-12-03 (at `4d7494f`, tree clean):
+
+- **`step_executions` has no start or finish column.** It has `created_at` and `updated_at`, and `updated_at` is set on every status change, so it is the time a step reached its final status. Attempts have `started_at` and `finished_at`; an attempt is inserted as `running`.
+- **The steps of an untaken branch are rows** with status `skipped` and no attempts, inserted together with the steps that do run.
+- **A stored definition may not parse.** The worker then fails the step with `WORKFLOW_INVALID`, and that run must still be readable. Node names and kinds are therefore looked up in SQL from the stored JSON, and a node that cannot be found gives `null`. The lookup was checked against `nodes` that is missing, not an array, or holds elements that are not objects.
+- **No index serves the run list across workflows.** `idx_runs_workflow_created` starts with `workflow_id`; a list of all runs of an owner sorts the owner's runs.
+- **The definition a test run executed cannot be read through any route.** It is a `draft_snapshots` row, and the draft may have changed since. A run of a published version names its version, which can be read. To be noted for Phase 4 (the editor will want to show what a test run ran).
+- **A `Date` passed to `pg` has milliseconds; the rows have microseconds.** A run created at `…28.463401` and reported as `…28.463Z` is included by `createdAfter=…28.463Z` and excluded by `createdBefore=…28.463Z` (checked), which is what a client that copies a `createdAt` expects.
+- **`new Date("2026-02-30T00:00:00Z")` is March 2 in V8.** A time filter needs a check that the date exists.
+
+Also decided on 2026-12-03, before any step 6 code was written (every suggestion was approved as written):
+
+| #   | Question                                        | Decision                                                                                                                                                                                                                                                                                                                                                               |
+| --- | ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | The fields of a run, in the list and the detail | `{ id, workflowId, workflowName, version, mode, status, rerunOfRunId, createdAt, startedAt, finishedAt }`. `version` is the version number, `null` for a test run. Runs of archived workflows are listed. `cancellationRequestedAt` is added by step 7.                                                                                                                 |
+| 2   | The filters of `GET /api/runs`                  | `workflowId` (not a UUID is a `400`; a missing or foreign workflow gives an empty list, not a `404`), `status` (one of the six, one value), `mode` (`published` or `test`), `createdAfter` (inclusive), `createdBefore` (exclusive). Times are ISO 8601 with `Z` or an offset; a date without time is a `400`. Newest first; the cursor is the workflow list's `[createdAt, id]`. An unknown parameter is a `400`. |
+| 3   | What the run detail adds                        | `payload` (`null` when there is none), `outputs` (P3: `[{ nodeId, nodeName, output }]`, one per End step that succeeded, in step order, also while the run is running or after it failed), and `failedStep`: `{ id, nodeId, nodeName, nodeKind, errorCode, error }`, or `null`.                                                                                          |
+| 4   | Node name and kind                              | Every step, and `failedStep`, carries `nodeId`, `nodeName`, and `nodeKind` from the definition the run executed. `nodeName` is `null` for a node without a name; both are `null` when the node cannot be found in the stored definition. Never a `500`.                                                                                                                 |
+| 5   | The fields and the order of a step              | `{ id, nodeId, nodeName, nodeKind, status, createdAt, startedAt, finishedAt, attempts }`. `startedAt` is the start of the first attempt (`null` for a step that never ran); `finishedAt` is `updated_at` once the status is `succeeded`, `skipped`, or `failed_terminal`. An attempt is `{ attemptNo, status, startedAt, finishedAt, errorCode, error }`; `status` is an addition to the design's list. Steps come in creation order. The step detail adds `input` and `output`. |
+| 6   | Whether the step list is paged                  | No: `{ steps: [...] }` without `nextCursor`, and any query parameter is a `400`. A run has at most one step per node, and a run view wants all of them. This is an exception to §11.2. The alternative is to page it like every collection.                                                                                                                            |
+| 7   | A step that does not exist                      | `404` "Step not found" on a run of the caller, for an unknown ID, an ID that is not a UUID, and a step of another run. A missing or foreign run is "Run not found", as the version route does.                                                                                                                                                                          |
+| 8   | An index for the run list across workflows      | None in this step; the limit is recorded in the design. The alternative is migration 005 with an index on `runs (created_at DESC, id DESC)`, which helps only when one owner holds most runs.                                                                                                                                                                          |
+| 9   | A `Location` header on the three start routes   | Still none, as decided in step 5. The alternative is `Location: /api/runs/:runId` now that the route exists; it would change step 5's answers and tests.                                                                                                                                                                                                                |
 
 ### Step 7 — Cancellation
 
@@ -238,6 +273,14 @@ This is the only step that changes the Phase 1 state machine. The three readings
 1. A job that is claimed but whose attempt has not begun: `beginAttempt` refuses, the step becomes `skipped`, the run `canceled`.
 2. A step waiting for a retry: its job is removed and the step becomes `failed_terminal`.
 3. A step in flight that fails after the cancel: the step records its real error as `failed_terminal`; the run becomes `canceled`, not `failed`.
+
+What step 6 left for this step:
+
+- **The read routes are what show a cancel.** The tests of this step can read a run and its steps through `GET /api/runs/:runId` and `GET /api/runs/:runId/steps` instead of from the tables. `apps/api/src/runs.test.ts` has the helpers (a workflow with a branch, a real worker, a log node that fails or is retried).
+- **`cancellationRequestedAt` is not in a run yet** (step 6, decision 1: "added by step 7"). It goes into `RUN_RECORD_COLUMNS` and `RunRecord` in `queries.ts`, `RunSummarySchema` in `packages/schemas/src/api.ts`, and `toRunSummary` in `apps/api/src/runs.ts`. The tests of step 6 compare whole run objects and change with it.
+- **`failedStep` is `null` for a run that is not `failed`.** With reading 3, a step that fails after the cancel is `failed_terminal` in a `canceled` run: the step list shows its error, the run detail names no failed step. If the run detail should name it, that needs a decision.
+- **`failedStep` relies on what `failStep` writes today:** the attempt that ends a run and the run get the same `finished_at`, in one transaction. A change to the terminal branch of `failStep` has to keep that, or the lookup falls back to its second rule (the earliest `failed_terminal` attempt).
+- **The status of a run is one of six**, and the `status` filter of the list takes `canceled` already.
 
 What the code does today, in `packages/database/src/queries.ts`:
 

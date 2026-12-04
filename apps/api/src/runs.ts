@@ -1,10 +1,22 @@
 import { Router, type Request, type RequestParamHandler } from "express";
 import { z } from "zod";
-import type { DatabaseClient } from "@tinyflow/database";
-import { RerunRequestSchema } from "@tinyflow/schemas";
+import type { DatabaseClient, RunDetail, RunRecord, StepDetail, StepRecord } from "@tinyflow/database";
+import {
+	EmptyRequestSchema,
+	RerunRequestSchema,
+	RunModeSchema,
+	RunStatusSchema,
+	type RunListResponse,
+	type RunResponse,
+	type RunSummary,
+	type StepListResponse,
+	type StepResponse,
+	type StepSummary,
+} from "@tinyflow/schemas";
 import type { AuthenticatedRequest } from "./auth.js";
 import { ApiError } from "./errors.js";
-import { asyncHandler, parseBody } from "./http.js";
+import { asyncHandler, parseBody, parseQuery } from "./http.js";
+import { encodeCursor, pageQuery } from "./pagination.js";
 import { idempotencyKeyOf, notPublished, sendRunStart, triggerOf, workflowArchived } from "./runStarts.js";
 
 export interface RunsRouterOptions {
@@ -23,11 +35,148 @@ const runIdParam: RequestParamHandler = (req, res, next, value) => {
 	next(UuidSchema.safeParse(value).success ? undefined : runNotFound());
 };
 
+const TimeSchema = z.string().datetime({ offset: true });
+
+/**
+ * A moment in a query string: ISO 8601 with `Z` or an offset. A date without
+ * a time, or a time without a zone, is refused: which moment it names depends
+ * on where it is read.
+ */
+const timeQuery = z
+	.string()
+	.transform((text, ctx) => {
+		const time = new Date(TimeSchema.safeParse(text).success ? text : NaN);
+		if (Number.isNaN(time.getTime())) {
+			// A `+` in a query string is read as a space, which is the usual way to get here with a time that looks right.
+			ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Must be a time with Z or an offset, such as 2026-03-01T10:00:00Z (in a URL, + is written %2B)" });
+			return z.NEVER;
+		}
+		return time;
+	})
+	.optional();
+
+// Every filter narrows the list. `createdAfter` includes the moment it names, `createdBefore` does not.
+const ListRunsQuerySchema = z
+	.object({
+		...pageQuery,
+		workflowId: UuidSchema.optional(),
+		status: RunStatusSchema.optional(),
+		mode: RunModeSchema.optional(),
+		createdAfter: timeQuery,
+		createdBefore: timeQuery,
+	})
+	.strict();
+
+function toRunSummary(run: RunRecord): RunSummary {
+	return {
+		id: run.id,
+		workflowId: run.workflowId,
+		workflowName: run.workflowName,
+		version: run.version,
+		mode: run.mode,
+		status: run.status,
+		rerunOfRunId: run.rerunOfRunId,
+		createdAt: run.createdAt.toISOString(),
+		startedAt: run.startedAt?.toISOString() ?? null,
+		finishedAt: run.finishedAt?.toISOString() ?? null,
+	};
+}
+
+function toRunResponse(run: RunDetail): RunResponse {
+	return { ...toRunSummary(run), payload: run.payload, outputs: run.outputs, failedStep: run.failedStep };
+}
+
+function toStepSummary(step: StepRecord): StepSummary {
+	return {
+		id: step.id,
+		nodeId: step.nodeId,
+		nodeName: step.nodeName,
+		nodeKind: step.nodeKind,
+		status: step.status,
+		createdAt: step.createdAt.toISOString(),
+		startedAt: step.startedAt?.toISOString() ?? null,
+		finishedAt: step.finishedAt?.toISOString() ?? null,
+		attempts: step.attempts.map((attempt) => ({
+			attemptNo: attempt.attemptNo,
+			status: attempt.status,
+			startedAt: attempt.startedAt.toISOString(),
+			finishedAt: attempt.finishedAt?.toISOString() ?? null,
+			errorCode: attempt.errorCode,
+			error: attempt.error,
+		})),
+	};
+}
+
+function toStepResponse(step: StepDetail): StepResponse {
+	return { ...toStepSummary(step), input: step.input, output: step.output };
+}
+
 /** Run routes (system-design §11.4). The two that start a run of a workflow are in workflows.ts. */
 export function createRunsRouter({ store }: RunsRouterOptions): Router {
 	const router = Router();
 
 	router.param("runId", runIdParam);
+
+	// The user's runs across all their workflows, archived ones included,
+	// newest first. A `workflowId` the user has no workflow for matches no run:
+	// it is a filter, and the answer is an empty page, not a 404.
+	router.get(
+		"/runs",
+		asyncHandler(async (req, res) => {
+			const { limit, cursor, ...filters } = parseQuery(ListRunsQuerySchema, req.query);
+
+			const page = await store.listRuns(userOf(req), { ...filters, limit, after: cursor });
+
+			const body: RunListResponse = { runs: page.runs.map(toRunSummary), nextCursor: page.next && encodeCursor(page.next) };
+			res.json(body);
+		}),
+	);
+
+	// The run with what it was started with, the outputs of its End nodes so
+	// far, and, once it has failed, the step whose failure ended it.
+	router.get(
+		"/runs/:runId",
+		asyncHandler(async (req, res) => {
+			const run = await store.getRun(userOf(req), req.params.runId);
+			if (!run) throw runNotFound();
+
+			res.json(toRunResponse(run));
+		}),
+	);
+
+	// All the steps of the run in the order they were created, each with its
+	// attempts. Unlike the other collections this one is not paged, so it takes
+	// no parameter: a run has at most one step per node of its definition.
+	router.get(
+		"/runs/:runId/steps",
+		asyncHandler(async (req, res) => {
+			parseQuery(EmptyRequestSchema, req.query);
+
+			const steps = await store.listSteps(userOf(req), req.params.runId);
+			if (!steps) throw runNotFound();
+
+			const body: StepListResponse = { steps: steps.map(toStepSummary) };
+			res.json(body);
+		}),
+	);
+
+	// One step with its input and output.
+	router.get(
+		"/runs/:runId/steps/:stepId",
+		asyncHandler(async (req, res) => {
+			const { runId, stepId } = req.params;
+
+			// An id that is not a UUID names no step, and does not reach a query.
+			const step = UuidSchema.safeParse(stepId).success ? await store.getStep(userOf(req), runId, stepId) : null;
+			if (!step) {
+				// Only the owner of the run is told that it is the step that is missing.
+				const run = await store.getRun(userOf(req), runId);
+				throw run ? new ApiError(404, "NOT_FOUND", "Step not found") : runNotFound();
+			}
+
+			res.json(toStepResponse(step));
+		}),
+	);
 
 	// Starts a new run with the payload of a finished one: of what that run
 	// executed (`version: "same"`, the default), or of the latest published

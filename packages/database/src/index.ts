@@ -36,7 +36,16 @@ export {
   type CreateTestRunParams,
   type CreateTestRunResult,
   type RerunRunParams,
-  type RerunRunResult
+  type RerunRunResult,
+  type RunRecord,
+  type ListRunsParams,
+  type RunPage,
+  type RunOutput,
+  type FailedStep,
+  type RunDetail,
+  type StepAttemptRecord,
+  type StepRecord,
+  type StepDetail
 } from './queries.js';
 export { runMigrations, listMigrationFiles, defaultMigrationsDir, type MigrationResult } from './migrator.js';
 
