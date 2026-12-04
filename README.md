@@ -182,10 +182,11 @@ pnpm --filter @tinyflow/worker dev
 ## Roadmap
 
 1. **Engine without a canvas** *(implemented, under review)* — versioned workflow JSON, DAG validation, core nodes, Postgres-backed run state, and a worker that recovers a run after a restart.
-2. **HTTP API** — create, edit, validate, and publish workflows; start runs by hand and test-run a draft; run history with step-by-step attempts; cancellation.
-3. **Actions and reliability** — HTTP Request node, retries with backoff, durable delays, webhook trigger, idempotency, persisted step logs.
-4. **Visual product** — React Flow editor, node palette, configuration panel, run history, and step-by-step traces.
-5. **Scheduling and polish** — cron triggers, credential management, CI, and a public demo.
+2. **HTTP API** — create, edit, validate, and publish workflows; start runs by hand and test-run a draft; run history with step-by-step attempts; cancellation; separate database roles for the API and the worker.
+3. **Row-level security** — PostgreSQL itself returns only the rows of the user a request was made for, as a second line behind the ownership checks in the API.
+4. **Actions and reliability** — HTTP Request node, retries with backoff, durable delays, webhook trigger, idempotency, persisted step logs.
+5. **Visual product** — React Flow editor, node palette, configuration panel, run history, and step-by-step traces.
+6. **Scheduling and polish** — cron triggers, credential management, CI, and a public demo.
 
 Later ideas include Merge, Switch, and For Each nodes, JSON Schema validation, error handlers, and subworkflows. Loops, arbitrary user code, and multi-tenant features are out of scope for now.
 

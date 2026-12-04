@@ -277,20 +277,20 @@ The HTTP API is the only way to manage and start workflows. The visual editor, `
 - Routes live in one router per resource (`workflows`, `runs`, `nodeTypes`), built like the existing `createAuthRouter`. A handler parses the request, calls one `DatabaseClient` method, and shapes the response.
 - SQL stays in `packages/database`. Every query that reads or changes a workflow or a run takes the owner's user ID as a parameter. There is no unscoped variant a route could call by mistake.
 - Structural validation is `validateWorkflow(definition, registry)` from `packages/engine`, with the registry filled by `registerBuiltinNodes`. The API process holds a registry for validation and for the node catalog, and never calls `execute`.
-- Request and response schemas are Zod schemas in `packages/schemas`, so the web app can reuse them in Phase 4.
+- Request and response schemas are Zod schemas in `packages/schemas`, so the web app can reuse them in Phase 5.
 
 ### 11.2 Conventions
 
 | Topic         | Rule                                                                                                                                                                                                                                                            |
 | ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Auth          | Everything under `/api` sits behind `requireAuth`, except `POST /api/hooks/:webhookToken` (Phase 3). `/auth/*` and `/health` stay where they are.                                                                                                               |
+| Auth          | Everything under `/api` sits behind `requireAuth`, except `POST /api/hooks/:webhookToken` (Phase 4). `/auth/*` and `/health` stay where they are.                                                                                                               |
 | Ownership     | A workflow belongs to `workflows.owner_id`; a run belongs to the owner of its workflow. A resource of another user is answered exactly like a missing one: `404`. So is an ID that is not a UUID.                                                               |
 | Errors        | `{ "error": "<message>", "code": "<CODE>", "details": [...] }`. `error` stays a string, so the existing auth responses remain valid; `code` is what clients branch on; `details` is optional.                                                                   |
 | Status codes  | `400` malformed request (Zod issues in `details`). `401` no session. `404` unknown or not owned. `409` the request is fine but the resource is in the wrong state. `413` body too large. `422` the draft has structural errors (validator errors in `details`). |
 | Success codes | `200` read or update. `201` with a `Location` header for a created workflow or version. `202` for a created run, because nothing has executed yet, and for a cancel that waits for a step to end (§11.4).                                                                                                           |
 | Collections   | `{ "<plural>": [...], "nextCursor": "<opaque>" \| null }`, with `?limit=` (default 50, at most 200) and `?cursor=`. Keyset pagination on `(created_at, id)`, so a list stays stable while runs are being created. The steps of a run are the exception: all of them in one answer (§11.4).                                               |
 | Body limits   | Workflow definitions up to 1 MB. Trigger payloads up to 256 KiB, the limit a step output already has (`LIMITS.nodeOutputBytes`), checked with the same `findJsonProblem` the executor uses. A payload with a `__proto__` key is refused. The statuses are in §11.4. |
-| Browsers      | Mutating routes accept only `Content-Type: application/json`, and the session cookie is `SameSite=Lax`. The API sends no CORS headers: in Phase 4 the web app reaches it through a same-origin proxy.                                                           |
+| Browsers      | Mutating routes accept only `Content-Type: application/json`, and the session cookie is `SameSite=Lax`. The API sends no CORS headers: in Phase 5 the web app reaches it through a same-origin proxy.                                                           |
 | Progress      | Clients poll `GET /api/runs/:runId`. Server-Sent Events are considered only if polling proves too slow for the inspector.                                                                                                                                       |
 
 ### 11.3 Workflows, drafts, and versions
@@ -363,13 +363,13 @@ The codes are those of `GraphValidator`: `NO_TRIGGER`, `MULTIPLE_TRIGGERS`, `TRI
 | `POST /api/runs/:runId/cancel`       | No body. Answers with the run's summary: `200` when the run is canceled at once or was already canceled, `202` when a step is still executing and the run is canceled once it has ended. `409 RUN_FINISHED` when the run already succeeded or failed. See "Canceling a run, in detail" below. |
 | `POST /api/runs/:runId/rerun`        | Body `{ version?: "same" \| "latest" }`, default `"same"`. A new run with the stored trigger payload and a link to the run it repeats. The original run is not touched. `409 RUN_NOT_FINISHED` while the run is queued, running, or waiting. `202` with the body of a start. |
 
-**Manual start and test run are different things.** A manual start runs something that was published, and it is the workflow's real trigger: it is only allowed when the trigger node is a `manualTrigger`. A test run executes the draft as it is right now and stands in for whatever trigger the draft has, with a payload written by hand. That keeps a webhook-triggered workflow (Phase 3) from being started through a side door, while it can still be tried out before it is published.
+**Manual start and test run are different things.** A manual start runs something that was published, and it is the workflow's real trigger: it is only allowed when the trigger node is a `manualTrigger`. A test run executes the draft as it is right now and stands in for whatever trigger the draft has, with a payload written by hand. That keeps a webhook-triggered workflow (Phase 4) from being started through a side door, while it can still be tried out before it is published.
 
 **A test run still executes an immutable definition.** The draft can change one second after the run started, so the run cannot point at the draft. Starting a test run copies the draft into a `draft_snapshots` row, and the run references that row instead of a published version. The worker reads the definition from whichever of the two the run references and needs no other change.
 
 **A test run is a real run.** It goes through the same queue and the same worker, and its side effects are real. Nothing is mocked. What "test" changes is that no version is created and that the run is labeled, so run history and statistics can leave it out.
 
-**Repeated starts.** A client may send an `Idempotency-Key` header with a start. The key is stored in `trigger_deliveries` (source `api`) in the transaction that creates the run; a second request with the same key returns the first run instead of creating another. This uses the table that webhook deduplication will use in Phase 3.
+**Repeated starts.** A client may send an `Idempotency-Key` header with a start. The key is stored in `trigger_deliveries` (source `api`) in the transaction that creates the run; a second request with the same key returns the first run instead of creating another. This uses the table that webhook deduplication will use in Phase 4.
 
 **Starting a run, in detail.** The three routes that start a run (manual start, test run, rerun) follow the same rules:
 
@@ -415,11 +415,11 @@ The codes are those of `GraphValidator`: `NO_TRIGGER`, `MULTIPLE_TRIGGERS`, `TRI
 - **Several branches in flight.** The run becomes `canceled` in the transaction that removes its last job: the cancel itself, or the `beginAttempt`, `completeStep`, or `failStep` of the last worker that held one. A `canceled` run therefore never has a step still executing. `finishedAt` is the time of that transaction.
 - **A job whose lease has ended** counts as held by nobody, as when a run fails: the job is removed, the attempt is closed with the code `ATTEMPT_ABANDONED`, and the step is `failed_terminal`. A worker that is alive but past its lease gets a `FencingError` at its write, and its result is dropped. Every write of a worker on a run with a cancel requested closes such jobs too, so a dead branch does not keep the run waiting for a second request.
 - **A worker that died while its lease is live** leaves the run with a cancel requested and its old status until the lease ends. Then a worker that claims the job is refused, or a repeated cancel removes it. With no worker running, the repeated cancel is what finishes it.
-- **The node that is executing is not interrupted.** Its abort signal fires only when the lease ends, and the worker was not changed for this phase. Interrupting a node belongs with lease renewal in Phase 3.
+- **The node that is executing is not interrupted.** Its abort signal fires only when the lease ends, and the worker was not changed for this phase. Interrupting a node belongs with lease renewal in Phase 4.
 - **From the request on, the run can only end `canceled`.** No transaction moves it to `succeeded` or `failed`. Until it is `canceled` it is not finished: a rerun of it is a `409 RUN_NOT_FINISHED`. A canceled run can be rerun.
 - **Locks.** `cancelRun` is one transaction that locks the run `FOR UPDATE`, as each write of a worker does, and then the jobs. It does not lock the workflow. A cancel and a worker's write on the same run happen one after the other, in either order, and both orders end in `canceled`.
 
-**Rerun and retry step.** Rerun is cheap and safe: a new run, the same payload, an explicit choice between the same version and the latest. "Retry step" (continuing a failed run from the step that failed) is not part of Phase 2. It would move a `failed` run back to `running`, which the run state machine in section 7 forbids, so it needs its own decision in Phase 3.
+**Rerun and retry step.** Rerun is cheap and safe: a new run, the same payload, an explicit choice between the same version and the latest. "Retry step" (continuing a failed run from the step that failed) is not part of Phase 2. It would move a `failed` run back to `running`, which the run state machine in section 7 forbids, so it needs its own decision in Phase 4.
 
 ### 11.5 Node catalog
 
@@ -462,16 +462,16 @@ New `DatabaseClient` methods, each with tests against a real PostgreSQL: `create
 
 | Phase | Endpoint                                            | What it needs                                                                                                                                                                                                                              |
 | ----- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| 3     | `POST /api/hooks/:webhookToken`                     | Mounted outside `requireAuth` with its own body parser: the raw body is needed to verify a signature, and the size limit differs. Answers `202`. Deduplicates on `trigger_deliveries`. Needs a place to store a hashed token per workflow. |
-| 3     | `POST /api/workflows/:id/webhook-token`             | Creates or rotates the token. The token is shown once.                                                                                                                                                                                     |
-| 3     | `PATCH /api/workflows/:id` with `active`            | A webhook or schedule trigger fires without a user present, so there must be a way to stop it that is not archiving. Not needed while every start is manual.                                                                               |
-| 3     | `GET /api/runs/:runId/logs`                         | A `step_logs` table written by the worker's `NodeLogger`; today log records only go to stdout.                                                                                                                                             |
-| 3     | `POST /api/runs/:runId/steps/:stepId/retry`         | A decision on reopening failed runs (see 11.4).                                                                                                                                                                                            |
-| 4     | `POST /api/workflows/:id/versions/:version/restore` | Copies a version into the draft and increments the revision.                                                                                                                                                                               |
-| 4     | A way to read the definition a test run executed    | A run of a published version names its version, which can be read. A test run references a `draft_snapshots` row that no route returns, and the draft may have changed since. The editor will want to show what a test run ran.            |
-| 4     | `GET /api/runs/:runId/events`                       | Server-Sent Events; only if polling is not enough.                                                                                                                                                                                         |
-| 5     | `/api/credentials` (list, create, update, delete)   | Encryption key handling; responses carry metadata only. Deleting a credential that a published version references needs a rule.                                                                                                            |
-| 5     | `POST /auth/password`, `GET /ready`, `GET /metrics` | Password change; readiness that checks the database; queue depth, lease expirations, and retry counts for a deployment.                                                                                                                    |
+| 4     | `POST /api/hooks/:webhookToken`                     | Mounted outside `requireAuth` with its own body parser: the raw body is needed to verify a signature, and the size limit differs. Answers `202`. Deduplicates on `trigger_deliveries`. Needs a place to store a hashed token per workflow. |
+| 4     | `POST /api/workflows/:id/webhook-token`             | Creates or rotates the token. The token is shown once.                                                                                                                                                                                     |
+| 4     | `PATCH /api/workflows/:id` with `active`            | A webhook or schedule trigger fires without a user present, so there must be a way to stop it that is not archiving. Not needed while every start is manual.                                                                               |
+| 4     | `GET /api/runs/:runId/logs`                         | A `step_logs` table written by the worker's `NodeLogger`; today log records only go to stdout.                                                                                                                                             |
+| 4     | `POST /api/runs/:runId/steps/:stepId/retry`         | A decision on reopening failed runs (see 11.4).                                                                                                                                                                                            |
+| 5     | `POST /api/workflows/:id/versions/:version/restore` | Copies a version into the draft and increments the revision.                                                                                                                                                                               |
+| 5     | A way to read the definition a test run executed    | A run of a published version names its version, which can be read. A test run references a `draft_snapshots` row that no route returns, and the draft may have changed since. The editor will want to show what a test run ran.            |
+| 5     | `GET /api/runs/:runId/events`                       | Server-Sent Events; only if polling is not enough.                                                                                                                                                                                         |
+| 6     | `/api/credentials` (list, create, update, delete)   | Encryption key handling; responses carry metadata only. Deleting a credential that a published version references needs a rule.                                                                                                            |
+| 6     | `POST /auth/password`, `GET /ready`, `GET /metrics` | Password change; readiness that checks the database; queue depth, lease expirations, and retry counts for a deployment.                                                                                                                    |
 
 Scheduling adds no CRUD: a schedule is the configuration of a `scheduleTrigger` node in a published version, switched on and off with `active`.
 
@@ -483,13 +483,13 @@ Proposed on 2026-11-29. The text above assumes the recommendation in each row.
 
 | #   | Decision                               | Recommendation                                                                                                                    | Alternative                                                                                                                                                                |
 | --- | -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A1  | Where the API phase goes               | Phase 2, directly after the engine. Actions and reliability, the editor, and scheduling become Phases 3 to 5.                     | After actions and reliability. The webhook trigger and the fault-injection tests would then have no public way to create or start a workflow.                              |
+| A1  | Where the API phase goes               | Phase 2, directly after the engine. Actions and reliability, the editor, and scheduling follow it (Phases 4 to 6 since row-level security became Phase 3 on 2026-12-04).                     | After actions and reliability. The webhook trigger and the fault-injection tests would then have no public way to create or start a workflow.                              |
 | A2  | What a test run of a draft executes    | A copy of the draft in a `draft_snapshots` table; a run references a version or a snapshot.                                       | (b) Store snapshots as unnumbered rows in `workflow_versions`: no worker change, but every version query must filter them out. (c) No draft runs: publish first, then run. |
 | A3  | Which workflows can be started by hand | A manual start requires a `manualTrigger`. A test run may stand in for any trigger kind.                                          | Any published workflow can be started by hand with a payload.                                                                                                              |
 | A4  | What a draft save accepts              | Shape only; structure is enforced at publish and test run. A stale revision is refused with `409`.                                | Refuse structurally invalid drafts (unfinished work cannot be saved), or last write wins without a revision.                                                               |
 | A5  | Removing workflows                     | Archive through `PATCH`; no hard delete.                                                                                          | `DELETE` that removes the workflow with its versions and run history, refused while a run is active.                                                                       |
-| A6  | Cancellation                           | Endpoint and worker support together in Phase 2.                                                                                  | Move both to Phase 3 and ship Phase 2 without a cancel route.                                                                                                              |
-| A7  | Rerun and retry step                   | Rerun in Phase 2, linked to the original run. Retry step in Phase 3 after its own design.                                         | Neither in Phase 2, or both.                                                                                                                                               |
+| A6  | Cancellation                           | Endpoint and worker support together in Phase 2.                                                                                  | Move both to Phase 4 and ship Phase 2 without a cancel route.                                                                                                              |
+| A7  | Rerun and retry step                   | Rerun in Phase 2, linked to the original run. Retry step in Phase 4 after its own design.                                         | Neither in Phase 2, or both.                                                                                                                                               |
 | A8  | Error format                           | `{ error, code, details? }` with `error` as a string; `404` for resources of other users; `422` for a structurally invalid draft. | A nested `{ error: { code, message } }`, which changes the existing auth responses and their tests.                                                                        |
 | A9  | Config schemas in the node catalog     | JSON Schema generated with `zod-to-json-schema` (a new dependency), documented as a hint.                                         | Hand-written field descriptions per node, or only kind and ports in Phase 2 and schemas with the editor.                                                                   |
 | A10 | Validate routes                        | Two: the saved draft, and a definition in the body.                                                                               | Only the saved draft; the editor saves before it validates.                                                                                                                |
@@ -497,16 +497,53 @@ Proposed on 2026-11-29. The text above assumes the recommendation in each row.
 
 ## 12. Security boundaries
 
-| Risk                       | Mitigation                                                                    |
-| -------------------------- | ----------------------------------------------------------------------------- |
-| SSRF from HTTP nodes       | Network egress restrictions, URL validation, deny internal/metadata endpoints |
-| Leaked secrets in run logs | Encrypted credentials, structured redaction                                   |
-| Unauthenticated webhooks   | Unguessable tokens, optional signatures and replay protection                 |
-| Unbounded execution        | Timeouts, concurrency and payload caps                                        |
-| Malicious expressions      | Restricted grammar, no `eval`                                                 |
-| Arbitrary code execution   | No Code node in v1                                                            |
+| Risk                                  | Mitigation                                                                                                   |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| SSRF from HTTP nodes                  | Network egress restrictions, URL validation, deny internal/metadata endpoints                                |
+| Leaked secrets in run logs            | Encrypted credentials, structured redaction                                                                  |
+| Unauthenticated webhooks              | Unguessable tokens, optional signatures and replay protection                                                |
+| Unbounded execution                   | Timeouts, concurrency and payload caps                                                                       |
+| Malicious expressions                 | Restricted grammar, no `eval`                                                                                |
+| Arbitrary code execution              | No Code node in v1                                                                                           |
+| The database reached without the API  | PostgreSQL on a private network only, a password per role, TLS when the database is not local (section 12.1) |
+| A compromised API or worker process   | Database roles of their own that cannot change the schema (Phase 2, step 8)                                  |
+| A query that forgets its owner filter | Row-level security (Phase 3)                                                                                 |
+| Password guessing at the login        | bcrypt, one answer for an unknown user and a wrong password, a limit on failed logins (Phase 2, step 8)     |
 
 For a public demo, do not allow anonymous users to send arbitrary outbound HTTP requests. Use mocked endpoints or a strict allowlist.
+
+### 12.1 Database access
+
+Reviewed on 2026-12-04, at the end of Phase 2 step 7. **Nothing in PostgreSQL restricts access to the routes of the API today.** What stands between a caller and the data is this:
+
+| Layer      | What it does                                                                                                                                                                                                 | What it does not do                                                                                                                              |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Network    | In `docker-compose.yml` the `postgres` service publishes no port. Only the `api`, `worker`, and `setup` containers reach it, and only `api` publishes one.                                                    | A PostgreSQL that runs on the host for development listens on `localhost:5432`; the password is then the only protection.                        |
+| Credential | One role with a password from `.env`, which is neither in git nor in the image.                                                                                                                              | The role is the one the `postgres` image creates: a superuser. The API, the worker, and the migrations share it. No connection uses TLS.         |
+| API        | The session check comes before anything else under `/api`. Every `DatabaseClient` method a route calls takes the owner's ID and filters on it. All values are bound parameters. Strict schemas, size limits. | The owner filter is application code. No grant and no policy backs it: PostgreSQL would run a query written without it.                          |
+| Login      | bcrypt (cost 12), the same answer and the same bcrypt work for an unknown user and a wrong password, a session token stored only as its SHA-256 hash, `httpOnly` and `SameSite=Lax` cookie.                         | Failed logins are not limited. The cookie is `Secure` only when `COOKIE_SECURE=true` or `NODE_ENV=production`; the compose file defaults to off. |
+
+Two paths to the data are not routes, by design: the worker (its queue methods `claimJob`, `beginAttempt`, `loadStepContext`, `completeStep`, and `failStep` take no owner) and the setup wizard (migrations, the admin user). Whoever holds a `DATABASE_URL` has everything.
+
+**Phase 2, step 8: access hardening.** Four changes, none of which alters a route's behavior except the login:
+
+- **Roles.** The role that owns the tables is used for migrations only. The API and the worker each connect with a role of their own that can read and write rows in the tables it needs and nothing else: no schema changes, no superuser rights. This is also what row-level security needs, because PostgreSQL does not apply policies to a superuser or to the owner of a table.
+- **TLS** for connections to a database that is not on the local or the compose network.
+- **A limit on failed logins.**
+- **`Secure` session cookies unless a local setup switches them off.**
+
+The scope is in [PHASE_2_PLAN.md, step 8](PHASE_2_PLAN.md#step-8--access-hardening); the points to decide before it is coded are in [PHASE_2_HANDOFF.md](PHASE_2_HANDOFF.md#step-8--access-hardening).
+
+**Phase 3: row-level security.** The owner check moves into PostgreSQL as a second line behind the filters in the queries, which stay (two independent checks, and the queries remain correct for a role that policies do not apply to).
+
+- **Which tables.** All that hold a user's data. `workflows`, `credentials`, and `sessions` carry `owner_id`. `workflow_drafts`, `workflow_versions`, `draft_snapshots`, `runs`, and `trigger_deliveries` belong to a workflow; `step_executions`, `step_attempts`, and `jobs` belong to a run. `users` holds the password hashes.
+- **How the API says who is asking.** Once per transaction, with a transaction-local setting (`set_config(…, true)`), so that a pooled connection never carries one request's user into the next. A policy compares a row's owner with that setting. A transaction that states no user sees no rows.
+- **Paths without a user.** The login reads `users` by username and the session check reads `sessions` by token hash before any user is known; the worker has none at all. Each gets a narrow rule of its own.
+- **A table cannot be forgotten.** A test reads the catalog and fails for a table without row-level security, so the tables of later phases (webhook tokens, step logs, credentials) get their policies when they are created.
+
+To decide in the plan of that phase, before any code: how a table without `owner_id` gets its policy (a lookup of the parent row in the policy, or an owner column copied onto each table, which costs a migration and buys a cheaper check); whether the worker's role is exempt (`BYPASSRLS`) or gets policies of its own; how login and session lookup work before a user is known; what the methods that are a single statement today do (they run on the pool without a transaction); and what the policies cost on the list queries, measured.
+
+What it will not do: protect against someone who holds the migration role's password, or the worker's if the worker is exempt. It turns "every query must remember the filter" into "a query that forgets it returns nothing".
 
 ## 13. Deployment on Render
 
@@ -518,6 +555,8 @@ flowchart TD
 ```
 
 Begin with one API and one worker. Scaling worker replicas later exercises the lease and concurrency model without redesigning the system.
+
+The API and the worker each connect to the managed PostgreSQL with their own database role, over TLS (section 12.1).
 
 For scheduled workflows, workers can discover due schedules and create runs transactionally, using unique schedule-occurrence keys to deduplicate scheduling.
 
@@ -540,20 +579,30 @@ The phases are the ones in [spec.md §14](spec.md#14-roadmap). An earlier versio
 - Run history, run detail, steps with attempts.
 - Node type catalog; one error format, ownership checks, limits, pagination.
 - Migration `004` and the database queries behind the routes (section 11.6).
+- Access hardening, added on 2026-12-04: database roles for the migrations, the API, and the worker; TLS to a database that is not local; a limit on failed logins; `Secure` cookies by default (section 12.1).
 
-### Phase 3 — Real actions and reliability
+### Phase 3 — Row-level security
+
+Added on 2026-12-04 (section 12.1). It comes before the phases that add tables.
+
+- Policies on every table that holds a user's data; the API's role is subject to them.
+- The user of a request stated once per transaction; the owner filters stay in the queries.
+- Narrow rules for the paths without a user: login, session lookup, the worker.
+- A test that fails for a table without a policy, and the complete suite run under the application roles.
+
+### Phase 4 — Real actions and reliability
 
 - HTTP Request, retries with backoff, delays, lease renewal, idempotency.
 - Webhook trigger with its receiver endpoint; persisted step logs.
 - Fault-injection tests for crash scenarios.
 
-### Phase 4 — Visual editor and debugging
+### Phase 5 — Visual editor and debugging
 
 - React Flow editor and node configuration, as a client of the Phase 2 API.
 - Publishing, validation feedback, and run history in the UI.
 - Step-level traces and error inspection.
 
-### Phase 5 — Scheduling and operations
+### Phase 6 — Scheduling and operations
 
 - Cron triggers and credentials, with the credential endpoints.
 - Metrics, readiness, graceful shutdown, deployment.
@@ -569,6 +618,7 @@ The phases are the ones in [spec.md §14](spec.md#14-roadmap). An earlier versio
 6. **ADR-006:** Restricted expressions instead of arbitrary JavaScript.
 7. **ADR-007:** No Merge or For Each nodes in v1.
 8. **ADR-008:** Modular monolith instead of microservices.
+9. **ADR-009:** Separate database roles, and row-level security behind owner-scoped queries.
 
 ## 16. Highest-priority engineering invariants
 

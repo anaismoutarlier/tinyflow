@@ -160,4 +160,5 @@ Last full run (2026-11-28, after `??` was added): `tsc -b` clean; 741 of 741 tes
 The roadmap was revised on 2026-11-29 ([spec.md §14](spec.md#14-roadmap)): the HTTP API is now a phase of its own.
 
 - **Phase 2, HTTP API:** workflow, draft, version, validation, and run endpoints (design and open decisions in [system-design.md §11](system-design.md#11-api-surface)).
-- **Phase 3, actions and reliability:** `httpRequest`, `delay` (needs `wait`), `webhookTrigger`, `RetryPolicy` with backoff, lease renewal for long-running nodes, persisted step logs.
+- **Phase 3, row-level security** (inserted on 2026-12-04): policies in PostgreSQL behind the ownership checks of the API ([system-design.md §12.1](system-design.md#121-database-access)).
+- **Phase 4, actions and reliability:** `httpRequest`, `delay` (needs `wait`), `webhookTrigger`, `RetryPolicy` with backoff, lease renewal for long-running nodes, persisted step logs.

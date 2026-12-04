@@ -1,10 +1,10 @@
 # Phase 2 — HTTP API: Implementation Plan
 
-**Status (2026-12-01): approved, in progress.** All decisions in [section 2](#2-decisions-needed-before-coding) (A1–A11, P1–P6, and the three cancellation readings) were approved as recommended on 2026-12-01. Progress per step is recorded in [section 3](#3-steps). The work is paused after step 2; what is known about steps 3 to 8 beyond this plan is in [PHASE_2_HANDOFF.md](PHASE_2_HANDOFF.md).
+**Status (2026-12-01): approved, in progress.** All decisions in [section 2](#2-decisions-needed-before-coding) (A1–A11, P1–P6, and the three cancellation readings) were approved as recommended on 2026-12-01. Progress per step is recorded in [section 3](#3-steps). Steps 1 to 7 are done. **On 2026-12-04 a step was added:** after a review of what protects the database ([system-design.md §12.1](system-design.md#121-database-access)), access hardening became step 8, and the proof and the documents moved from step 8 to step 9. What is known about the remaining steps beyond this plan is in [PHASE_2_HANDOFF.md](PHASE_2_HANDOFF.md).
 
 **Scope:** [spec.md §8](spec.md#http-api) (endpoint list) and [system-design.md §11](system-design.md#11-api-surface) (behavior, conventions, data model). This document adds what those two leave open: the order of work, what each step touches, how it is tested, and the choices that only became visible when reading the code.
 
-**Done when** ([spec.md §14](spec.md#14-roadmap)): with nothing but `curl` and a session cookie, a user can create a workflow, save and validate a draft, publish it, start it, and read what every step did. A draft with structural errors can be neither published nor run, and the response says why.
+**Done when** ([spec.md §14](spec.md#14-roadmap)): with nothing but `curl` and a session cookie, a user can create a workflow, save and validate a draft, publish it, start it, and read what every step did. A draft with structural errors can be neither published nor run, and the response says why. Since 2026-12-04 also: the API and the worker do this with database roles that cannot change the schema (step 8).
 
 ---
 
@@ -46,7 +46,7 @@ Listed in [system-design.md §11.8](system-design.md#118-open-decisions) with al
 | A4  | A draft save checks shape only; a stale revision is refused with `409`.                |
 | A5  | Archive through `PATCH`; no hard delete.                                               |
 | A6  | Cancellation endpoint and worker support together in Phase 2.                          |
-| A7  | Rerun in Phase 2; retry step in Phase 3.                                               |
+| A7  | Rerun in Phase 2; retry step in Phase 4.                                               |
 | A8  | Errors are `{ error, code, details? }`; `404` for other users' resources; `422` for a structurally invalid draft. |
 | A9  | Config schemas as JSON Schema via `zod-to-json-schema` (new dependency, changes `pnpm-lock.yaml`). |
 | A10 | Two validate routes: the saved draft, and a definition in the body.                    |
@@ -188,7 +188,7 @@ Every step is test-first: the failing tests are written before the code. Every s
 - `DatabaseClient`: `startRun` (published version), `createTestRun` (snapshot), `rerunRun`. Each is one transaction that checks ownership and archive state, optionally records the idempotency key, and inserts run, trigger step, and job. They share the insert with the existing `createRun`.
 - Routes: `POST /api/workflows/:id/runs`, `POST /api/workflows/:id/draft/runs`, `POST /api/runs/:runId/rerun`.
 - Payloads are checked with `findJsonProblem` at 256 KiB before anything is stored.
-- Tests: `NOT_PUBLISHED`, `TRIGGER_NOT_MANUAL`, `WORKFLOW_ARCHIVED`; a named version; an invalid draft cannot be test-run; the snapshot is unaffected by a later draft save; the same idempotency key twice, in sequence and concurrently, creates one run; a rerun links to the original and leaves it untouched; an oversized payload and a payload with a `__proto__` key are refused. One test per start route runs a real worker to the end, so "the API created something a worker can execute" is proven here and not only in step 8.
+- Tests: `NOT_PUBLISHED`, `TRIGGER_NOT_MANUAL`, `WORKFLOW_ARCHIVED`; a named version; an invalid draft cannot be test-run; the snapshot is unaffected by a later draft save; the same idempotency key twice, in sequence and concurrently, creates one run; a rerun links to the original and leaves it untouched; an oversized payload and a payload with a `__proto__` key are refused. One test per start route runs a real worker to the end, so "the API created something a worker can execute" is proven here and not only in the proof step (now step 9).
 
 **Done 2026-12-03.** 1,586 tests pass with a database (1,305 existing + 281 new: 44 schema, 6 engine, 87 database, 144 API); 1,151 pass and 435 are skipped without one. `pnpm typecheck` is clean. The twelve points this step needed a decision on were approved on 2026-12-03 as suggested; they are listed in [PHASE_2_HANDOFF.md §5](PHASE_2_HANDOFF.md#step-5--starting-runs), and the behavior is described in [system-design.md §11.4](system-design.md#114-runs). Where the result differs from the list above, and the choices the approved decisions did not settle:
 
@@ -233,7 +233,7 @@ Every step is test-first: the failing tests are written before the code. Every s
 - **`finishedAt` of a step is its `updated_at`** once the status is final, and `startedAt` the start of its first attempt (decision 5). A skipped step has a `finishedAt` and no `startedAt`. Steps that were created in one statement have the same `createdAt`; among them the order is by ID, which is stable and not meaningful.
 - **No index for the run list across workflows** (decision 8). Measured on 200,000 runs of two owners with 40 workflows each: the first page of an owner's runs took about 20 ms (the owner's runs are read and sorted), the first page of one workflow 0.2 ms (`idx_runs_workflow_created`). The limit is recorded in §11.4.
 - **No `Location` header on a start** (decision 9). The stale remark in `apps/api/src/__tests__/runStarts.test.ts` that the run route does not exist yet was reworded; no test changed.
-- **The definition a test run executed still cannot be read through a route.** Noted in §11.7 for Phase 4.
+- **The definition a test run executed still cannot be read through a route.** Noted in §11.7 for Phase 5.
 - **No new error code:** every refusal of the four routes is a `400`, `401`, or `404` that existed.
 - **Tests run real workers** for a successful run, a run with a skipped branch, a run that failed, and a step that was retried, and read the result through the routes. The test of the unpaged step list adds 300 step rows to a run directly.
 - **Test-first:** every new test file was run before its code existed. All 6 schema tests and all 101 database tests failed in that run. Of the 101 API tests, 4 passed already: the session check on each of the four routes, which answers before a route is reached.
@@ -267,10 +267,27 @@ Every step is test-first: the failing tests are written before the code. Every s
 - **Documents:** the state diagram of [system-design.md §7](system-design.md#run-state-machine) and the one in [spec.md §6](spec.md#run-and-step-state-machines) gained the arrow from `queued` to `canceled`; the success codes of §11.2 name the `202` of a cancel.
 - **Test-first:** the tests were run before the code existed. Schema: 4 of 119 failed. Database: all 39 new tests failed, and 1 of the 101 run tests. API: 29 of the 32 new tests failed, and 2 of the 101 run tests; the 3 that passed are answered before the route is reached (no session, a content type that is not JSON, `GET` on the path).
 
-### Step 8 — Proof and documentation
+### Step 8 — Access hardening
 
-- The acceptance walk-through from the roadmap, run for real: API and worker processes started against the throwaway database, then `curl` only: log in, create, save, validate, publish, start, read the steps; then an invalid draft refused by publish and by test run. The commands and their output go into the checkpoint.
-- `docs/PHASE_2_CHECKPOINT.md` (what the code does, guarantees and non-guarantees, test counts), `docs/PHASE_2_HANDOFF.md` (what to review, every judgment call, starting points for Phase 3).
+Added on 2026-12-04. Not started; the points it needs a decision on are in [PHASE_2_HANDOFF.md](PHASE_2_HANDOFF.md#step-8--access-hardening), each with a suggestion, and none is approved yet.
+
+**Why here:** the review in [system-design.md §12.1](system-design.md#121-database-access) found that the API, the worker, and the migrations share one database role, and that this role is a superuser. Placed before the proof, the walk-through of step 9 and the Phase 2 review cover the hardened setup. The roles are also what Phase 3 (row-level security) builds on: PostgreSQL applies no policy to a superuser or to the owner of a table.
+
+- **Database roles.** The role that owns the tables runs the migrations and nothing else. The API and the worker each connect with a role of their own: rows in the tables it needs can be read and written, the schema cannot be changed, and it is no superuser. Expected to touch a migration `005` for the roles and their grants, the setup wizard, `docker-compose.yml`, `.env.example`, and the two `main.ts` entry points.
+- **TLS** for a connection to a database that is not on the local or the compose network, for the API, the worker, and the CLI alike.
+- **A limit on failed logins** at `POST /auth/login`, answered with `429` and a new error code.
+- **`Secure` session cookies by default,** with an explicit opt-out for `http://localhost`.
+- Tests: with the API's role and with the worker's, `CREATE TABLE`, `ALTER TABLE`, and `DROP TABLE` are refused, and the worker's role cannot read `users` or `sessions`; the existing API and worker suites pass when their pools connect with those roles, which shows the grants are enough; the login limit (reached, answered, lifted, and not reachable for someone else's benefit); the cookie flag with and without the opt-out.
+- Documents: `README.md` (setup, environment), `.env.example`, and [system-design.md §12.1](system-design.md#121-database-access), which then describes what exists.
+
+`docker-compose.yml` changes in this step. The stack that is running is still not touched; what the change means for an existing installation goes into the reviewer action of the handoff.
+
+### Step 9 — Proof and documentation
+
+Step 8 until 2026-12-04, when access hardening was put before it.
+
+- The acceptance walk-through from the roadmap, run for real: API and worker processes started against the throwaway database, each with its own role from step 8, then `curl` only: log in, create, save, validate, publish, start, read the steps; then an invalid draft refused by publish and by test run; then a cancel (decided on 2026-12-04). The commands and their output go into the checkpoint.
+- `docs/PHASE_2_CHECKPOINT.md` (what the code does, guarantees and non-guarantees, test counts), `docs/PHASE_2_HANDOFF.md` (what to review, every judgment call, starting points for Phase 3, which is row-level security since 2026-12-04).
 - Updates to existing documents: the status note and decision table in `system-design.md` §11, the "no API" statements in `PHASE_1_CHECKPOINT.md` are left as history, `README.md` gains the API walk-through, `architecture-diagram.md` if a connection changed.
 - Then the Phase 2 review.
 
@@ -279,5 +296,7 @@ Every step is test-first: the failing tests are written before the code. Every s
 ## 4. Not in this phase
 
 As in [§11.7](system-design.md#117-endpoints-of-later-phases): the webhook receiver and tokens, `active`, run logs, retry step, version restore, Server-Sent Events, credentials, password change, `/ready`, `/metrics`. Also no change to node behavior, the retry policy, or lease handling.
+
+Row-level security is not in this phase either. It is Phase 3 of the roadmap ([spec.md §14](spec.md#14-roadmap), [system-design.md §12.1](system-design.md#121-database-access)); step 8 only prepares it with the roles.
 
 Rebuilding the Docker stack is not part of the steps. It is listed in the handoff as a reviewer action, together with the Phase 1 verification that is still open.

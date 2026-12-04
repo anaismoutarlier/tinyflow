@@ -262,16 +262,16 @@ Every route under `/api` requires a session, except the webhook receiver. A user
 
 | Phase | Endpoint                                                                                                     | Purpose                                                                                                                              |
 | ----- | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
-| 3     | `POST /api/hooks/:webhookToken`                                                                              | Webhook receiver. No session: the unguessable token is the credential. Optional signature check, size limit, delivery deduplication. |
-| 3     | `POST /api/workflows/:id/webhook-token`                                                                      | Create or rotate the webhook token of a workflow.                                                                                    |
-| 3     | `PATCH /api/workflows/:id` with `active`                                                                     | Switch the workflow's webhook or schedule trigger off and on again without archiving the workflow.                                   |
-| 3     | `GET /api/runs/:runId/logs`                                                                                  | Log records written by the steps of a run, once they are persisted.                                                                  |
-| 3     | `POST /api/runs/:runId/steps/:stepId/retry`                                                                  | "Retry step": continue a failed run from the failed step. Needs its own design first (see system design).                            |
-| 4     | `POST /api/workflows/:id/versions/:version/restore`                                                          | Copy a published version back into the draft.                                                                                        |
-| 4     | `GET /api/runs/:runId/events`                                                                                | Server-Sent Events for run progress. Only if polling turns out to be too slow for the inspector.                                     |
-| 5     | `GET /api/credentials`, `POST /api/credentials`, `PATCH /api/credentials/:id`, `DELETE /api/credentials/:id` | Credential management. Responses never contain a secret value.                                                                       |
-| 5     | `POST /auth/password`                                                                                        | Change the admin password.                                                                                                           |
-| 5     | `GET /ready`, `GET /metrics`                                                                                 | Readiness (database reachable) and operational metrics for a deployment.                                                             |
+| 4     | `POST /api/hooks/:webhookToken`                                                                              | Webhook receiver. No session: the unguessable token is the credential. Optional signature check, size limit, delivery deduplication. |
+| 4     | `POST /api/workflows/:id/webhook-token`                                                                      | Create or rotate the webhook token of a workflow.                                                                                    |
+| 4     | `PATCH /api/workflows/:id` with `active`                                                                     | Switch the workflow's webhook or schedule trigger off and on again without archiving the workflow.                                   |
+| 4     | `GET /api/runs/:runId/logs`                                                                                  | Log records written by the steps of a run, once they are persisted.                                                                  |
+| 4     | `POST /api/runs/:runId/steps/:stepId/retry`                                                                  | "Retry step": continue a failed run from the failed step. Needs its own design first (see system design).                            |
+| 5     | `POST /api/workflows/:id/versions/:version/restore`                                                          | Copy a published version back into the draft.                                                                                        |
+| 5     | `GET /api/runs/:runId/events`                                                                                | Server-Sent Events for run progress. Only if polling turns out to be too slow for the inspector.                                     |
+| 6     | `GET /api/credentials`, `POST /api/credentials`, `PATCH /api/credentials/:id`, `DELETE /api/credentials/:id` | Credential management. Responses never contain a secret value.                                                                       |
+| 6     | `POST /auth/password`                                                                                        | Change the admin password.                                                                                                           |
+| 6     | `GET /ready`, `GET /metrics`                                                                                 | Readiness (database reachable) and operational metrics for a deployment.                                                             |
 
 Webhook URLs use unguessable tokens and optionally signed payload verification; protect against replay.
 
@@ -338,6 +338,9 @@ For durable dispatch, claim rows with `FOR UPDATE SKIP LOCKED` or equivalent, in
 - Validate webhooks; rate-limit triggers; cap workflow runs and concurrency.
 - Sanitize HTML/Markdown displayed in run inspector.
 - Separate application-user authorization from the permissions of external workflow credentials.
+- Database access: PostgreSQL is not reachable from outside the deployment's private network. The API, the worker, and the migrations connect with roles of their own; only the migration role may change the schema. Connections to a database that is not local use TLS.
+- Row-level security: PostgreSQL itself returns and changes only the rows of the user a request was made for, so a query that forgets its owner filter leaks nothing. The owner filters in the queries stay. Details in [system-design.md §12.1](system-design.md#121-database-access).
+- Limit failed logins; send the session cookie only over HTTPS unless a local setup opts out.
 - For a public demo, use a restricted sandbox with mocked HTTP endpoints or an allowlisted domain; don't expose arbitrary outbound HTTP execution anonymously.
 
 ## 12. Observability and operational behavior
@@ -373,19 +376,29 @@ Track run throughput, queue depth, lease expirations, retry counts, node latency
 - Run inspection: run history, run detail, steps with their attempts; cancellation, including the worker changes that make it take effect.
 - Node type catalog.
 - Across all routes: ownership checks, one error format, payload limits, pagination.
-- Done: with nothing but `curl` and a session cookie, a user can create a workflow, save and validate a draft, publish it, start it, and read what every step did. A draft with structural errors can be neither published nor run, and the response says why.
+- Access hardening (added 2026-12-04): database roles of their own for the migrations, the API, and the worker; TLS to a database that is not local; a limit on failed logins; Secure session cookies by default.
+- Done: with nothing but `curl` and a session cookie, a user can create a workflow, save and validate a draft, publish it, start it, and read what every step did. A draft with structural errors can be neither published nor run, and the response says why. The API and the worker do this with database roles that cannot change the schema.
 
-### Phase 3 — Actions and reliability (2 weekends)
+### Phase 3 — Row-level security (1 weekend)
+
+Added on 2026-12-04, after a review of what protects the database. It comes before the phases that add tables (webhook tokens, step logs, credentials), so that those are written with policies from the start.
+
+- Policies on every table that holds a user's data, so that the API's database role reads and changes only the rows of the user the request was made for. The API states that user once per transaction; the queries keep their owner filters.
+- The paths that run without a user get their own narrow rules: login and session lookup in the API, and the worker.
+- A test that fails when a table has no policy, so a table added later cannot be forgotten.
+- Done: a query sent with the API's role and without an owner filter returns only the current user's rows, and none when no user is stated. The complete test suite passes with the policies switched on.
+
+### Phase 4 — Actions and reliability (2 weekends)
 
 - HTTP node, retries with backoff, delay, lease renewal, webhook trigger with its receiver endpoint, idempotency, persisted step logs.
 - Done: simulated transient failures recover; duplicates are controlled/documented.
 
-### Phase 4 — Visual product (1–2 weekends)
+### Phase 5 — Visual product (1–2 weekends)
 
 - React Flow editor, node palette, config inspector, validation feedback, run history/step trace. The editor is a client of the Phase 2 API and adds no workflow logic of its own.
 - Done: create, publish, run, and debug a workflow without editing JSON.
 
-### Phase 5 — Scheduling and polish (1–2 weekends)
+### Phase 6 — Scheduling and polish (1–2 weekends)
 
 - Schedule trigger, timezone handling, credential management with its endpoints, public demo restrictions, CI, documentation, screenshots.
 - Done: deployed example workflows run reliably with restart recovery.
@@ -398,6 +411,7 @@ Track run throughput, queue depth, lease expirations, retry counts, node latency
 
 - Visual editor supports at least the six foundational nodes and can publish valid acyclic workflows.
 - A workflow can be created, edited, validated, published, started, and inspected through the HTTP API alone.
+- The database enforces ownership as well: with the API's database role, a query without an owner filter still returns only the current user's rows.
 - Each run is tied to a specific immutable workflow definition: a published version, or for a test run a snapshot of the draft taken when the run started.
 - Retry and delay survive process restarts.
 - Every attempt appears in a sanitized execution trace.

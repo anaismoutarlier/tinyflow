@@ -89,16 +89,16 @@ Everything that was decided during implementation without being covered by D1–
 
 The full list is in the checkpoint under [Non-guarantees](PHASE_1_CHECKPOINT.md#non-guarantees). In short: at-least-once side effects, no lease renewal, fixed retry policy (3 attempts, 5 s), no joins, no `wait`, log records only on stdout, and no HTTP API for workflows or runs.
 
-## Starting points for Phases 2 and 3
+## Starting points for Phases 2 and 4
 
-The roadmap was revised on 2026-11-29: the HTTP API is now Phase 2, and actions and reliability moved to Phase 3 ([spec.md §14](spec.md#14-roadmap)).
+The roadmap was revised on 2026-11-29: the HTTP API is now Phase 2, and actions and reliability moved to Phase 3 ([spec.md §14](spec.md#14-roadmap)). It was revised again on 2026-12-04: row-level security is now Phase 3, and actions and reliability moved to Phase 4.
 
 | Phase | Item                            | Where it plugs in                                                                                                                                                                                                         |
 | ----- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 2     | Workflow and run REST endpoints | `apps/api/src/main.ts` (stubs today). Publishing must call `validateWorkflow` with the node registry; triggering a run calls `DatabaseClient.createRun`. Design: [system-design.md §11](system-design.md#11-api-surface). |
-| 3     | `httpRequest` node              | New file in `packages/nodes/src`. Use `context.idempotencyKey` and `context.signal`. Decide the SSRF rules from `spec.md` first.                                                                                          |
-| 3     | Retries with backoff            | `RetryPolicySchema` exists but is not read. The worker's `maxAttempts` / `retryDelayMs` are the two places to replace.                                                                                                    |
-| 3     | `delay` node                    | Needs the `wait` result, which the worker currently fails with `WAIT_UNSUPPORTED` (`toOutcome` in `worker.ts`).                                                                                                           |
-| 3     | Lease renewal                   | `runNode` in `worker.ts` holds the lease deadline; a heartbeat would extend it there.                                                                                                                                     |
-| 3     | Persisted step logs             | `createNodeLogger` in `apps/worker/src/logger.ts` is the only sink; `NodeLogger` is the interface to implement.                                                                                                           |
-| 3     | `webhookTrigger`                | The `trigger_deliveries` table from migration 001 is unused so far.                                                                                                                                                       |
+| 4     | `httpRequest` node              | New file in `packages/nodes/src`. Use `context.idempotencyKey` and `context.signal`. Decide the SSRF rules from `spec.md` first.                                                                                          |
+| 4     | Retries with backoff            | `RetryPolicySchema` exists but is not read. The worker's `maxAttempts` / `retryDelayMs` are the two places to replace.                                                                                                    |
+| 4     | `delay` node                    | Needs the `wait` result, which the worker currently fails with `WAIT_UNSUPPORTED` (`toOutcome` in `worker.ts`).                                                                                                           |
+| 4     | Lease renewal                   | `runNode` in `worker.ts` holds the lease deadline; a heartbeat would extend it there.                                                                                                                                     |
+| 4     | Persisted step logs             | `createNodeLogger` in `apps/worker/src/logger.ts` is the only sink; `NodeLogger` is the interface to implement.                                                                                                           |
+| 4     | `webhookTrigger`                | The `trigger_deliveries` table from migration 001 is unused so far.                                                                                                                                                       |

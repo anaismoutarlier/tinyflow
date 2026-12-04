@@ -118,4 +118,5 @@ Behavior details: [PHASE_1_NODE_HARDENING.md §2.3](PHASE_1_NODE_HARDENING.md#23
 - [ ] Docker verification (above)
 - [x] Untrack the four committed `*.tsbuildinfo` files (removed from the index; takes effect with the next commit)
 - [ ] Phase 2 (HTTP API): workflow, draft, version, validation, and run endpoints; today four stubs. Design and open decisions A1–A11: [system-design.md §11](system-design.md#11-api-surface)
-- [ ] Phase 3 (actions and reliability): `httpRequest`, `delay`, `webhookTrigger`, `RetryPolicy` with backoff, lease renewal, persisted step logs
+- [ ] Phase 3 (row-level security, inserted on 2026-12-04): [system-design.md §12.1](system-design.md#121-database-access)
+- [ ] Phase 4 (actions and reliability): `httpRequest`, `delay`, `webhookTrigger`, `RetryPolicy` with backoff, lease renewal, persisted step logs
