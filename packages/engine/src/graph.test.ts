@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { z } from 'zod';
 import { collectReferences } from '@tinyflow/expressions';
 import { NodeDefinition, NodeKind, WorkflowDefinition, WorkflowNode, WorkflowEdge } from '@tinyflow/schemas';
-import { GraphValidator, validateWorkflow } from './graph.js';
+import { GraphValidator, findTriggerNodes, validateWorkflow } from './graph.js';
 import { NodeRegistry } from './registry.js';
 
 describe('GraphValidator', () => {
@@ -615,5 +615,35 @@ describe('GraphValidator with a node registry', () => {
 
     expect(validateWorkflow(definition).valid).toBe(true);
     expect(validateWorkflow(definition, registry).valid).toBe(false);
+  });
+});
+
+describe('findTriggerNodes', () => {
+  const node = (id: string, kind: any): WorkflowNode => ({ id, kind, config: {}, position: { x: 0, y: 0 } });
+  const definitionOf = (nodes: WorkflowNode[]): WorkflowDefinition => ({ schemaVersion: 1, id: 'wf-1', version: 1, nodes, edges: [] });
+
+  it.each(['manualTrigger', 'webhookTrigger', 'scheduleTrigger'])('should find a %s node', (kind) => {
+    const definition = definitionOf([node('log', 'log'), node('start', kind), node('end', 'end')]);
+
+    expect(findTriggerNodes(definition)).toEqual([node('start', kind)]);
+  });
+
+  it('should find nothing in a definition without a trigger', () => {
+    expect(findTriggerNodes(definitionOf([node('log', 'log'), node('end', 'end')]))).toEqual([]);
+    expect(findTriggerNodes(definitionOf([]))).toEqual([]);
+  });
+
+  it('should find every trigger, in the order of the definition', () => {
+    const definition = definitionOf([node('b', 'webhookTrigger'), node('log', 'log'), node('a', 'manualTrigger')]);
+
+    expect(findTriggerNodes(definition).map((trigger) => trigger.id)).toEqual(['b', 'a']);
+  });
+
+  it('should agree with the validator about what a trigger is', () => {
+    const validator = new GraphValidator();
+    const codes = (nodes: WorkflowNode[]) => validator.validate(definitionOf(nodes)).errors.map((error) => error.code);
+
+    expect(codes([node('end', 'end')])).toContain('NO_TRIGGER');
+    expect(codes([node('a', 'manualTrigger'), node('b', 'scheduleTrigger')])).toContain('MULTIPLE_TRIGGERS');
   });
 });

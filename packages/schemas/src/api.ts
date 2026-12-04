@@ -15,10 +15,13 @@ export const ApiErrorCodeSchema = z.enum([
 	"INVALID_CREDENTIALS", // 401: login refused
 	"NOT_FOUND", // 404: unknown route or resource, or a resource of another user
 	"DRAFT_CONFLICT", // 409: the draft was saved by someone else since the revision the request names
-	"WORKFLOW_ARCHIVED", // 409: the workflow is archived and takes no saves or publishes
-	"PAYLOAD_TOO_LARGE", // 413
+	"WORKFLOW_ARCHIVED", // 409: the workflow is archived and takes no saves, publishes, or runs
+	"NOT_PUBLISHED", // 409: the workflow has no published version to run
+	"TRIGGER_NOT_MANUAL", // 409: the version does not start with a manual trigger, so it cannot be started by hand
+	"RUN_NOT_FINISHED", // 409: the run is still in progress and cannot be rerun yet
+	"PAYLOAD_TOO_LARGE", // 413: the request body, or the trigger payload in it
 	"UNSUPPORTED_MEDIA_TYPE", // 415: a body that is not application/json
-	"WORKFLOW_INVALID", // 422: the draft has structural errors and cannot be published
+	"WORKFLOW_INVALID", // 422: the draft has structural errors and cannot be published or run
 	"INTERNAL_ERROR", // 500
 ]);
 
@@ -177,6 +180,42 @@ export type VersionListResponse = z.infer<typeof VersionListResponseSchema>;
 export const VersionResponseSchema = VersionSummarySchema.extend({ definition: WorkflowDefinitionSchema });
 
 export type VersionResponse = z.infer<typeof VersionResponseSchema>;
+
+// --- Starting runs ---
+
+// `payload` is what the trigger node receives: any JSON value, and `null` or
+// no payload at all for none. It is typed as unknown on purpose. Parsed as a
+// record it would lose a `__proto__` key without a word; the route checks it
+// as it was sent and refuses such a key.
+
+// Runs a published version: the latest one, or the one named.
+export const StartRunRequestSchema = z.object({ payload: z.unknown(), version: VersionNumberSchema.optional() }).strict();
+
+export type StartRunRequest = z.infer<typeof StartRunRequestSchema>;
+
+// Runs the saved draft. With a `revision`, only if the draft is still at it, as for a publish.
+export const StartTestRunRequestSchema = z.object({ payload: z.unknown(), revision: DraftRevisionSchema.optional() }).strict();
+
+export type StartTestRunRequest = z.infer<typeof StartTestRunRequestSchema>;
+
+// `same` repeats the run on what it executed: its version, or for a test run
+// its snapshot of the draft. `latest` runs the latest published version.
+export const RerunRequestSchema = z.object({ version: z.enum(["same", "latest"]).default("same") }).strict();
+
+export type RerunRequest = z.infer<typeof RerunRequestSchema>;
+
+// The `Idempotency-Key` header of a start. The column that holds it is VARCHAR(255).
+export const IdempotencyKeySchema = z.string().min(1, "Key must not be empty").max(255, "Key must be at most 255 characters");
+
+// What a start answers. A new run is `queued`. A start that repeats an
+// `Idempotency-Key` gets the run the key started, in the status it has by now.
+export const RunStartResponseSchema = z.object({
+	runId: z.string().uuid(),
+	status: RunStatusSchema,
+	mode: RunModeSchema,
+});
+
+export type RunStartResponse = z.infer<typeof RunStartResponseSchema>;
 
 // --- Workflow validation ---
 

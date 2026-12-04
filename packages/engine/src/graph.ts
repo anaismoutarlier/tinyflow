@@ -62,11 +62,7 @@ export class GraphValidator {
     }
 
     // Check exactly one trigger
-    const triggers: WorkflowNode[] = definition.nodes.filter((n: WorkflowNode) =>
-      n.kind === 'manualTrigger' ||
-      n.kind === 'webhookTrigger' ||
-      n.kind === 'scheduleTrigger'
-    );
+    const triggers = findTriggerNodes(definition);
 
     if (triggers.length === 0) {
       errors.push({ code: 'NO_TRIGGER', message: 'Workflow must have exactly one trigger node' });
@@ -285,11 +281,7 @@ export class GraphValidator {
     }
 
     // Find trigger
-    const trigger = definition.nodes.find((n: WorkflowNode) =>
-      n.kind === 'manualTrigger' ||
-      n.kind === 'webhookTrigger' ||
-      n.kind === 'scheduleTrigger'
-    );
+    const trigger = findTriggerNodes(definition)[0];
 
     if (!trigger) return [];
 
@@ -406,6 +398,16 @@ export class GraphValidator {
 
 function describePorts(ports: string[]): string {
   return ports.length > 0 ? `available: ${ports.join(', ')}` : 'it has none';
+}
+
+const TRIGGER_KINDS: ReadonlySet<string> = new Set(['manualTrigger', 'webhookTrigger', 'scheduleTrigger']);
+
+/**
+ * The trigger nodes of a definition, in the order they appear in it. A valid
+ * workflow has exactly one, and a run starts there.
+ */
+export function findTriggerNodes(definition: WorkflowDefinition): WorkflowNode[] {
+  return definition.nodes.filter((n: WorkflowNode) => TRIGGER_KINDS.has(n.kind));
 }
 
 export function validateWorkflow(definition: WorkflowDefinition, registry?: NodeRegistry): { valid: boolean; errors: ValidationError[] } {

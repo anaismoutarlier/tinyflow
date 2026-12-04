@@ -187,6 +187,88 @@ export interface VersionRecord extends VersionListEntry {
 	definition: unknown;
 }
 
+/** A run as a start reports it. */
+export interface StartedRun {
+	id: string;
+	/** `queued` for a run that was just created. A repeated key reports the status its run has by now. */
+	status: Run["status"];
+	/** `test` for a run of a draft snapshot. */
+	mode: "published" | "test";
+}
+
+/** What each of the three starts can answer. */
+type StartOutcome =
+	| { status: "started"; run: StartedRun }
+	/** The idempotency key was used before, by the start that created this run. Nothing was written. */
+	| { status: "repeated"; run: StartedRun }
+	/** No such workflow (for a rerun: no such run), or it belongs to someone else. */
+	| { status: "not_found" }
+	| { status: "archived" };
+
+export interface StartRunParams {
+	/** The number of the version to run. Omit for the latest. */
+	version?: number;
+	/** What the trigger node receives. Omit for none: stored as SQL NULL. */
+	payload?: unknown;
+	/** At most one run is started per key and workflow. */
+	idempotencyKey?: string;
+	/**
+	 * Names the node the run starts at. It is handed the stored definition of
+	 * the version. null refuses the start; a throw starts nothing and is passed
+	 * on. Called inside the transaction, with the workflow locked: it must not
+	 * wait for anything.
+	 */
+	findTrigger: (definition: unknown) => string | null;
+}
+
+export type StartRunResult =
+	| StartOutcome
+	/** The workflow has no version at all. */
+	| { status: "not_published" }
+	/** The workflow has versions, but not the one that was named. */
+	| { status: "version_not_found" }
+	/** `findTrigger` returned null. */
+	| { status: "trigger_refused" };
+
+export interface CreateTestRunParams<TProblem> {
+	/** Run the draft only if it is at this revision. Omit to run the draft as it is. */
+	revision?: number;
+	/** What the trigger node receives. Omit for none: stored as SQL NULL. */
+	payload?: unknown;
+	/** At most one run is started per key and workflow. */
+	idempotencyKey?: string;
+	/** Decides whether the draft may be run, as for a publish: see `PublishDraftParams.validate`. */
+	validate: (definition: unknown) => TProblem[];
+	/** Names the node the run starts at. Called after `validate` found nothing, with the same definition and under the same rules. */
+	findTrigger: (definition: unknown) => string;
+}
+
+export type CreateTestRunResult<TProblem> =
+	| StartOutcome
+	/** A revision was given and the draft is not at it. */
+	| { status: "conflict"; currentRevision: number }
+	/** What the validator found. */
+	| { status: "invalid"; errors: TProblem[] };
+
+export interface RerunRunParams {
+	/** `same`: what the run executed, its version or its draft snapshot. `latest`: the latest published version. */
+	version: "same" | "latest";
+	/** At most one run is started per key and workflow. */
+	idempotencyKey?: string;
+	/** Names the node the run starts at. It is handed the stored definition the new run will execute. */
+	findTrigger: (definition: unknown) => string;
+}
+
+export type RerunRunResult =
+	| StartOutcome
+	/** The run is queued, running, or waiting. */
+	| { status: "not_finished" }
+	/** `latest` was asked for and the workflow has no version. */
+	| { status: "not_published" };
+
+/** The `source` of the rows in trigger_deliveries that hold the idempotency keys of the API's starts. */
+const API_DELIVERY_SOURCE = "api";
+
 /** The columns of a WorkflowRecord, for a query that has the workflow as `w` and its draft as `d`. */
 const WORKFLOW_RECORD_COLUMNS = `
 	w.id, w.name, w.created_at, COALESCE(w.updated_at, w.created_at) AS updated_at, w.archived_at,
@@ -270,33 +352,18 @@ export class DatabaseClient {
 	 */
 	async createRun(params: CreateRunParams): Promise<{ runId: string; stepExecutionId: string }> {
 		return this.transaction(async (client) => {
-			const payload = toJson(params.triggerPayload);
-
 			// The run's workflow is read from the version, so the two cannot disagree.
-			const run = await client.query<{ id: string }>(
-				`
-				INSERT INTO runs (workflow_id, workflow_version_id, trigger_payload_json, status)
-				SELECT v.workflow_id, v.id, $2::jsonb, 'queued'
-				FROM workflow_versions v
-				WHERE v.id = $1
-				RETURNING id
-				`,
-				[params.workflowVersionId, payload],
-			);
-			if (run.rows.length === 0) {
+			const version = await client.query<{ workflow_id: string }>("SELECT workflow_id FROM workflow_versions WHERE id = $1", [params.workflowVersionId]);
+			if (version.rows.length === 0) {
 				throw new Error(`Workflow version ${params.workflowVersionId} not found`);
 			}
-			const runId = run.rows[0].id;
 
-			const step = await client.query<{ id: string }>(
-				"INSERT INTO step_executions (run_id, node_id, status, input_json) VALUES ($1, $2, 'pending', $3::jsonb) RETURNING id",
-				[runId, params.triggerNodeId, payload],
-			);
-			const stepExecutionId = step.rows[0].id;
-
-			await client.query("INSERT INTO jobs (step_execution_id) VALUES ($1)", [stepExecutionId]);
-
-			return { runId, stepExecutionId };
+			return this.insertRun(client, {
+				workflowId: version.rows[0].workflow_id,
+				workflowVersionId: params.workflowVersionId,
+				triggerNodeId: params.triggerNodeId,
+				payload: params.triggerPayload,
+			});
 		});
 	}
 
@@ -872,8 +939,305 @@ export class DatabaseClient {
 		return row ? { version: row.version, publishedAt: row.published_at, definition: row.definition_json } : null;
 	}
 
+	// --- Starting runs ---
+	//
+	// The three starts of the API: a published version, the draft, and a run
+	// again. Each is one transaction and makes its checks in a fixed order;
+	// nothing is written unless a run is started, and the result says why not.
+	//
+	// All three hold the workflow row shared until they commit. An archive, a
+	// restore, or a publish in progress is therefore waited for, and none of
+	// them gets in between the checks and the run. Starts and draft saves take
+	// the same lock and do not wait for each other.
+	//
+	// An idempotency key belongs to the workflow, whichever of the three starts
+	// used it. A key that already started a run gets that run back, before the
+	// state of the workflow is looked at: the caller is asking again about a
+	// start that went through. A start that is refused does not keep its key.
+
+	/**
+	 * Starts a run of a published version: the one named, or the latest.
+	 * Checks, in order: the workflow is not archived, it has a version, it has
+	 * the version that is named, `findTrigger` names a node.
+	 */
+	async startRun(ownerId: string, workflowId: string, params: StartRunParams): Promise<StartRunResult> {
+		return this.transaction(async (client) => {
+			const workflow = await client.query<{ archived_at: Date | null }>("SELECT archived_at FROM workflows WHERE id = $2 AND owner_id = $1 FOR SHARE", [
+				ownerId,
+				workflowId,
+			]);
+			if (workflow.rows.length === 0) return { status: "not_found" };
+
+			const repeated = await this.findRunOfKey(client, workflowId, params.idempotencyKey);
+			if (repeated) return { status: "repeated", run: repeated };
+
+			if (workflow.rows[0].archived_at !== null) return { status: "archived" };
+
+			const version = await client.query<{ id: string; definition_json: unknown }>(
+				`
+				SELECT id, definition_json
+				FROM workflow_versions
+				WHERE workflow_id = $1 AND ($2::integer IS NULL OR version = $2::integer)
+				ORDER BY version DESC
+				LIMIT 1
+				`,
+				[workflowId, params.version ?? null],
+			);
+			if (version.rows.length === 0) {
+				if (params.version === undefined) return { status: "not_published" };
+				const any = await client.query("SELECT 1 FROM workflow_versions WHERE workflow_id = $1 LIMIT 1", [workflowId]);
+				return { status: any.rows.length === 0 ? "not_published" : "version_not_found" };
+			}
+
+			const triggerNodeId = params.findTrigger(version.rows[0].definition_json);
+			if (triggerNodeId === null) return { status: "trigger_refused" };
+
+			const key = await this.claimKey(client, workflowId, params.idempotencyKey);
+			if ("taken" in key) return { status: "repeated", run: key.taken };
+
+			const { runId } = await this.insertRun(client, {
+				workflowId,
+				workflowVersionId: version.rows[0].id,
+				triggerNodeId,
+				payload: params.payload,
+				deliveryId: key.deliveryId,
+			});
+			return { status: "started", run: { id: runId, status: "queued", mode: "published" } };
+		});
+	}
+
+	/**
+	 * Starts a test run: copies the draft into a snapshot and runs that copy,
+	 * so the run is not affected by what is saved afterwards. Checks, in order:
+	 * the workflow is not archived, the draft is at the revision the caller
+	 * names (if it names one), the validator finds nothing wrong with it.
+	 *
+	 * The draft row is held shared from the moment it is read. A save in
+	 * progress is waited for, and a save cannot change the draft between its
+	 * validation and its copy. Test runs do not wait for each other.
+	 */
+	async createTestRun<TProblem>(ownerId: string, workflowId: string, params: CreateTestRunParams<TProblem>): Promise<CreateTestRunResult<TProblem>> {
+		return this.transaction(async (client) => {
+			const workflow = await client.query<{ archived_at: Date | null }>("SELECT archived_at FROM workflows WHERE id = $2 AND owner_id = $1 FOR SHARE", [
+				ownerId,
+				workflowId,
+			]);
+			if (workflow.rows.length === 0) return { status: "not_found" };
+
+			const repeated = await this.findRunOfKey(client, workflowId, params.idempotencyKey);
+			if (repeated) return { status: "repeated", run: repeated };
+
+			if (workflow.rows[0].archived_at !== null) return { status: "archived" };
+
+			const draft = await client.query<{ definition_json: unknown; revision: number }>(
+				"SELECT definition_json, revision FROM workflow_drafts WHERE workflow_id = $1 FOR SHARE",
+				[workflowId],
+			);
+			if (draft.rows.length === 0) {
+				throw new Error(`Workflow ${workflowId} has no draft`);
+			}
+			const { definition_json: definition, revision } = draft.rows[0];
+			if (params.revision !== undefined && params.revision !== revision) {
+				return { status: "conflict", currentRevision: revision };
+			}
+
+			const errors = params.validate(definition);
+			if (errors.length > 0) return { status: "invalid", errors };
+			const triggerNodeId = params.findTrigger(definition);
+
+			const key = await this.claimKey(client, workflowId, params.idempotencyKey);
+			if ("taken" in key) return { status: "repeated", run: key.taken };
+
+			// Copied in SQL, so the snapshot is the draft exactly as it is stored.
+			const snapshot = await client.query<{ id: string }>(
+				"INSERT INTO draft_snapshots (workflow_id, definition_json) SELECT workflow_id, definition_json FROM workflow_drafts WHERE workflow_id = $1 RETURNING id",
+				[workflowId],
+			);
+
+			const { runId } = await this.insertRun(client, {
+				workflowId,
+				draftSnapshotId: snapshot.rows[0].id,
+				triggerNodeId,
+				payload: params.payload,
+				deliveryId: key.deliveryId,
+			});
+			return { status: "started", run: { id: runId, status: "queued", mode: "test" } };
+		});
+	}
+
+	/**
+	 * Starts a run with the payload of a run that is over, and records which
+	 * run it repeats. `same` runs what that run executed: its version, or for a
+	 * test run its snapshot, and the new run is then a test run too. `latest`
+	 * runs the latest published version. Checks, in order: the workflow is not
+	 * archived, the run is finished, and for `latest` the workflow has a version.
+	 *
+	 * The run that is repeated is not locked and not changed. A finished run
+	 * does not become unfinished, and nothing deletes a run.
+	 */
+	async rerunRun(ownerId: string, runId: string, params: RerunRunParams): Promise<RerunRunResult> {
+		return this.transaction(async (client) => {
+			const workflow = await client.query<{ id: string; archived_at: Date | null }>(
+				"SELECT id, archived_at FROM workflows WHERE id = (SELECT workflow_id FROM runs WHERE id = $2) AND owner_id = $1 FOR SHARE",
+				[ownerId, runId],
+			);
+			if (workflow.rows.length === 0) return { status: "not_found" };
+			const workflowId = workflow.rows[0].id;
+
+			const repeated = await this.findRunOfKey(client, workflowId, params.idempotencyKey);
+			if (repeated) return { status: "repeated", run: repeated };
+
+			if (workflow.rows[0].archived_at !== null) return { status: "archived" };
+
+			// Read after the lock was granted, so a run that finished while this start waited is seen as finished.
+			const original = await client.query<Pick<Run, "status" | "workflow_version_id" | "draft_snapshot_id">>(
+				"SELECT status, workflow_version_id, draft_snapshot_id FROM runs WHERE id = $1",
+				[runId],
+			);
+			if (original.rows.length === 0) return { status: "not_found" };
+			if (!isFinished(original.rows[0].status)) return { status: "not_finished" };
+
+			let source: { workflowVersionId: string } | { draftSnapshotId: string };
+			let definition: unknown;
+			if (params.version === "same" && original.rows[0].draft_snapshot_id !== null) {
+				const snapshot = await client.query<{ definition_json: unknown }>("SELECT definition_json FROM draft_snapshots WHERE id = $1", [
+					original.rows[0].draft_snapshot_id,
+				]);
+				source = { draftSnapshotId: original.rows[0].draft_snapshot_id };
+				definition = snapshot.rows[0].definition_json;
+			} else {
+				const version = await client.query<{ id: string; definition_json: unknown }>(
+					`
+					SELECT id, definition_json
+					FROM workflow_versions
+					WHERE workflow_id = $1 AND ($2::uuid IS NULL OR id = $2::uuid)
+					ORDER BY version DESC
+					LIMIT 1
+					`,
+					[workflowId, params.version === "same" ? original.rows[0].workflow_version_id : null],
+				);
+				// Only for `latest`: the version of a run cannot be missing, the run refers to it.
+				if (version.rows.length === 0) return { status: "not_published" };
+				source = { workflowVersionId: version.rows[0].id };
+				definition = version.rows[0].definition_json;
+			}
+
+			const triggerNodeId = params.findTrigger(definition);
+
+			const key = await this.claimKey(client, workflowId, params.idempotencyKey);
+			if ("taken" in key) return { status: "repeated", run: key.taken };
+
+			const created = await this.insertRun(client, { workflowId, ...source, rerunOfRunId: runId, triggerNodeId, deliveryId: key.deliveryId });
+			return { status: "started", run: { id: created.runId, status: "queued", mode: "draftSnapshotId" in source ? "test" : "published" } };
+		});
+	}
+
 	async close(): Promise<void> {
 		await this.pool.end();
+	}
+
+	/** The run an idempotency key of this workflow started, or null for a key that is new. */
+	private async findRunOfKey(client: PoolClient, workflowId: string, key: string | undefined): Promise<StartedRun | null> {
+		if (key === undefined) return null;
+
+		const result = await client.query<{ id: string; status: Run["status"]; is_test: boolean }>(
+			`
+			SELECT r.id, r.status, r.draft_snapshot_id IS NOT NULL AS is_test
+			FROM trigger_deliveries t
+			JOIN runs r ON r.id = t.run_id
+			WHERE t.workflow_id = $1 AND t.source = $2 AND t.delivery_id = $3
+			`,
+			[workflowId, API_DELIVERY_SOURCE, key],
+		);
+
+		const row = result.rows[0];
+		return row ? { id: row.id, status: row.status, mode: row.is_test ? "test" : "published" } : null;
+	}
+
+	/**
+	 * Records an idempotency key for the run that is about to be created, and
+	 * returns the row to point at that run. Called last, once nothing stands in
+	 * the way of the run, so a start that is refused leaves no key behind.
+	 *
+	 * Two starts with the same key at the same moment both find the key new.
+	 * The unique index then makes the second insert wait for the first start.
+	 * If that one commits, the second inserts nothing and is `taken`: it gets
+	 * the first one's run. If it rolls back, the second goes ahead.
+	 */
+	private async claimKey(client: PoolClient, workflowId: string, key: string | undefined): Promise<{ deliveryId: string | null } | { taken: StartedRun }> {
+		if (key === undefined) return { deliveryId: null };
+
+		const claimed = await client.query<{ id: string }>(
+			`
+			INSERT INTO trigger_deliveries (workflow_id, source, delivery_id)
+			VALUES ($1, $2, $3)
+			ON CONFLICT (workflow_id, source, delivery_id) DO NOTHING
+			RETURNING id
+			`,
+			[workflowId, API_DELIVERY_SOURCE, key],
+		);
+		if (claimed.rows.length > 0) return { deliveryId: claimed.rows[0].id };
+
+		// A new statement, so it sees the start that committed while the insert above was waiting for it.
+		const taken = await this.findRunOfKey(client, workflowId, key);
+		if (!taken) {
+			throw new Error(`An idempotency key of workflow ${workflowId} is recorded without a run`);
+		}
+		return { taken };
+	}
+
+	/**
+	 * Writes a queued run, the step for its trigger node, and the job for that
+	 * step. The run's payload becomes the trigger step's input.
+	 */
+	private async insertRun(
+		client: PoolClient,
+		params: {
+			workflowId: string;
+			/** What the run executes: exactly one of the two. */
+			workflowVersionId?: string;
+			draftSnapshotId?: string;
+			/** The run this one repeats. The new run gets that run's payload, and `payload` is not used. */
+			rerunOfRunId?: string;
+			triggerNodeId: string;
+			payload?: unknown;
+			/** The row of the idempotency key that started the run, if it had one. */
+			deliveryId?: string | null;
+		},
+	): Promise<{ runId: string; stepExecutionId: string }> {
+		// The payload of a rerun is copied in SQL, so it is the original's exactly
+		// as it is stored: no payload stays SQL NULL, and a JSON null stays one.
+		const run = await client.query<{ id: string }>(
+			`
+			INSERT INTO runs (workflow_id, workflow_version_id, draft_snapshot_id, rerun_of_run_id, trigger_payload_json, status)
+			VALUES (
+				$1::uuid, $2::uuid, $3::uuid, $4::uuid,
+				CASE WHEN $4::uuid IS NULL THEN $5::jsonb ELSE (SELECT o.trigger_payload_json FROM runs o WHERE o.id = $4::uuid) END,
+				'queued'
+			)
+			RETURNING id
+			`,
+			[params.workflowId, params.workflowVersionId ?? null, params.draftSnapshotId ?? null, params.rerunOfRunId ?? null, toJson(params.payload)],
+		);
+		const runId = run.rows[0].id;
+
+		const step = await client.query<{ id: string }>(
+			`
+			INSERT INTO step_executions (run_id, node_id, status, input_json)
+			SELECT id, $2, 'pending', trigger_payload_json FROM runs WHERE id = $1
+			RETURNING id
+			`,
+			[runId, params.triggerNodeId],
+		);
+		const stepExecutionId = step.rows[0].id;
+
+		await client.query("INSERT INTO jobs (step_execution_id) VALUES ($1)", [stepExecutionId]);
+
+		if (params.deliveryId) {
+			await client.query("UPDATE trigger_deliveries SET run_id = $2 WHERE id = $1", [params.deliveryId, runId]);
+		}
+
+		return { runId, stepExecutionId };
 	}
 
 	/**

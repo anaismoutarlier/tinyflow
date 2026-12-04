@@ -22,7 +22,8 @@
 			"@tinyflow/nodes": ["./packages/nodes/src/index.ts"],
 			"@tinyflow/database": ["./packages/database/src/index.ts"],
 			"@tinyflow/database/testing": ["./packages/database/src/testing.ts"],
-			"@tinyflow/expressions": ["./packages/expressions/src/index.ts"]
+			"@tinyflow/expressions": ["./packages/expressions/src/index.ts"],
+			"@tinyflow/worker": ["./apps/worker/src/worker.ts"]
 		}
 	}
 }

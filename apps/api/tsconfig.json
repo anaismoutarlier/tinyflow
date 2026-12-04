@@ -13,6 +13,7 @@
     { "path": "../../packages/engine" },
     { "path": "../../packages/nodes" },
     { "path": "../../packages/expressions" },
-    { "path": "../../packages/schemas" }
+    { "path": "../../packages/schemas" },
+    { "path": "../worker" }
   ]
 }

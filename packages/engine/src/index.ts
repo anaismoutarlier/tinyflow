@@ -1,4 +1,4 @@
-export { GraphValidator, validateWorkflow, type ValidationError } from './graph.js';
+export { GraphValidator, findTriggerNodes, validateWorkflow, type ValidationError } from './graph.js';
 export { NodeRegistry, globalRegistry } from './registry.js';
 export { NodeExecutor } from './executor.js';
 export { GraphPlanner, type StepPlan } from './planner.js';

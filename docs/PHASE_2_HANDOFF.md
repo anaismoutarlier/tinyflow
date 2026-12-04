@@ -1,6 +1,6 @@
-# TinyFlow Phase 2 Handoff (steps 5 to 8)
+# TinyFlow Phase 2 Handoff (steps 6 to 8)
 
-**Status (2026-12-03):** Phase 2 stands after step 4 of 8. Steps 1 to 3 are implemented, tested, and committed. Step 4 is implemented and tested in the working tree and not committed yet. Step 5 is next; its "To decide" points in [section 5](#step-5--starting-runs) wait for approval.
+**Status (2026-12-03):** Phase 2 stands after step 5 of 8. Steps 1 to 4 are implemented, tested, and committed. Step 5 is implemented and tested and is in the working tree, not committed yet. Step 6 is next; its "To decide" point in [section 5](#step-6--run-inspection) is not approved yet.
 
 This document is for whoever continues the phase. It says where the work stands, the rules it is done under, how to run things, and what is known about each remaining step beyond what the plan already says. When step 8 is reached, this file is replaced by the end-of-phase handoff the plan describes.
 
@@ -20,19 +20,19 @@ This document is for whoever continues the phase. It says where the work stands,
 | 1    | Migration 004 and the queries that must keep working      | Done 2026-12-01, committed as `2c4702a`  |
 | 2    | API foundations, node catalog, stateless validation       | Done 2026-12-02, committed as `e4503e1`  |
 | 3    | Workflows and drafts                                      | Done 2026-12-03, committed as `d8e41de`  |
-| 4    | Validating the saved draft, publishing, versions          | Done 2026-12-03, not committed yet       |
-| 5    | Starting runs (manual start, test run, rerun)             | **Next.** Not started                    |
-| 6    | Run inspection                                            | Not started                              |
+| 4    | Validating the saved draft, publishing, versions          | Done 2026-12-03, committed as `d072447`  |
+| 5    | Starting runs (manual start, test run, rerun)             | Done 2026-12-03, not committed yet       |
+| 6    | Run inspection                                            | **Next.** Not started                    |
 | 7    | Cancellation                                              | Not started                              |
 | 8    | `curl` proof and documentation                            | Not started                              |
 
-Test numbers, measured at the step 4 check-in on 2026-12-03:
+Test numbers, measured at the step 5 check-in on 2026-12-03:
 
-- `pnpm test` with `TEST_DATABASE_URL`: 1,305 of 1,305 pass.
-- `pnpm test` without it: 1,039 pass, 266 database tests are skipped.
+- `pnpm test` with `TEST_DATABASE_URL`: 1,586 of 1,586 pass.
+- `pnpm test` without it: 1,151 pass, 435 database tests are skipped.
 - `pnpm typecheck`: clean.
 
-Routes that exist today: `POST /auth/login`, `POST /auth/logout`, `GET /auth/me`, `GET /health`, `GET /api/node-types`, `POST /api/workflows/validate`, `GET` and `POST /api/workflows`, `GET` and `PATCH /api/workflows/:id`, `GET` and `PUT /api/workflows/:id/draft`, `POST /api/workflows/:id/draft/validate`, `POST /api/workflows/:id/publish`, `GET /api/workflows/:id/versions`, `GET /api/workflows/:id/versions/:version`. Every other route in the endpoint list is still to be built.
+Routes that exist today: `POST /auth/login`, `POST /auth/logout`, `GET /auth/me`, `GET /health`, `GET /api/node-types`, `POST /api/workflows/validate`, `GET` and `POST /api/workflows`, `GET` and `PATCH /api/workflows/:id`, `GET` and `PUT /api/workflows/:id/draft`, `POST /api/workflows/:id/draft/validate`, `POST /api/workflows/:id/publish`, `GET /api/workflows/:id/versions`, `GET /api/workflows/:id/versions/:version`, `POST /api/workflows/:id/runs`, `POST /api/workflows/:id/draft/runs`, `POST /api/runs/:runId/rerun`. Every other route in the endpoint list is still to be built. A run can be started over HTTP and not read yet: until step 6, what a run did is visible only in the database.
 
 ---
 
@@ -40,7 +40,7 @@ Routes that exist today: `POST /auth/login`, `POST /auth/logout`, `GET /auth/me`
 
 These come from the plan and from the way the first two steps were run. They apply to the remaining steps unchanged.
 
-- **Decisions before code.** A1–A11, P1–P6, and the three cancellation readings were approved on 2026-12-01; the nine points of step 3 on 2026-12-02; the eight points of step 4 on 2026-12-03. Anything a step needs that they do not settle is raised and approved before it is coded. The points already known for steps 5 to 7 are collected per step in [section 5](#5-the-remaining-steps) under "To decide" and are not approved yet.
+- **Decisions before code.** A1–A11, P1–P6, and the three cancellation readings were approved on 2026-12-01; the nine points of step 3 on 2026-12-02; the eight points of step 4 and the twelve points of step 5 on 2026-12-03. Anything a step needs that they do not settle is raised and approved before it is coded. The points already known for steps 6 and 7 are collected per step in [section 5](#5-the-remaining-steps) under "To decide" and are not approved yet.
 - **Decided on 2026-12-02: no maximum number of nodes.** The 1 MB body limit is the only limit on the size of a definition. Do not add a node count check.
 - **Test first.** The failing tests are written before the code. Features are built completely; no stubs.
 - **One step at a time, with a check-in after each.** The check-in reports what was built and why, the test numbers, every judgment call, and what comes next. The next step starts only after a go-ahead.
@@ -76,7 +76,7 @@ Things that cost time in steps 1 and 2:
 
 ---
 
-## 4. What steps 5 to 8 build on
+## 4. What steps 6 to 8 build on
 
 | File                                   | What it provides                                                                                                                                                                                                 |
 | -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -84,16 +84,19 @@ Things that cost time in steps 1 and 2:
 | `apps/api/src/errors.ts`               | `ApiError(status, code, message, details?)`, `sendError`, `errorHandler`. Anything that is not an `ApiError` or a body-parser error is logged and answered with `500 INTERNAL_ERROR`.                           |
 | `apps/api/src/http.ts`                 | `parseBody(schema, body)` and `parseQuery(schema, req.query)` (the only places a Zod error becomes a `400`), `assertStorable(value, path)` (a `400` for what PostgreSQL cannot store, built on `findJsonProblem`), `uuidParam` for `router.param` (a non-UUID is a `404`), `asyncHandler` (needed for every async handler in Express 4), `notFound`. |
 | `apps/api/src/pagination.ts`           | `pageQuery` (the `limit` and `cursor` parameters, to spread into a strict query schema), `encodeCursor`, `decodeCursor`: the `[createdAt, id]` cursor, made for the run list of step 6 as well. `versionPageQuery`, `encodeVersionCursor`, `decodeVersionCursor`: the same for the version list, whose cursor is a version number. |
-| `apps/api/src/workflows.ts`            | `createWorkflowsRouter({ registry, store })` with `POST /workflows/validate`, the six routes of step 3, and the four of step 4. The workflow routes of step 5 go here. `workflowNotFound()` is the one `404` for a missing or foreign workflow. `validateStored(definition)` parses a stored definition and runs the validator; a definition that does not parse becomes a `500`. |
+| `apps/api/src/workflows.ts`            | `createWorkflowsRouter({ registry, store })` with `POST /workflows/validate`, the six routes of step 3, the four of step 4, and the manual start and the test run of step 5. `workflowNotFound()` is the one `404` for a missing or foreign workflow. `validateStored(definition)` parses a stored definition and runs the validator; a definition that does not parse becomes a `500`. |
+| `apps/api/src/runs.ts`                 | `createRunsRouter({ store })` with `POST /runs/:runId/rerun`. The run routes of steps 6 and 7 go here. Its param handler answers a `:runId` that is not a UUID with `404` "Run not found", and `runNotFound()` is the one `404` for a missing or foreign run. |
+| `apps/api/src/runStarts.ts`            | What the three starts share: `payloadOf(req)` (`400` or `413`), `idempotencyKeyOf(req)`, `triggerOf(stored)` (the one trigger node of a stored definition; a throw that becomes a `500` otherwise), `sendRunStart(res, result)` (`202` or `200`), and the `WORKFLOW_ARCHIVED` and `NOT_PUBLISHED` errors of a start. |
 | `apps/api/src/nodeTypes.ts`            | The node catalog. Complete.                                                                                                                                                                                      |
 | `apps/api/src/test-helpers.ts`         | `makeTestApp()` (real registry, one signed-in user, no store: for requests answered before a workflow is looked up), `makeDatabaseTestApp(t)` (the app on a test database with two signed-in users, `alice` and `bob`), and the builders `id(n)`, `node`, `edge`, `definition`. |
-| `packages/schemas/src/api.ts`          | `ApiErrorCodeSchema` (eleven codes; it types `ApiError.code`, so a new code must be added here first), the error response, the validate and catalog schemas, and the request and response schemas of the workflow, draft, publish, and version routes (`RunModeSchema` with `published` and `test`, `EmptyRequestSchema` for a `POST` without input, and `VersionNumberSchema` among them). Request schemas are `.strict()`. |
-| `packages/database/src/queries.ts`     | `DatabaseClient`: `query`, `transaction`, the queue methods (`createRun`, `claimJob`, `beginAttempt`, `loadStepContext`, `completeStep`, `failStep`), and `createWorkflow`, `listWorkflows`, `getWorkflow`, `updateWorkflow`, `getDraft`, `saveDraft`, `publishDraft`, `listVersions`, `getVersion`, each with the owner's ID as its first parameter. |
+| `packages/schemas/src/api.ts`          | `ApiErrorCodeSchema` (fourteen codes; it types `ApiError.code`, so a new code must be added here first), the error response, the validate and catalog schemas, and the request and response schemas of the workflow, draft, publish, version, and start routes (`RunModeSchema` with `published` and `test`, `EmptyRequestSchema` for a `POST` without input, `VersionNumberSchema`, `IdempotencyKeySchema`, and `RunStartResponseSchema` among them). Request schemas are `.strict()`. |
+| `packages/database/src/queries.ts`     | `DatabaseClient`: `query`, `transaction`, the queue methods (`createRun`, `claimJob`, `beginAttempt`, `loadStepContext`, `completeStep`, `failStep`), and `createWorkflow`, `listWorkflows`, `getWorkflow`, `updateWorkflow`, `getDraft`, `saveDraft`, `publishDraft`, `listVersions`, `getVersion`, `startRun`, `createTestRun`, `rerunRun`, each with the owner's ID as its first parameter. |
 | `packages/database/src/testing.ts`     | `createTestDatabase`, `seedUser`, `seedWorkflowVersion` (user, workflow, draft, version 1; the definition is stored as given, without validation), `expireLease`.                                                |
 | `packages/database/migrations/004_http_api.sql` | Everything Phase 2 needs from the schema is already there: `workflow_drafts.revision`, `workflows.archived_at`, `draft_snapshots`, `runs.workflow_id`, `runs.draft_snapshot_id`, `runs.rerun_of_run_id`, and the two list indexes. No further migration is planned. |
-| `packages/engine` (`validateWorkflow`, `findJsonProblem`, `LIMITS`) | The structural validator, and the check that a value can be stored as JSONB within a size limit.                                                                                    |
+| `packages/engine` (`validateWorkflow`, `findTriggerNodes`, `findJsonProblem`, `jsonByteLength`, `LIMITS`) | The structural validator, the trigger nodes of a definition, and the check that a value can be stored as JSONB within a size limit. |
+| `@tinyflow/worker` (dev dependency of `apps/api`) | `WorkflowWorker`, for API tests that let a real worker run what the API created. `work(runId)` in `apps/api/src/runStarts.test.ts` runs one until a run is over. |
 
-The judgment calls made in steps 1 to 4 are listed in the "Done" notes of the plan. They are part of the Phase 2 review and are not repeated here.
+The judgment calls made in steps 1 to 5 are listed in the "Done" notes of the plan. They are part of the Phase 2 review and are not repeated here.
 
 ---
 
@@ -174,6 +177,8 @@ Decided on 2026-12-03 (every suggestion was approved as written):
 
 ### Step 5 — Starting runs
 
+**Done 2026-12-03.** What was built, and every choice made beyond the approved decisions, is in the "Done" note of [PHASE_2_PLAN.md, step 5](PHASE_2_PLAN.md#step-5--starting-runs); how the routes behave is in [system-design.md §11.4](system-design.md#114-runs). The rest of this section is kept as the record of what the step started from.
+
 - New error codes: `NOT_PUBLISHED`, `TRIGGER_NOT_MANUAL`, `RUN_NOT_FINISHED` (rerun of a run that is still active, P4). `WORKFLOW_ARCHIVED` and `WORKFLOW_INVALID` exist.
 - **What step 4 left for this step.** `validateStored` in `workflows.ts` is what a test run validates its draft with. `publishDraft` shows the pattern for `createTestRun`: lock the workflow row, read the draft, compare the revision, call the validator that was passed in, copy the draft row in SQL. The lock of a publish (`FOR NO KEY UPDATE`) does not block the foreign-key lock an insert into `runs` or `draft_snapshots` takes; a start that locks the workflow row `FOR SHARE` to check the archive state, as a save does, waits for a publish in flight. `VersionNumberSchema` is the type of `version` in the body of a manual start.
 - The existing `createRun({ workflowVersionId, triggerNodeId, triggerPayload })` is called by `queries.test.ts` and `worker.integration.test.ts` and keeps its signature. The three new methods share its insert.
@@ -183,16 +188,41 @@ Decided on 2026-12-03 (every suggestion was approved as written):
 - `Idempotency-Key`: `trigger_deliveries` has `UNIQUE (workflow_id, source, delivery_id)` and `delivery_id VARCHAR(255)`. With `source = 'api'`, an insert with `ON CONFLICT DO NOTHING` inside the run's transaction makes the second of two concurrent starts wait for the first and then find its run.
 - **"One test per start route runs a real worker to the end" needs `WorkflowWorker` in an API test.** `apps/api` does not depend on `apps/worker` today, and `@tinyflow/worker` declares no exports. Either direction adds a dependency between the two apps and changes `pnpm-lock.yaml`.
 
-To decide:
+Decided on 2026-12-03 (every suggestion was approved as written):
 
-| Question                                               | Suggestion                                                                                                             |
+| Question                                               | Decision                                                                                                               |
 | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
 | Where the tests with a real worker live                | In `apps/api`, with `@tinyflow/worker` as a dev dependency and an export for `WorkflowWorker`.                         |
 | Status for a payload that is refused                   | `413 PAYLOAD_TOO_LARGE` for size, `400 VALIDATION_FAILED` for everything else.                                         |
 | Status for an `Idempotency-Key` longer than 255 characters | `400 VALIDATION_FAILED`.                                                                                           |
 
+Found while preparing on 2026-12-03 (at `d072447`, tree clean):
+
+- **`manualTrigger` is the only trigger kind in the registry.** A draft with a `webhookTrigger` or `scheduleTrigger` fails validation, so it can be neither published nor test-run through the API in Phase 2. `TRIGGER_NOT_MANUAL` can only be reached with a version written straight into the database; its test has to seed one.
+- **`findJsonProblem` reports a structural problem before the size.** To answer `400` for one and `413` for the other, the route checks the structure first (`maxBytes: Infinity`, as `assertStorable` does) and the size second (`jsonByteLength`, exported by `@tinyflow/engine`). A payload with both problems is a `400`.
+- **A JSON `null` payload and a missing payload run the same way.** `manualTrigger` computes `input ?? config.defaultPayload ?? {}`, and both arrive as `null`.
+- **`this.transaction` commits when its function returns.** A start that is refused must not leave its idempotency key behind, so the key is inserted after the state checks, not before them.
+- **A save holds only `FOR SHARE` on the workflow row.** A test run that takes the same lock does not keep a save from changing the draft between validation and the copy into `draft_snapshots`. A publish avoids this with `FOR NO KEY UPDATE`.
+- **`@tinyflow/worker` needs an `exports` entry that points at `src/worker.ts`**, not at `src/main.ts`, which starts a worker when it is imported. `apps/api/tsconfig.json` needs a reference to `../worker` for `tsc -b`.
+- **A rerun copies the stored payload in SQL**, like the version copy of a publish; the payload is not checked again.
+
+Also decided on 2026-12-03, before any step 5 code was written (every suggestion was approved as written):
+
+| #   | Question                                                         | Decision                                                                                                                                                                                                                                                                                                                                |
+| --- | ---------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | The answer of a start                                            | One shape on all three routes: `202 { runId, status: "queued", mode }`, with `mode` `published` or `test`. A repeated key answers `200` with the same shape and the run's current status (P5). No `Location` header: §11.2 names it for workflows and versions only, and the run route does not exist before step 6. The alternative is `Location: /api/runs/:runId`. |
+| 2   | The order of the checks                                          | The request itself first, before anything is looked up, as in steps 3 and 4: body, payload, and key (`400`, `413`). Then `404`. Then the state. Manual start: `WORKFLOW_ARCHIVED`, `NOT_PUBLISHED`, the named version, `TRIGGER_NOT_MANUAL`. Test run: `WORKFLOW_ARCHIVED`, `DRAFT_CONFLICT` (with the current revision, as on a publish), `WORKFLOW_INVALID`. Rerun: `WORKFLOW_ARCHIVED`, `RUN_NOT_FINISHED`, `NOT_PUBLISHED`. |
+| 3   | A manual start that names a version that does not exist          | `404 NOT_FOUND` with "Version not found", as the version route answers. The alternative is a `409`.                                                                                                                                                                                                                                      |
+| 4   | Where a repeated key is answered                                 | After the `404` and before the state checks. A retry of a start that succeeded gets its run back even when the workflow was archived or the draft changed in between. The key is shared by the three routes of one workflow (P5: unique per workflow), so a key used for a manual start and then for a test run of the same workflow returns the manual run; `mode` in the answer shows which it was. |
+| 5   | An empty `Idempotency-Key` header                                | `400 VALIDATION_FAILED`. A key has 1 to 255 characters. The alternative is to treat an empty header as no header.                                                                                                                                                                                                                       |
+| 6   | What a payload may be                                            | Any JSON value. `null` means "no payload" and is stored as SQL `NULL`, like a missing one. The alternative is to accept only an object.                                                                                                                                                                                                 |
+| 7   | Rerun details                                                    | The body is empty, `{}`, or `{ version }`. No check of the trigger kind: a rerun repeats a run that existed, and Phase 3 will want to replay webhook runs. `rerun_of_run_id` is the run named in the path, also when that run is itself a rerun. A canceled run counts as finished. A missing or foreign run, and an ID that is not a UUID, is a `404` "Run not found". |
+| 8   | The locks of a start                                             | All three lock the workflow row `FOR SHARE`, as a save does: a start waits for an archive, a restore, or a publish in flight, and starts and saves do not wait for each other. A test run also locks the draft row `FOR SHARE`, so a save waits the moment between validation and the snapshot copy. This corrects the sentence in §11.3 that says a start does not wait for a publish. The alternative for manual start and rerun is no lock at all. |
+| 9   | A stored version or snapshot that cannot be started              | `500 INTERNAL_ERROR`, logged, when it does not parse with `WorkflowDefinitionSchema` or does not have exactly one trigger node: the rule of step 4, point 2. A version published through the API cannot be in that state.                                                                                                              |
+
 ### Step 6 — Run inspection
 
+- **What step 5 left for this step.** `apps/api/src/runs.ts` holds the run router, its `:runId` param handler, and `runNotFound()`. A run's owner is found through its workflow (`runs.workflow_id`, then `workflows.owner_id`), as `rerunRun` does. `findRunOfKey` in `queries.ts` already computes a run's mode in SQL (`draft_snapshot_id IS NOT NULL`). The step 5 tests read runs and steps straight from the database (`runRow`, `stepsOf` in `apps/api/src/runStarts.test.ts`); once the read routes exist, the worker tests of step 8 can read through the API instead. A start sends no `Location` header; whether it should once `GET /api/runs/:runId` exists was decided as "no" for step 5 and can be raised again.
 - `mode` is `test` when `draft_snapshot_id` is set, otherwise the run is one of a published version. The version number comes from a join and is `null` for a test run.
 - The pagination helper and the query-string parser from step 3 are reused. The run list of an owner joins `runs` to `workflows`; `idx_runs_workflow_created` serves the list of one workflow.
 - `outputs` (P3) has one entry per End step that succeeded. `nodeName` comes from the definition the run executed (version or snapshot), where `name` is optional.

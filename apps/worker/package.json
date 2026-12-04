@@ -2,6 +2,9 @@
   "name": "@tinyflow/worker",
   "version": "0.0.1",
   "type": "module",
+  "exports": {
+    ".": "./src/worker.ts"
+  },
   "scripts": {
     "build": "tsc",
     "test": "vitest run --passWithNoTests",

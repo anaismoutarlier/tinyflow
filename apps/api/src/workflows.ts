@@ -7,6 +7,8 @@ import {
 	EmptyRequestSchema,
 	PublishRequestSchema,
 	SaveDraftRequestSchema,
+	StartRunRequestSchema,
+	StartTestRunRequestSchema,
 	UpdateWorkflowRequestSchema,
 	ValidateWorkflowRequestSchema,
 	VersionNumberSchema,
@@ -26,6 +28,7 @@ import type { AuthenticatedRequest } from "./auth.js";
 import { ApiError } from "./errors.js";
 import { assertStorable, asyncHandler, parseBody, parseQuery, uuidParam } from "./http.js";
 import { encodeCursor, encodeVersionCursor, pageQuery, versionPageQuery } from "./pagination.js";
+import { idempotencyKeyOf, notPublished, payloadOf, sendRunStart, triggerOf, workflowArchived } from "./runStarts.js";
 
 export interface WorkflowsRouterOptions {
 	registry: NodeRegistry;
@@ -290,6 +293,87 @@ export function createWorkflowsRouter({ registry, store }: WorkflowsRouterOption
 
 			// The definition goes out as it is stored, like a draft.
 			res.json({ ...toVersionSummary(version), definition: version.definition });
+		}),
+	);
+
+	// Starts a run of the latest published version, or of the one named in the
+	// body (system-design §11.4). The request is checked before anything is
+	// looked up. Then come, in this order: 404, a repeated idempotency key
+	// (answered with the run it started), archived, never published, the named
+	// version, a version that does not start with a manual trigger.
+	router.post(
+		"/workflows/:id/runs",
+		asyncHandler(async (req, res) => {
+			const { version } = parseBody(StartRunRequestSchema, req.body);
+			const payload = payloadOf(req);
+			const idempotencyKey = idempotencyKeyOf(req);
+
+			const result = await store.startRun(userOf(req), req.params.id, {
+				version,
+				payload,
+				idempotencyKey,
+				findTrigger: (stored) => {
+					const trigger = triggerOf(stored);
+					return trigger.kind === "manualTrigger" ? trigger.id : null;
+				},
+			});
+
+			switch (result.status) {
+				case "started":
+				case "repeated":
+					sendRunStart(res, result);
+					return;
+				case "not_found":
+					throw workflowNotFound();
+				case "archived":
+					throw workflowArchived();
+				case "not_published":
+					throw notPublished();
+				case "version_not_found":
+					throw new ApiError(404, "NOT_FOUND", "Version not found");
+				case "trigger_refused":
+					throw new ApiError(409, "TRIGGER_NOT_MANUAL", "This version does not start with a manual trigger and cannot be started by hand");
+			}
+		}),
+	);
+
+	// Starts a test run: a run of a copy of the saved draft, taken now, so that
+	// a later save does not change what the run executes. Nothing is published.
+	// With a `revision` in the body, only if the draft is still at it. After
+	// the request, the 404 and a repeated idempotency key, refusals come in the
+	// order of a publish: archived, stale revision, invalid draft.
+	router.post(
+		"/workflows/:id/draft/runs",
+		asyncHandler(async (req, res) => {
+			const { revision } = parseBody(StartTestRunRequestSchema, req.body);
+			const payload = payloadOf(req);
+			const idempotencyKey = idempotencyKeyOf(req);
+
+			const result = await store.createTestRun<WorkflowValidationError>(userOf(req), req.params.id, {
+				revision,
+				payload,
+				idempotencyKey,
+				validate: (stored) => validateStored(stored).errors,
+				findTrigger: (stored) => triggerOf(stored).id,
+			});
+
+			switch (result.status) {
+				case "started":
+				case "repeated":
+					sendRunStart(res, result);
+					return;
+				case "not_found":
+					throw workflowNotFound();
+				case "archived":
+					throw workflowArchived();
+				case "conflict": {
+					const current: DraftConflictDetail = { revision: result.currentRevision };
+					throw new ApiError(409, "DRAFT_CONFLICT", "Draft has changed since the revision this test run is based on", [current]);
+				}
+				case "invalid":
+					// The same list `POST /workflows/:id/draft/validate` returns as `errors`.
+					throw new ApiError(422, "WORKFLOW_INVALID", "Draft is not valid and cannot be run", result.errors);
+			}
 		}),
 	);
 

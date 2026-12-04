@@ -4,9 +4,14 @@ import {
 	CreateWorkflowRequestSchema,
 	DraftResponseSchema,
 	EmptyRequestSchema,
+	IdempotencyKeySchema,
 	PublishRequestSchema,
+	RerunRequestSchema,
+	RunStartResponseSchema,
 	SaveDraftRequestSchema,
 	SaveDraftResponseSchema,
+	StartRunRequestSchema,
+	StartTestRunRequestSchema,
 	UpdateWorkflowRequestSchema,
 	VersionListResponseSchema,
 	VersionNumberSchema,
@@ -29,7 +34,7 @@ function issuePaths(schema: { safeParse(value: unknown): unknown }, value: unkno
 }
 
 describe("ApiErrorCodeSchema", () => {
-	it.each(["DRAFT_CONFLICT", "WORKFLOW_ARCHIVED", "WORKFLOW_INVALID"])("knows %s", (code) => {
+	it.each(["DRAFT_CONFLICT", "WORKFLOW_ARCHIVED", "WORKFLOW_INVALID", "NOT_PUBLISHED", "TRIGGER_NOT_MANUAL", "RUN_NOT_FINISHED"])("knows %s", (code) => {
 		expect(ApiErrorCodeSchema.safeParse(code).success).toBe(true);
 	});
 });
@@ -189,6 +194,115 @@ describe("VersionNumberSchema", () => {
 	});
 });
 
+describe("StartRunRequestSchema", () => {
+	it("needs neither a payload nor a version", () => {
+		expect(StartRunRequestSchema.parse({})).toEqual({});
+	});
+
+	it.each([
+		["an object", { order: { id: 7 } }],
+		["an array", [1, "two"]],
+		["text", "hello"],
+		["a number", 0],
+		["false", false],
+		["null", null],
+	])("accepts %s as the payload", (_label, payload) => {
+		expect(StartRunRequestSchema.parse({ payload })).toEqual({ payload });
+	});
+
+	it("leaves the payload as it was sent, with a __proto__ key the route has to refuse", () => {
+		const body = JSON.parse('{ "payload": { "__proto__": { "admin": true }, "list": [{ "__proto__": 1 }] } }');
+
+		const { payload } = StartRunRequestSchema.parse(body) as { payload: { list: object[] } };
+
+		expect(Object.keys(payload)).toEqual(["__proto__", "list"]);
+		expect(Object.keys(payload.list[0])).toEqual(["__proto__"]);
+	});
+
+	it("accepts the number of the version to run", () => {
+		expect(StartRunRequestSchema.parse({ payload: {}, version: 2 })).toEqual({ payload: {}, version: 2 });
+		expect(StartRunRequestSchema.safeParse({ version: 2_147_483_647 }).success).toBe(true);
+	});
+
+	it.each([
+		["version 0, the number of the draft", { version: 0 }, ["version"]],
+		["a version as a string", { version: "1" }, ["version"]],
+		["a version that is null", { version: null }, ["version"]],
+		["the word latest: the latest version is run when none is named", { version: "latest" }, ["version"]],
+		["a version above the INTEGER range", { version: 2_147_483_648 }, ["version"]],
+		["a revision: that belongs to a test run", { revision: 1 }, [""]],
+		["an unknown key", { payload: {}, mode: "test" }, [""]],
+		["an array", [], [""]],
+	])("refuses %s", (_label, body, paths) => {
+		expect(issuePaths(StartRunRequestSchema, body)).toEqual(paths);
+	});
+});
+
+describe("StartTestRunRequestSchema", () => {
+	it("needs neither a payload nor a revision", () => {
+		expect(StartTestRunRequestSchema.parse({})).toEqual({});
+	});
+
+	it("accepts a payload and the revision the draft is expected to be at", () => {
+		expect(StartTestRunRequestSchema.parse({ payload: [1], revision: 3 })).toEqual({ payload: [1], revision: 3 });
+	});
+
+	it("leaves the payload as it was sent", () => {
+		const { payload } = StartTestRunRequestSchema.parse(JSON.parse('{ "payload": { "__proto__": 1 } }')) as { payload: object };
+
+		expect(Object.keys(payload)).toEqual(["__proto__"]);
+	});
+
+	it.each([
+		["revision 0", { revision: 0 }, ["revision"]],
+		["a revision as a string", { revision: "1" }, ["revision"]],
+		["a revision that is null", { revision: null }, ["revision"]],
+		["a revision above the INTEGER range", { revision: 2_147_483_648 }, ["revision"]],
+		["a version: a test run executes the draft", { version: 1 }, [""]],
+		["a definition: what is run is the saved draft", { definition: empty }, [""]],
+	])("refuses %s", (_label, body, paths) => {
+		expect(issuePaths(StartTestRunRequestSchema, body)).toEqual(paths);
+	});
+});
+
+describe("RerunRequestSchema", () => {
+	it("reruns the same version unless told otherwise", () => {
+		expect(RerunRequestSchema.parse({})).toEqual({ version: "same" });
+	});
+
+	it.each(["same", "latest"])("accepts version %s", (version) => {
+		expect(RerunRequestSchema.parse({ version })).toEqual({ version });
+	});
+
+	it.each([
+		["a version number", { version: 2 }, ["version"]],
+		["another word", { version: "newest" }, ["version"]],
+		["a version that is null", { version: null }, ["version"]],
+		["a payload: a rerun uses the payload of the run it repeats", { payload: {} }, [""]],
+		["an unknown key", { version: "same", force: true }, [""]],
+	])("refuses %s", (_label, body, paths) => {
+		expect(issuePaths(RerunRequestSchema, body)).toEqual(paths);
+	});
+});
+
+describe("IdempotencyKeySchema", () => {
+	it.each([
+		["one character", "k"],
+		["a UUID", "6f1c1f0e-8f0b-4c58-9d55-0f3a4a2c7e11"],
+		["255 characters, what the column holds", "k".repeat(255)],
+	])("accepts %s", (_label, key) => {
+		expect(IdempotencyKeySchema.safeParse(key).success).toBe(true);
+	});
+
+	it.each([
+		["an empty key", ""],
+		["256 characters", "k".repeat(256)],
+		["a number", 7],
+	])("refuses %s", (_label, key) => {
+		expect(IdempotencyKeySchema.safeParse(key).success).toBe(false);
+	});
+});
+
 describe("response schemas", () => {
 	const at = "2026-12-02T10:00:00.000Z";
 
@@ -236,5 +350,13 @@ describe("response schemas", () => {
 
 		expect(VersionResponseSchema.strict().safeParse(version).success).toBe(true);
 		expect(VersionResponseSchema.safeParse({ version: 2, publishedAt: at }).success).toBe(false);
+	});
+
+	it("RunStartResponseSchema describes a run that was started, and one a repeated key found again", () => {
+		expect(RunStartResponseSchema.strict().safeParse({ runId: NODE_ID, status: "queued", mode: "published" }).success).toBe(true);
+		expect(RunStartResponseSchema.strict().safeParse({ runId: NODE_ID, status: "succeeded", mode: "test" }).success).toBe(true);
+		expect(RunStartResponseSchema.safeParse({ runId: NODE_ID, status: "queued" }).success).toBe(false);
+		expect(RunStartResponseSchema.safeParse({ runId: NODE_ID, status: "started", mode: "test" }).success).toBe(false);
+		expect(RunStartResponseSchema.safeParse({ runId: "7", status: "queued", mode: "test" }).success).toBe(false);
 	});
 });

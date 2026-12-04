@@ -29,7 +29,14 @@ export {
   type VersionListEntry,
   type ListVersionsParams,
   type VersionPage,
-  type VersionRecord
+  type VersionRecord,
+  type StartedRun,
+  type StartRunParams,
+  type StartRunResult,
+  type CreateTestRunParams,
+  type CreateTestRunResult,
+  type RerunRunParams,
+  type RerunRunResult
 } from './queries.js';
 export { runMigrations, listMigrationFiles, defaultMigrationsDir, type MigrationResult } from './migrator.js';
 

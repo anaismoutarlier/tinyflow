@@ -10,6 +10,7 @@ import { createAuthRouter, requireAuth, SessionLike } from './auth.js';
 import { errorHandler } from './errors.js';
 import { jsonBody, notFound, requireJsonBody } from './http.js';
 import { createNodeTypesRouter } from './nodeTypes.js';
+import { createRunsRouter } from './runs.js';
 import { createWorkflowsRouter } from './workflows.js';
 
 export interface AppOptions {
@@ -49,6 +50,7 @@ export function createApp({ db, store, sessions, registry, secureCookies = false
   api.use(jsonBody());
   api.use(createNodeTypesRouter(registry));
   api.use(createWorkflowsRouter({ registry, store }));
+  api.use(createRunsRouter({ store }));
   app.use('/api', api);
 
   app.use('/auth', requireJsonBody, jsonBody(AUTH_BODY_LIMIT_BYTES));
