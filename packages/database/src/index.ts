@@ -5,6 +5,7 @@ export type { DatabaseSchema, User, Session, Workflow, WorkflowDraft, DraftSnaps
 export {
   DatabaseClient,
   FencingError,
+  USER_ID_SETTING,
   type Job,
   type StepExecution,
   type Run,

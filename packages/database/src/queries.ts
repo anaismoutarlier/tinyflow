@@ -377,6 +377,14 @@ export interface StepDetail extends StepRecord {
 	output: unknown;
 }
 
+/**
+ * The setting in which a transaction says whose rows it works on: the id of
+ * the user, for that transaction only (see `asUser`). Nothing in the database
+ * reads it yet. The policies of row-level security compare `owner_id` with it
+ * (PHASE_3_PLAN.md, R6).
+ */
+export const USER_ID_SETTING = "tinyflow.user_id";
+
 /** The `source` of the rows in trigger_deliveries that hold the idempotency keys of the API's starts. */
 const API_DELIVERY_SOURCE = "api";
 
@@ -520,6 +528,25 @@ export class DatabaseClient {
 		} finally {
 			client.release();
 		}
+	}
+
+	/**
+	 * A transaction that begins by stating the user it works for. Every method
+	 * that takes a user runs in one, the single statements too, and no method of
+	 * the worker does.
+	 *
+	 * The setting ends with the transaction, on commit and on rollback, so the
+	 * connection goes back to the pool without a user. The id is sent as a
+	 * parameter, in a statement of its own.
+	 *
+	 * The queries keep their own filter on the owner. Stating the user adds
+	 * nothing to what they return.
+	 */
+	private async asUser<T>(ownerId: string, fn: (client: PoolClient) => Promise<T>): Promise<T> {
+		return this.transaction(async (client) => {
+			await client.query(`SELECT set_config('${USER_ID_SETTING}', $1, true)`, [ownerId]);
+			return fn(client);
+		});
 	}
 
 	/**
@@ -777,6 +804,9 @@ export class DatabaseClient {
 	// first and treats a workflow of someone else as one that does not exist.
 	// There is no unscoped variant.
 	//
+	// Every method that takes a user, here and in the sections below, runs in a
+	// transaction that states that user first (see asUser).
+	//
 	// A stored draft always carries its workflow's id and version 0. Both are
 	// written here, in SQL, whatever the definition that was handed in says.
 
@@ -784,20 +814,22 @@ export class DatabaseClient {
 	async createWorkflow(ownerId: string, params: CreateWorkflowParams): Promise<WorkflowRecord> {
 		const definition = params.definition ?? { schemaVersion: 1, nodes: [], edges: [] };
 
-		const result = await this.pool.query<WorkflowRecordRow>(
-			`
-			WITH w AS (
-				INSERT INTO workflows (owner_id, name) VALUES ($1, $2)
-				RETURNING *
-			), d AS (
-				INSERT INTO workflow_drafts (workflow_id, owner_id, definition_json)
-				SELECT w.id, w.owner_id, $3::jsonb || jsonb_build_object('id', w.id, 'version', 0) FROM w
-				RETURNING revision
-			)
-			SELECT ${WORKFLOW_RECORD_COLUMNS}
-			FROM w, d
-			`,
-			[ownerId, params.name, toJson(definition)],
+		const result = await this.asUser(ownerId, (client) =>
+			client.query<WorkflowRecordRow>(
+				`
+				WITH w AS (
+					INSERT INTO workflows (owner_id, name) VALUES ($1, $2)
+					RETURNING *
+				), d AS (
+					INSERT INTO workflow_drafts (workflow_id, owner_id, definition_json)
+					SELECT w.id, w.owner_id, $3::jsonb || jsonb_build_object('id', w.id, 'version', 0) FROM w
+					RETURNING revision
+				)
+				SELECT ${WORKFLOW_RECORD_COLUMNS}
+				FROM w, d
+				`,
+				[ownerId, params.name, toJson(definition)],
+			),
 		);
 
 		return toWorkflowRecord(result.rows[0]);
@@ -825,44 +857,46 @@ export class DatabaseClient {
 			afterCursor = "AND (created_at, id) < ($4::timestamptz, $5::uuid)";
 		}
 
-		const result = await this.pool.query<{
-			id: string;
-			name: string;
-			created_at: Date;
-			cursor_created_at: string;
-			archived_at: Date | null;
-			latest_version: number | null;
-			draft_updated_at: Date;
-			last_run_id: string | null;
-			last_run_status: Run["status"];
-			last_run_is_test: boolean;
-			last_run_created_at: Date;
-		}>(
-			`
-			SELECT w.id, w.name, w.created_at, w.archived_at,
-				to_char(w.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_created_at,
-				(SELECT MAX(v.version) FROM workflow_versions v WHERE v.workflow_id = w.id) AS latest_version,
-				COALESCE(d.updated_at, w.created_at) AS draft_updated_at,
-				r.id AS last_run_id, r.status AS last_run_status, r.created_at AS last_run_created_at,
-				r.draft_snapshot_id IS NOT NULL AS last_run_is_test
-			FROM (
-				SELECT id, name, created_at, archived_at
-				FROM workflows
-				WHERE owner_id = $1 AND (archived_at IS NOT NULL) = $2 ${afterCursor}
-				ORDER BY created_at DESC, id DESC
-				LIMIT $3
-			) w
-			JOIN workflow_drafts d ON d.workflow_id = w.id
-			LEFT JOIN LATERAL (
-				SELECT id, status, created_at, draft_snapshot_id
-				FROM runs
-				WHERE workflow_id = w.id
-				ORDER BY created_at DESC, id DESC
-				LIMIT 1
-			) r ON true
-			ORDER BY w.created_at DESC, w.id DESC
-			`,
-			values,
+		const result = await this.asUser(ownerId, (client) =>
+			client.query<{
+				id: string;
+				name: string;
+				created_at: Date;
+				cursor_created_at: string;
+				archived_at: Date | null;
+				latest_version: number | null;
+				draft_updated_at: Date;
+				last_run_id: string | null;
+				last_run_status: Run["status"];
+				last_run_is_test: boolean;
+				last_run_created_at: Date;
+			}>(
+				`
+				SELECT w.id, w.name, w.created_at, w.archived_at,
+					to_char(w.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_created_at,
+					(SELECT MAX(v.version) FROM workflow_versions v WHERE v.workflow_id = w.id) AS latest_version,
+					COALESCE(d.updated_at, w.created_at) AS draft_updated_at,
+					r.id AS last_run_id, r.status AS last_run_status, r.created_at AS last_run_created_at,
+					r.draft_snapshot_id IS NOT NULL AS last_run_is_test
+				FROM (
+					SELECT id, name, created_at, archived_at
+					FROM workflows
+					WHERE owner_id = $1 AND (archived_at IS NOT NULL) = $2 ${afterCursor}
+					ORDER BY created_at DESC, id DESC
+					LIMIT $3
+				) w
+				JOIN workflow_drafts d ON d.workflow_id = w.id
+				LEFT JOIN LATERAL (
+					SELECT id, status, created_at, draft_snapshot_id
+					FROM runs
+					WHERE workflow_id = w.id
+					ORDER BY created_at DESC, id DESC
+					LIMIT 1
+				) r ON true
+				ORDER BY w.created_at DESC, w.id DESC
+				`,
+				values,
+			),
 		);
 
 		const rows = result.rows.slice(0, params.limit);
@@ -886,14 +920,16 @@ export class DatabaseClient {
 	}
 
 	async getWorkflow(ownerId: string, workflowId: string): Promise<WorkflowRecord | null> {
-		const result = await this.pool.query<WorkflowRecordRow>(
-			`
-			SELECT ${WORKFLOW_RECORD_COLUMNS}
-			FROM workflows w
-			JOIN workflow_drafts d ON d.workflow_id = w.id
-			WHERE w.id = $2 AND w.owner_id = $1
-			`,
-			[ownerId, workflowId],
+		const result = await this.asUser(ownerId, (client) =>
+			client.query<WorkflowRecordRow>(
+				`
+				SELECT ${WORKFLOW_RECORD_COLUMNS}
+				FROM workflows w
+				JOIN workflow_drafts d ON d.workflow_id = w.id
+				WHERE w.id = $2 AND w.owner_id = $1
+				`,
+				[ownerId, workflowId],
+			),
 		);
 
 		return result.rows[0] ? toWorkflowRecord(result.rows[0]) : null;
@@ -905,24 +941,26 @@ export class DatabaseClient {
 	 * first archived. Returns null if the user has no such workflow.
 	 */
 	async updateWorkflow(ownerId: string, workflowId: string, params: UpdateWorkflowParams): Promise<WorkflowRecord | null> {
-		const result = await this.pool.query<WorkflowRecordRow>(
-			`
-			WITH w AS (
-				UPDATE workflows
-				SET name = COALESCE($3, name),
-					archived_at = CASE
-						WHEN $4::boolean IS NULL THEN archived_at
-						WHEN $4::boolean THEN COALESCE(archived_at, NOW())
-					END,
-					updated_at = NOW()
-				WHERE id = $2 AND owner_id = $1
-				RETURNING *
-			)
-			SELECT ${WORKFLOW_RECORD_COLUMNS}
-			FROM w
-			JOIN workflow_drafts d ON d.workflow_id = w.id
-			`,
-			[ownerId, workflowId, params.name ?? null, params.archived ?? null],
+		const result = await this.asUser(ownerId, (client) =>
+			client.query<WorkflowRecordRow>(
+				`
+				WITH w AS (
+					UPDATE workflows
+					SET name = COALESCE($3, name),
+						archived_at = CASE
+							WHEN $4::boolean IS NULL THEN archived_at
+							WHEN $4::boolean THEN COALESCE(archived_at, NOW())
+						END,
+						updated_at = NOW()
+					WHERE id = $2 AND owner_id = $1
+					RETURNING *
+				)
+				SELECT ${WORKFLOW_RECORD_COLUMNS}
+				FROM w
+				JOIN workflow_drafts d ON d.workflow_id = w.id
+				`,
+				[ownerId, workflowId, params.name ?? null, params.archived ?? null],
+			),
 		);
 
 		return result.rows[0] ? toWorkflowRecord(result.rows[0]) : null;
@@ -930,14 +968,16 @@ export class DatabaseClient {
 
 	/** The draft of a workflow, archived or not. Returns null if the user has no such workflow. */
 	async getDraft(ownerId: string, workflowId: string): Promise<DraftRecord | null> {
-		const result = await this.pool.query<{ definition_json: unknown; revision: number; updated_at: Date }>(
-			`
-			SELECT d.definition_json, d.revision, COALESCE(d.updated_at, w.created_at) AS updated_at
-			FROM workflow_drafts d
-			JOIN workflows w ON w.id = d.workflow_id
-			WHERE w.id = $2 AND w.owner_id = $1
-			`,
-			[ownerId, workflowId],
+		const result = await this.asUser(ownerId, (client) =>
+			client.query<{ definition_json: unknown; revision: number; updated_at: Date }>(
+				`
+				SELECT d.definition_json, d.revision, COALESCE(d.updated_at, w.created_at) AS updated_at
+				FROM workflow_drafts d
+				JOIN workflows w ON w.id = d.workflow_id
+				WHERE w.id = $2 AND w.owner_id = $1
+				`,
+				[ownerId, workflowId],
+			),
 		);
 
 		const row = result.rows[0];
@@ -957,7 +997,7 @@ export class DatabaseClient {
 	 * exclusively.
 	 */
 	async saveDraft(ownerId: string, workflowId: string, params: SaveDraftParams): Promise<SaveDraftResult> {
-		return this.transaction(async (client) => {
+		return this.asUser(ownerId, async (client) => {
 			const workflow = await client.query<{ archived_at: Date | null }>("SELECT archived_at FROM workflows WHERE id = $2 AND owner_id = $1 FOR SHARE", [
 				ownerId,
 				workflowId,
@@ -1013,7 +1053,7 @@ export class DatabaseClient {
 	 * workflow its updated_at.
 	 */
 	async publishDraft<TProblem>(ownerId: string, workflowId: string, params: PublishDraftParams<TProblem>): Promise<PublishDraftResult<TProblem>> {
-		return this.transaction(async (client) => {
+		return this.asUser(ownerId, async (client) => {
 			const workflow = await client.query<{ archived_at: Date | null }>(
 				"SELECT archived_at FROM workflows WHERE id = $2 AND owner_id = $1 FOR NO KEY UPDATE",
 				[ownerId, workflowId],
@@ -1072,21 +1112,23 @@ export class DatabaseClient {
 		// One statement answers both questions: no row means no such workflow, and
 		// a workflow without versions on this page comes back as one row without a version.
 		// One version more than asked for tells whether there is a next page.
-		const result = await this.pool.query<{ version: number | null; published_at: Date }>(
-			`
-			SELECT v.version, COALESCE(v.published_at, w.created_at) AS published_at
-			FROM workflows w
-			LEFT JOIN LATERAL (
-				SELECT version, published_at
-				FROM workflow_versions
-				WHERE workflow_id = w.id AND ($4::integer IS NULL OR version < $4::integer)
-				ORDER BY version DESC
-				LIMIT $3
-			) v ON true
-			WHERE w.id = $2 AND w.owner_id = $1
-			ORDER BY v.version DESC
-			`,
-			[ownerId, workflowId, params.limit + 1, params.after ?? null],
+		const result = await this.asUser(ownerId, (client) =>
+			client.query<{ version: number | null; published_at: Date }>(
+				`
+				SELECT v.version, COALESCE(v.published_at, w.created_at) AS published_at
+				FROM workflows w
+				LEFT JOIN LATERAL (
+					SELECT version, published_at
+					FROM workflow_versions
+					WHERE workflow_id = w.id AND ($4::integer IS NULL OR version < $4::integer)
+					ORDER BY version DESC
+					LIMIT $3
+				) v ON true
+				WHERE w.id = $2 AND w.owner_id = $1
+				ORDER BY v.version DESC
+				`,
+				[ownerId, workflowId, params.limit + 1, params.after ?? null],
+			),
 		);
 		if (result.rows.length === 0) return null;
 
@@ -1098,14 +1140,16 @@ export class DatabaseClient {
 
 	/** One version with its definition. Returns null if the workflow has no such version, or the user no such workflow. */
 	async getVersion(ownerId: string, workflowId: string, version: number): Promise<VersionRecord | null> {
-		const result = await this.pool.query<{ version: number; definition_json: unknown; published_at: Date }>(
-			`
-			SELECT v.version, v.definition_json, COALESCE(v.published_at, w.created_at) AS published_at
-			FROM workflow_versions v
-			JOIN workflows w ON w.id = v.workflow_id
-			WHERE w.id = $2 AND w.owner_id = $1 AND v.version = $3
-			`,
-			[ownerId, workflowId, version],
+		const result = await this.asUser(ownerId, (client) =>
+			client.query<{ version: number; definition_json: unknown; published_at: Date }>(
+				`
+				SELECT v.version, v.definition_json, COALESCE(v.published_at, w.created_at) AS published_at
+				FROM workflow_versions v
+				JOIN workflows w ON w.id = v.workflow_id
+				WHERE w.id = $2 AND w.owner_id = $1 AND v.version = $3
+				`,
+				[ownerId, workflowId, version],
+			),
 		);
 
 		const row = result.rows[0];
@@ -1134,7 +1178,7 @@ export class DatabaseClient {
 	 * the version that is named, `findTrigger` names a node.
 	 */
 	async startRun(ownerId: string, workflowId: string, params: StartRunParams): Promise<StartRunResult> {
-		return this.transaction(async (client) => {
+		return this.asUser(ownerId, async (client) => {
 			const workflow = await client.query<{ archived_at: Date | null }>("SELECT archived_at FROM workflows WHERE id = $2 AND owner_id = $1 FOR SHARE", [
 				ownerId,
 				workflowId,
@@ -1191,7 +1235,7 @@ export class DatabaseClient {
 	 * validation and its copy. Test runs do not wait for each other.
 	 */
 	async createTestRun<TProblem>(ownerId: string, workflowId: string, params: CreateTestRunParams<TProblem>): Promise<CreateTestRunResult<TProblem>> {
-		return this.transaction(async (client) => {
+		return this.asUser(ownerId, async (client) => {
 			const workflow = await client.query<{ archived_at: Date | null }>("SELECT archived_at FROM workflows WHERE id = $2 AND owner_id = $1 FOR SHARE", [
 				ownerId,
 				workflowId,
@@ -1251,7 +1295,7 @@ export class DatabaseClient {
 	 * does not become unfinished, and nothing deletes a run.
 	 */
 	async rerunRun(ownerId: string, runId: string, params: RerunRunParams): Promise<RerunRunResult> {
-		return this.transaction(async (client) => {
+		return this.asUser(ownerId, async (client) => {
 			const workflow = await client.query<{ id: string; archived_at: Date | null }>(
 				"SELECT id, archived_at FROM workflows WHERE id = (SELECT workflow_id FROM runs WHERE id = $2) AND owner_id = $1 FOR SHARE",
 				[ownerId, runId],
@@ -1327,7 +1371,7 @@ export class DatabaseClient {
 	 * possible. Lock order is run, then jobs, as for a worker's writes.
 	 */
 	async cancelRun(ownerId: string, runId: string): Promise<CancelRunResult> {
-		return this.transaction(async (client) => {
+		return this.asUser(ownerId, async (client) => {
 			const locked = await client.query<Pick<Run, "status">>(
 				`
 				SELECT r.status
@@ -1367,8 +1411,8 @@ export class DatabaseClient {
 	//
 	// A run belongs to the user its workflow belongs to. Every method below
 	// takes that user's id first and treats a run of someone else as one that
-	// does not exist. Each is one statement: what it returns is the run at one
-	// moment, also while a worker is writing to it.
+	// does not exist. Each reads with one statement: what it returns is the run
+	// at one moment, also while a worker is writing to it.
 
 	/**
 	 * One page of a user's runs across all their workflows, newest first. The
@@ -1397,18 +1441,20 @@ export class DatabaseClient {
 		if (params.createdBefore !== undefined) conditions.push(`r.created_at < ${value(params.createdBefore)}::timestamptz`);
 		if (params.after) conditions.push(`(r.created_at, r.id) < (${value(params.after.createdAt)}::timestamptz, ${value(params.after.id)}::uuid)`);
 
-		const result = await this.pool.query<RunRecordRow & { cursor_created_at: string }>(
-			`
-			SELECT ${RUN_RECORD_COLUMNS},
-				to_char(r.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_created_at
-			FROM runs r
-			JOIN workflows w ON w.id = r.workflow_id
-			LEFT JOIN workflow_versions v ON v.id = r.workflow_version_id
-			WHERE ${["r.owner_id = $1", ...conditions].join(" AND ")}
-			ORDER BY r.created_at DESC, r.id DESC
-			LIMIT $2
-			`,
-			values,
+		const result = await this.asUser(ownerId, (client) =>
+			client.query<RunRecordRow & { cursor_created_at: string }>(
+				`
+				SELECT ${RUN_RECORD_COLUMNS},
+					to_char(r.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_created_at
+				FROM runs r
+				JOIN workflows w ON w.id = r.workflow_id
+				LEFT JOIN workflow_versions v ON v.id = r.workflow_version_id
+				WHERE ${["r.owner_id = $1", ...conditions].join(" AND ")}
+				ORDER BY r.created_at DESC, r.id DESC
+				LIMIT $2
+				`,
+				values,
+			),
 		);
 
 		const rows = result.rows.slice(0, params.limit);
@@ -1434,57 +1480,59 @@ export class DatabaseClient {
 	 * and then the one whose attempt finished first.
 	 */
 	async getRun(ownerId: string, runId: string): Promise<RunDetail | null> {
-		const result = await this.pool.query<
-			RunRecordRow & {
-				trigger_payload_json: unknown;
-				outputs: RunOutput[];
-				failed_step_id: string | null;
-				failed_node_id: string;
-				failed_node_name: string | null;
-				failed_node_kind: string | null;
-				failed_error_code: string | null;
-				failed_error: string | null;
-			}
-		>(
-			`
-			WITH run AS (${OWNED_RUN}),
-			node AS (${RUN_NODES})
-			SELECT run.id, run.workflow_id, run.workflow_name, run.version, run.is_test, run.status, run.rerun_of_run_id,
-				run.created_at, run.started_at, run.finished_at, run.cancellation_requested_at, run.trigger_payload_json,
-				(
-					SELECT COALESCE(
-						jsonb_agg(jsonb_build_object('nodeId', s.node_id, 'nodeName', n.name, 'output', s.output_json) ORDER BY s.created_at, s.id),
-						'[]'::jsonb
-					)
-					FROM step_executions s
-					JOIN node n ON n.id = s.node_id
-					WHERE s.run_id = run.id AND s.status = 'succeeded' AND n.kind = $3
-				) AS outputs,
-				f.id AS failed_step_id, f.node_id AS failed_node_id, f.node_name AS failed_node_name, f.node_kind AS failed_node_kind,
-				f.error_code AS failed_error_code, f.error AS failed_error
-			FROM run
-			LEFT JOIN LATERAL (
-				SELECT s.id, s.node_id, n.name AS node_name, n.kind AS node_kind, a.error_code, a.error
-				FROM step_executions s
-				LEFT JOIN node n ON n.id = s.node_id
+		const result = await this.asUser(ownerId, (client) =>
+			client.query<
+				RunRecordRow & {
+					trigger_payload_json: unknown;
+					outputs: RunOutput[];
+					failed_step_id: string | null;
+					failed_node_id: string;
+					failed_node_name: string | null;
+					failed_node_kind: string | null;
+					failed_error_code: string | null;
+					failed_error: string | null;
+				}
+			>(
+				`
+				WITH run AS (${OWNED_RUN}),
+				node AS (${RUN_NODES})
+				SELECT run.id, run.workflow_id, run.workflow_name, run.version, run.is_test, run.status, run.rerun_of_run_id,
+					run.created_at, run.started_at, run.finished_at, run.cancellation_requested_at, run.trigger_payload_json,
+					(
+						SELECT COALESCE(
+							jsonb_agg(jsonb_build_object('nodeId', s.node_id, 'nodeName', n.name, 'output', s.output_json) ORDER BY s.created_at, s.id),
+							'[]'::jsonb
+						)
+						FROM step_executions s
+						JOIN node n ON n.id = s.node_id
+						WHERE s.run_id = run.id AND s.status = 'succeeded' AND n.kind = $3
+					) AS outputs,
+					f.id AS failed_step_id, f.node_id AS failed_node_id, f.node_name AS failed_node_name, f.node_kind AS failed_node_kind,
+					f.error_code AS failed_error_code, f.error AS failed_error
+				FROM run
 				LEFT JOIN LATERAL (
-					SELECT status, error, error_code, finished_at
-					FROM step_attempts
-					WHERE step_execution_id = s.id
-					ORDER BY attempt_no DESC
+					SELECT s.id, s.node_id, n.name AS node_name, n.kind AS node_kind, a.error_code, a.error
+					FROM step_executions s
+					LEFT JOIN node n ON n.id = s.node_id
+					LEFT JOIN LATERAL (
+						SELECT status, error, error_code, finished_at
+						FROM step_attempts
+						WHERE step_execution_id = s.id
+						ORDER BY attempt_no DESC
+						LIMIT 1
+					) a ON true
+					WHERE s.run_id = run.id AND s.status = 'failed_terminal'
+					ORDER BY
+						COALESCE(a.status = 'failed_terminal' AND a.finished_at = run.finished_at AND a.error_code IS DISTINCT FROM $4, false) DESC,
+						COALESCE(a.status = 'failed_terminal', false) DESC,
+						a.finished_at NULLS LAST,
+						s.created_at,
+						s.id
 					LIMIT 1
-				) a ON true
-				WHERE s.run_id = run.id AND s.status = 'failed_terminal'
-				ORDER BY
-					COALESCE(a.status = 'failed_terminal' AND a.finished_at = run.finished_at AND a.error_code IS DISTINCT FROM $4, false) DESC,
-					COALESCE(a.status = 'failed_terminal', false) DESC,
-					a.finished_at NULLS LAST,
-					s.created_at,
-					s.id
-				LIMIT 1
-			) f ON run.status = 'failed'
-			`,
-			[ownerId, runId, END_NODE_KIND, ABANDONED_CODE],
+				) f ON run.status = 'failed'
+				`,
+				[ownerId, runId, END_NODE_KIND, ABANDONED_CODE],
+			),
 		);
 
 		const row = result.rows[0];
@@ -1542,41 +1590,43 @@ export class DatabaseClient {
 	private async readSteps(ownerId: string, runId: string, stepId: string | null): Promise<Array<{ step: StepRecord; input: unknown; output: unknown }> | null> {
 		// One row per attempt, and one for a step without attempts. A run without
 		// a step to return still comes back as one row, without a step.
-		const result = await this.pool.query<{
-			id: string | null;
-			node_id: string;
-			node_name: string | null;
-			node_kind: string | null;
-			status: StepExecution["status"];
-			created_at: Date;
-			finished_at: Date | null;
-			input_json: unknown;
-			output_json: unknown;
-			attempt_no: number | null;
-			attempt_status: StepAttempt["status"];
-			attempt_started_at: Date;
-			attempt_finished_at: Date | null;
-			error_code: string | null;
-			error: string | null;
-		}>(
-			`
-			WITH run AS (${OWNED_RUN}),
-			node AS (${RUN_NODES})
-			SELECT s.id, s.node_id, n.name AS node_name, n.kind AS node_kind, s.status,
-				COALESCE(s.created_at, run.created_at) AS created_at,
-				-- A step is written for the last time when it reaches its last status.
-				CASE WHEN s.status IN ('succeeded', 'skipped', 'failed_terminal') THEN COALESCE(s.updated_at, s.created_at, run.created_at) END AS finished_at,
-				${stepId === null ? "NULL::jsonb AS input_json, NULL::jsonb AS output_json" : "s.input_json, s.output_json"},
-				a.attempt_no, a.status AS attempt_status,
-				COALESCE(a.started_at, a.created_at, s.created_at, run.created_at) AS attempt_started_at,
-				a.finished_at AS attempt_finished_at, a.error_code, a.error
-			FROM run
-			LEFT JOIN step_executions s ON s.run_id = run.id AND ($3::uuid IS NULL OR s.id = $3::uuid)
-			LEFT JOIN node n ON n.id = s.node_id
-			LEFT JOIN step_attempts a ON a.step_execution_id = s.id
-			ORDER BY s.created_at, s.id, a.attempt_no
-			`,
-			[ownerId, runId, stepId],
+		const result = await this.asUser(ownerId, (client) =>
+			client.query<{
+				id: string | null;
+				node_id: string;
+				node_name: string | null;
+				node_kind: string | null;
+				status: StepExecution["status"];
+				created_at: Date;
+				finished_at: Date | null;
+				input_json: unknown;
+				output_json: unknown;
+				attempt_no: number | null;
+				attempt_status: StepAttempt["status"];
+				attempt_started_at: Date;
+				attempt_finished_at: Date | null;
+				error_code: string | null;
+				error: string | null;
+			}>(
+				`
+				WITH run AS (${OWNED_RUN}),
+				node AS (${RUN_NODES})
+				SELECT s.id, s.node_id, n.name AS node_name, n.kind AS node_kind, s.status,
+					COALESCE(s.created_at, run.created_at) AS created_at,
+					-- A step is written for the last time when it reaches its last status.
+					CASE WHEN s.status IN ('succeeded', 'skipped', 'failed_terminal') THEN COALESCE(s.updated_at, s.created_at, run.created_at) END AS finished_at,
+					${stepId === null ? "NULL::jsonb AS input_json, NULL::jsonb AS output_json" : "s.input_json, s.output_json"},
+					a.attempt_no, a.status AS attempt_status,
+					COALESCE(a.started_at, a.created_at, s.created_at, run.created_at) AS attempt_started_at,
+					a.finished_at AS attempt_finished_at, a.error_code, a.error
+				FROM run
+				LEFT JOIN step_executions s ON s.run_id = run.id AND ($3::uuid IS NULL OR s.id = $3::uuid)
+				LEFT JOIN node n ON n.id = s.node_id
+				LEFT JOIN step_attempts a ON a.step_execution_id = s.id
+				ORDER BY s.created_at, s.id, a.attempt_no
+				`,
+				[ownerId, runId, stepId],
+			),
 		);
 		if (result.rows.length === 0) return null;
 

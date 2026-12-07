@@ -1,0 +1,417 @@
+import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
+import { DatabaseClient, USER_ID_SETTING, type Lease, type StartedRun } from "../queries.js";
+import { createTestDatabase, seedUser, type TestDatabase } from "../testing.js";
+import { recordingPool, type RecordingPool, type SentStatement } from "./recordingPool.js";
+
+// Integration tests: need a real PostgreSQL. Skipped unless TEST_DATABASE_URL
+// points at a disposable server (see testing.ts).
+const url = process.env.TEST_DATABASE_URL;
+
+const NOT_AN_ID = "not-a-uuid";
+const nodeId = (n: number): string => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+const NODE = { trigger: nodeId(1), next: nodeId(2), skipped: nodeId(3) };
+const position = { x: 0, y: 0 };
+
+// The database does not read edges: the tests below decide what follows a step.
+const definition = {
+	schemaVersion: 1,
+	nodes: [
+		{ id: NODE.trigger, name: "start", kind: "manualTrigger", config: {}, position },
+		{ id: NODE.next, name: "done", kind: "end", config: {}, position },
+		{ id: NODE.skipped, kind: "end", config: {}, position },
+	],
+	edges: [],
+};
+
+const noProblems = (): never[] => [];
+const findTrigger = (): string => NODE.trigger;
+
+/** The statement that says whose rows a transaction works on. The user is its only parameter. */
+const STATE_USER = "SELECT set_config('tinyflow.user_id', $1, true)";
+
+/** A setting that holds no user: never set on the connection, or set for a transaction that is over. */
+const NO_USER = [null, ""];
+
+/** What a call works on: one user with a workflow (draft at revision 1, version 1), a queued run of it, and a canceled one. */
+interface Fixture {
+	owner: string;
+	workflowId: string;
+	runId: string;
+	/** The trigger step of `runId`, pending. */
+	stepId: string;
+	finishedRunId: string;
+}
+
+interface Method {
+	name: string;
+	/** A call that goes through. Returns what tells that it did. */
+	call: (db: DatabaseClient, f: Fixture) => Promise<unknown>;
+	went: unknown;
+	/** A call the database refuses in the middle: an id that is none, a cursor that is no time, a name that is too long. */
+	refused: (db: DatabaseClient, f: Fixture) => Promise<unknown>;
+}
+
+const status = (result: { status: string }): string => result.status;
+
+/** The seventeen methods that take a user. Section 1 of PHASE_3_PLAN.md counts eleven single statements and six transactions. */
+const METHODS: Method[] = [
+	{
+		name: "createWorkflow",
+		call: async (db, f) => (await db.createWorkflow(f.owner, { name: "New" })).name,
+		went: "New",
+		refused: (db, f) => db.createWorkflow(f.owner, { name: "x".repeat(256) }),
+	},
+	{
+		name: "listWorkflows",
+		call: async (db, f) => (await db.listWorkflows(f.owner, { archived: false, limit: 10 })).workflows.length,
+		went: 1,
+		refused: (db, f) => db.listWorkflows(f.owner, { archived: false, limit: 10, after: { createdAt: "not a time", id: f.workflowId } }),
+	},
+	{
+		name: "getWorkflow",
+		call: async (db, f) => (await db.getWorkflow(f.owner, f.workflowId))?.id === f.workflowId,
+		went: true,
+		refused: (db, f) => db.getWorkflow(f.owner, NOT_AN_ID),
+	},
+	{
+		name: "updateWorkflow",
+		call: async (db, f) => (await db.updateWorkflow(f.owner, f.workflowId, { name: "Renamed" }))?.name,
+		went: "Renamed",
+		refused: (db, f) => db.updateWorkflow(f.owner, NOT_AN_ID, { name: "Renamed" }),
+	},
+	{
+		name: "getDraft",
+		call: async (db, f) => (await db.getDraft(f.owner, f.workflowId))?.revision,
+		went: 1,
+		refused: (db, f) => db.getDraft(f.owner, NOT_AN_ID),
+	},
+	{
+		name: "saveDraft",
+		call: async (db, f) => status(await db.saveDraft(f.owner, f.workflowId, { definition, revision: 1 })),
+		went: "saved",
+		refused: (db, f) => db.saveDraft(f.owner, NOT_AN_ID, { definition, revision: 1 }),
+	},
+	{
+		name: "publishDraft",
+		call: async (db, f) => status(await db.publishDraft(f.owner, f.workflowId, { validate: noProblems })),
+		went: "published",
+		refused: (db, f) => db.publishDraft(f.owner, NOT_AN_ID, { validate: noProblems }),
+	},
+	{
+		name: "listVersions",
+		call: async (db, f) => (await db.listVersions(f.owner, f.workflowId, { limit: 10 }))?.versions.length,
+		went: 1,
+		refused: (db, f) => db.listVersions(f.owner, NOT_AN_ID, { limit: 10 }),
+	},
+	{
+		name: "getVersion",
+		call: async (db, f) => (await db.getVersion(f.owner, f.workflowId, 1))?.version,
+		went: 1,
+		refused: (db, f) => db.getVersion(f.owner, NOT_AN_ID, 1),
+	},
+	{
+		name: "startRun",
+		call: async (db, f) => status(await db.startRun(f.owner, f.workflowId, { payload: { n: 2 }, idempotencyKey: "key", findTrigger })),
+		went: "started",
+		refused: (db, f) => db.startRun(f.owner, NOT_AN_ID, { findTrigger }),
+	},
+	{
+		name: "createTestRun",
+		call: async (db, f) => status(await db.createTestRun(f.owner, f.workflowId, { idempotencyKey: "key", validate: noProblems, findTrigger })),
+		went: "started",
+		refused: (db, f) => db.createTestRun(f.owner, NOT_AN_ID, { validate: noProblems, findTrigger }),
+	},
+	{
+		name: "rerunRun",
+		call: async (db, f) => status(await db.rerunRun(f.owner, f.finishedRunId, { version: "same", idempotencyKey: "key", findTrigger })),
+		went: "started",
+		refused: (db, f) => db.rerunRun(f.owner, NOT_AN_ID, { version: "same", findTrigger }),
+	},
+	{
+		name: "cancelRun",
+		call: async (db, f) => status(await db.cancelRun(f.owner, f.runId)),
+		went: "accepted",
+		refused: (db, f) => db.cancelRun(f.owner, NOT_AN_ID),
+	},
+	{
+		name: "listRuns",
+		call: async (db, f) => (await db.listRuns(f.owner, { limit: 10 })).runs.length,
+		went: 2,
+		refused: (db, f) => db.listRuns(f.owner, { workflowId: NOT_AN_ID, limit: 10 }),
+	},
+	{
+		name: "getRun",
+		call: async (db, f) => (await db.getRun(f.owner, f.runId))?.id === f.runId,
+		went: true,
+		refused: (db, f) => db.getRun(f.owner, NOT_AN_ID),
+	},
+	{
+		name: "listSteps",
+		call: async (db, f) => (await db.listSteps(f.owner, f.runId))?.length,
+		went: 1,
+		refused: (db, f) => db.listSteps(f.owner, NOT_AN_ID),
+	},
+	{
+		name: "getStep",
+		call: async (db, f) => (await db.getStep(f.owner, f.runId, f.stepId))?.id === f.stepId,
+		went: true,
+		refused: (db, f) => db.getStep(f.owner, f.runId, NOT_AN_ID),
+	},
+];
+
+/**
+ * Step 4 of Phase 3: every method of the API that takes a user runs in a
+ * transaction that begins by stating that user, in the setting the policies
+ * of row-level security read. The worker's methods state none.
+ *
+ * The methods run against a real database, as the roles the services connect
+ * as, through a pool that records what is sent (recordingPool.ts). What a
+ * method returns is the business of the other test files; here it is only
+ * looked at to know that the call went the whole way.
+ */
+describe.skipIf(!url)("DatabaseClient stating its user", () => {
+	let t: TestDatabase;
+	let api: RecordingPool;
+	let worker: RecordingPool;
+	let apiDb: DatabaseClient;
+	let workerDb: DatabaseClient;
+
+	beforeAll(async () => {
+		t = await createTestDatabase(url as string);
+		api = recordingPool(t.api.pool);
+		worker = recordingPool(t.worker.pool);
+		apiDb = new DatabaseClient(api.pool);
+		workerDb = new DatabaseClient(worker.pool);
+	});
+
+	afterAll(async () => {
+		await t?.destroy();
+	});
+
+	beforeEach(async () => {
+		await t.pool.query("TRUNCATE workflows CASCADE");
+	});
+
+	function runOf(result: { status: string; run?: StartedRun }): string {
+		if (result.status !== "started" || !result.run) throw new Error(`Expected a run to be started, got ${result.status}`);
+		return result.run.id;
+	}
+
+	/** Built through the API's own methods on the pool that is not recorded, then the record is emptied. */
+	async function fixture(): Promise<Fixture> {
+		const owner = await seedUser(t.pool);
+		const { id: workflowId } = await t.api.db.createWorkflow(owner, { name: "Invoices", definition });
+		await t.api.db.publishDraft(owner, workflowId, { validate: noProblems });
+
+		const finishedRunId = runOf(await t.api.db.startRun(owner, workflowId, { payload: { n: 0 }, findTrigger }));
+		// Nobody holds its job, so the cancel ends it at once.
+		await t.api.db.cancelRun(owner, finishedRunId);
+
+		const runId = runOf(await t.api.db.startRun(owner, workflowId, { payload: { n: 1 }, findTrigger }));
+		const step = await t.pool.query<{ id: string }>("SELECT id FROM step_executions WHERE run_id = $1", [runId]);
+
+		api.clear();
+		worker.clear();
+		return { owner, workflowId, runId, stepId: step.rows[0].id, finishedRunId };
+	}
+
+	/**
+	 * What every call of the seventeen must look like on the wire: one
+	 * connection taken, `BEGIN`, the user, the method's own statements, the end
+	 * of the transaction, and the connection given back without a user on it.
+	 * Returns the method's own statements.
+	 */
+	async function expectOneTransactionOf(user: string, end: "COMMIT" | "ROLLBACK"): Promise<SentStatement[]> {
+		await api.settled();
+		const { sent, returned } = api;
+
+		expect(sent.slice(0, 2).map((statement) => statement.text)).toEqual(["BEGIN", STATE_USER]);
+		expect(sent[1].params).toEqual([user]);
+		expect(sent[sent.length - 1].text).toBe(end);
+
+		const own = sent.slice(2, -1);
+		expect(own.length).toBeGreaterThan(0);
+		for (const statement of own) {
+			expect(statement.text).not.toMatch(/^\s*(BEGIN|START|COMMIT|END|ROLLBACK|ABORT|SET|RESET)\b|set_config/i);
+		}
+
+		// The server's own word for it: no user before the transaction says one, and that user for the first statement after.
+		expect(NO_USER).toContain(sent[0].user);
+		expect(NO_USER).toContain(sent[1].user);
+		expect(own[0].user).toBe(user);
+
+		expect(new Set(sent.map((statement) => statement.connection)).size).toBe(1);
+		expect(returned).toHaveLength(1);
+		expect(returned[0].connection).toBe(sent[0].connection);
+		expect(NO_USER).toContain(returned[0].user);
+
+		return own;
+	}
+
+	describe("the name of the setting", () => {
+		it("is tinyflow.user_id", () => {
+			expect(USER_ID_SETTING).toBe("tinyflow.user_id");
+		});
+	});
+
+	describe("the methods that take a user", () => {
+		it("are the seventeen of the table above, and the two private ones they go through", () => {
+			// A method that takes a user has `ownerId` as its first parameter. One that
+			// is added and not listed here is not tested below.
+			const prototype = DatabaseClient.prototype as unknown as Record<string, unknown>;
+			const takeUser = Object.getOwnPropertyNames(prototype).filter((name) => /^(async\s+)?\w+\(\s*ownerId\b/.test(String(prototype[name])));
+
+			expect(METHODS).toHaveLength(17);
+			expect(takeUser.sort()).toEqual([...METHODS.map((method) => method.name), "asUser", "readSteps"].sort());
+		});
+
+		describe.each(METHODS)("$name", ({ call, went, refused }) => {
+			it("states the user after BEGIN and before anything else, on one connection, and leaves no user behind", async () => {
+				const f = await fixture();
+
+				expect(await call(apiDb, f)).toEqual(went);
+
+				const own = await expectOneTransactionOf(f.owner, "COMMIT");
+				// The user holds for every statement of the method, and up to the commit.
+				for (const statement of [...own, api.sent[api.sent.length - 1]]) {
+					expect(statement.user, statement.text).toBe(f.owner);
+				}
+			});
+
+			it("leaves no user behind when the database refuses a statement", async () => {
+				const f = await fixture();
+
+				await expect(refused(apiDb, f)).rejects.toMatchObject({ code: expect.stringMatching(/^(22|23)/) });
+
+				await expectOneTransactionOf(f.owner, "ROLLBACK");
+				expect(api.sent.some((statement) => statement.text === "COMMIT")).toBe(false);
+			});
+		});
+
+		it("leave no user behind when a function they were handed throws", async () => {
+			const f = await fixture();
+			const broken = new Error("the validator broke");
+
+			await expect(
+				apiDb.publishDraft(f.owner, f.workflowId, {
+					validate: () => {
+						throw broken;
+					},
+				}),
+			).rejects.toBe(broken);
+
+			await expectOneTransactionOf(f.owner, "ROLLBACK");
+			expect(await t.api.db.listVersions(f.owner, f.workflowId, { limit: 10 })).toMatchObject({ versions: [{ version: 1 }] });
+		});
+
+		it("ask the database nothing when a list is refused for its limit", async () => {
+			const f = await fixture();
+
+			await expect(apiDb.listWorkflows(f.owner, { archived: false, limit: 0 })).rejects.toThrow(RangeError);
+			await expect(apiDb.listVersions(f.owner, f.workflowId, { limit: 0 })).rejects.toThrow(RangeError);
+			await expect(apiDb.listRuns(f.owner, { limit: 0 })).rejects.toThrow(RangeError);
+
+			await api.settled();
+			expect(api.sent).toEqual([]);
+			expect(api.returned).toEqual([]);
+		});
+
+		it("state the user of each call when two users call at the same time", async () => {
+			const alice = await fixture();
+			const bob = await fixture();
+			api.clear();
+
+			await Promise.all([
+				apiDb.getWorkflow(alice.owner, alice.workflowId),
+				apiDb.cancelRun(bob.owner, bob.runId),
+				apiDb.listRuns(alice.owner, { limit: 10 }),
+				apiDb.getDraft(bob.owner, bob.workflowId),
+			]);
+			await api.settled();
+
+			// Four calls in progress at once: four connections, each with one transaction of one user.
+			const connections = [...new Set(api.sent.map((statement) => statement.connection))];
+			expect(connections).toHaveLength(4);
+
+			const users: string[] = [];
+			for (const connection of connections) {
+				const sent = api.sent.filter((statement) => statement.connection === connection);
+				expect(sent.slice(0, 2).map((statement) => statement.text)).toEqual(["BEGIN", STATE_USER]);
+				expect(sent[sent.length - 1].text).toBe("COMMIT");
+
+				const user = sent[1].params[0] as string;
+				users.push(user);
+				for (const statement of sent.slice(2)) {
+					expect(statement.user, statement.text).toBe(user);
+				}
+			}
+			expect(users.sort()).toEqual([alice.owner, alice.owner, bob.owner, bob.owner].sort());
+
+			expect(api.returned).toHaveLength(4);
+			for (const connection of api.returned) {
+				expect(NO_USER).toContain(connection.user);
+			}
+		});
+	});
+
+	describe("the worker's methods", () => {
+		/** Claims the one job there is and starts an attempt on it. */
+		async function begin(): Promise<Lease & { attemptNo: number }> {
+			const job = await workerDb.claimJob("w1", 30);
+			if (!job) throw new Error("Expected a job to claim");
+			const lease: Lease = { jobId: job.id, workerId: "w1", leaseToken: job.lease_token, stepExecutionId: job.step_execution_id };
+
+			const attempt = await workerDb.beginAttempt(lease);
+			if (!attempt) throw new Error("Expected the attempt to start");
+			return { ...lease, attemptNo: attempt.attemptNo };
+		}
+
+		async function expectNoUserStated(): Promise<void> {
+			await worker.settled();
+
+			expect(worker.sent.length).toBeGreaterThan(0);
+			for (const statement of worker.sent) {
+				expect(statement.text).not.toMatch(/set_config|tinyflow\.user_id/);
+				expect(NO_USER, statement.text).toContain(statement.user);
+			}
+			for (const connection of worker.returned) {
+				expect(NO_USER).toContain(connection.user);
+			}
+		}
+
+		it("state no user: claiming a job, beginning an attempt, loading the step, completing it", async () => {
+			const f = await fixture();
+
+			const held = await begin();
+			const context = await workerDb.loadStepContext(held.stepExecutionId);
+			await workerDb.completeStep({ ...held, output: { ok: true }, next: [{ nodeId: NODE.next, input: { ok: true } }], skippedNodeIds: [NODE.skipped] });
+
+			expect(context.runId).toBe(f.runId);
+			expect((await t.api.db.listSteps(f.owner, f.runId))?.map((step) => step.status).sort()).toEqual(["pending", "skipped", "succeeded"]);
+			await expectNoUserStated();
+			// Every statement of the four methods is in the record: the two transactions among them.
+			expect(worker.sent.filter((statement) => statement.text === "BEGIN")).toHaveLength(2);
+			expect(worker.sent.filter((statement) => statement.text === "COMMIT")).toHaveLength(2);
+		});
+
+		it("state no user: failing a step", async () => {
+			const f = await fixture();
+
+			const held = await begin();
+			await workerDb.failStep({ ...held, error: "boom", errorCode: "NODE_FAILED" });
+
+			expect((await t.api.db.getRun(f.owner, f.runId))?.status).toBe("failed");
+			await expectNoUserStated();
+		});
+
+		it("state no user when the write is refused", async () => {
+			await fixture();
+
+			const held = await begin();
+			await expect(workerDb.completeStep({ ...held, leaseToken: held.leaseToken + 1, output: null, next: [], skippedNodeIds: [] })).rejects.toThrow(/no longer held/);
+
+			await expectNoUserStated();
+			expect(worker.sent[worker.sent.length - 1].text).toBe("ROLLBACK");
+		});
+	});
+});

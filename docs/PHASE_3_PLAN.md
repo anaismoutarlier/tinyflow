@@ -1,6 +1,6 @@
 # Phase 3 — Row-Level Security: Implementation Plan
 
-**Status (2026-12-07): approved; steps 1 to 3 are done, step 4 is next and waits for a go-ahead.** All twelve decisions in [section 3](#3-decisions-needed-before-coding) (R1–R12) were approved as recommended on 2026-12-04, and with them the full phase rather than a reduced one. The steps in [section 4](#4-steps) follow the recommendation in every row; what a step would have been under another answer to R1 or R3 is kept in the text for the record.
+**Status (2026-12-07): approved; steps 1 to 4 are done, step 5 is next and waits for a go-ahead.** All twelve decisions in [section 3](#3-decisions-needed-before-coding) (R1–R12) were approved as recommended on 2026-12-04, and with them the full phase rather than a reduced one. The steps in [section 4](#4-steps) follow the recommendation in every row; what a step would have been under another answer to R1 or R3 is kept in the text for the record.
 
 **Scope:** [spec.md §14](spec.md#14-roadmap) (Phase 3) and the outline in [system-design.md §12.1](system-design.md#121-database-access). The five points that outline leaves open are listed in [PHASE_2_HANDOFF.md §4](PHASE_2_HANDOFF.md). This document settles them, adds the choices that only became visible when reading the code and trying the policies on a scratch database, and gives the order of work.
 
@@ -190,6 +190,33 @@ Every step is test-first: the failing tests are written before the code. Every s
 - The helper in `DatabaseClient`; the seventeen methods use it. The setting's name is a constant in `packages/database`.
 - Tests first, on a real database with a pool that records what is sent: for each of the seventeen methods, `set_config` with the caller's ID comes after `BEGIN` and before any other statement, on the same connection; the setting is gone after the method returns, also when it throws; the worker's methods state no user.
 - The cost is measured as in section 2.2 and reported in the check-in.
+
+**Done 2026-12-07.** Not committed at the time of writing (HEAD `bc50be9`, which holds step 3).
+
+- **The helper.** `asUser(ownerId, fn)` in `DatabaseClient` (`packages/database/src/queries.ts`), private. It is the existing `transaction` with one statement in front of what the method does: `SELECT set_config('tinyflow.user_id', $1, true)`, the user's ID as its parameter. The name of the setting is the constant `USER_ID_SETTING`, exported from `packages/database`.
+- **The seventeen methods.** The six transactions call `asUser` where they called `transaction`. The eleven single statements send their statement inside `asUser`; `listSteps` and `getStep` share one statement (`readSteps`), so ten places changed. No SQL changed: every owner filter is where it was. A check that is made before the database is asked (the limit of the three lists) is still made first, and such a call sends nothing. The worker's five methods, `query`, and `transaction` are as they were. No code outside `packages/database` changed.
+- **Test first.** With the tests written and no code, 39 of 42 failed: 38 for what they were written for, and one through a mistake in the test (it expected an order among steps that are created together), corrected before the code was written. The three that passed describe what does not change: a list refused for its limit, and two of the worker's.
+- **Result.** 2,142 tests pass with a database, none skipped (database 547, the rest unchanged); `pnpm typecheck` is clean.
+    - `recordingPool.ts` (in `__tests__`) wraps a real pool. It records each statement with its connection, and each connection that goes back to the pool. Before each statement and before each return it asks the server, on that connection, what `tinyflow.user_id` is. The tests therefore read the setting from PostgreSQL and do not only compare text.
+    - `statedUser.test.ts` (new, 42 tests), as `tinyflow_api` and `tinyflow_worker`. For each of the seventeen methods, a call that goes through: one connection taken; `BEGIN`; the `set_config` with the caller's ID; then the method's statements, each sent while the server holds that ID; `COMMIT`; the connection back in the pool without a user. For each of the seventeen, a call the database refuses in the middle (an ID that is none, a cursor that is no time, a name that is too long): the same beginning, `ROLLBACK`, no `COMMIT`, no user left. One call whose validator throws: the same. Four calls of two users at the same time: four connections, each with its own user from the `set_config` to the `COMMIT`. The worker's five methods, also when a write is refused: no `set_config`, and no user on the connection at any statement.
+    - One test closes the list: the methods of `DatabaseClient` whose first parameter is `ownerId` are the seventeen of the test's table and the two private ones they go through (`asUser`, `readSteps`). A method that is added and not tested fails it.
+- **The cost,** measured as in section 2.2 (through `pg`, as `tinyflow_api`, 2,000 calls each after 300 to warm up, localhost, median, three rounds), with the statement of `getWorkflow` on a database with 51 workflows:
+
+    | | Median (three rounds) |
+    | --- | --- |
+    | One statement on the pool | 0.54 – 0.58 ms |
+    | `BEGIN`, `set_config`, the statement, `COMMIT`, by hand | 1.35 – 1.48 ms |
+    | `getWorkflow` as it is now | 1.37 – 1.56 ms |
+    | `listWorkflows` (limit 20) as it is now | 1.73 – 1.84 ms |
+
+    Stating the user costs 0.8 to 0.9 ms per call here, against the 0.7 ms of section 2.2. Everything was slower on this day (one statement 0.56 ms against 0.32 ms), and the proportion is the same or better: 2.4 to 2.7 times one statement, against 3.1 times. The helper adds nothing measurable to the four statements sent by hand. A route that calls two methods pays twice (R4: one transaction per method, not per request).
+- **Judgment calls.**
+    - *Names.* `asUser` for the helper, `USER_ID_SETTING` for the constant, which lives in `queries.ts` next to the code that uses it.
+    - *The text of the statement.* The name of the setting is written into the text from the constant; the user's ID is a bound parameter. The statement reads in a server log as R4 writes it.
+    - *The tests ask the server.* The plan asks for a pool that records what is sent. The pool also reads the setting before each statement, which is what the policies of step 5 will do. A `set_config` with the right text and no effect would pass a comparison of text.
+    - *The method that reads its own source.* The test that closes the list finds the methods by the name of their first parameter. It depends on that name staying `ownerId`.
+    - *Indentation.* A statement inside `asUser` sits one level deeper, so the diff of `queries.ts` changes 477 lines; `git diff -w` shows the 86 that are not indentation.
+- **Left for later.** The comment on `USER_ID_SETTING` says that nothing in the database reads it yet; step 5 changes that sentence. `system-design.md` §12.1 still describes the setting as something to come; step 6.
 
 ### Step 5 — Migration `008`: the policies
 
