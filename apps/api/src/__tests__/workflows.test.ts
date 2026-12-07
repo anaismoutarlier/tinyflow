@@ -233,7 +233,7 @@ describe.skipIf(!url)("workflow routes", () => {
 	const one = async <T>(sql: string, params: unknown[] = []): Promise<T> => (await t.pool.query(sql, params)).rows[0] as T;
 	const workflowCount = async () => (await one<{ n: number }>("SELECT count(*)::int AS n FROM workflows")).n;
 	const publish = (workflowId: string, version: number) =>
-		t.pool.query("INSERT INTO workflow_versions (workflow_id, version, definition_json) VALUES ($1, $2, '{}'::jsonb)", [workflowId, version]);
+		t.pool.query("INSERT INTO workflow_versions (workflow_id, owner_id, version, definition_json) VALUES ($1, (SELECT owner_id FROM workflows WHERE id = $1), $2, '{}'::jsonb)", [workflowId, version]);
 
 	const names = (page: WorkflowListResponse) => page.workflows.map((workflow) => workflow.name);
 
@@ -669,8 +669,9 @@ describe.skipIf(!url)("workflow routes", () => {
 				name,
 				createdAt,
 			]);
-			await t.pool.query("INSERT INTO workflow_drafts (workflow_id, definition_json, updated_at) VALUES ($1, $2::jsonb, $3::timestamptz)", [
+			await t.pool.query("INSERT INTO workflow_drafts (workflow_id, owner_id, definition_json, updated_at) VALUES ($1, $2, $3::jsonb, $4::timestamptz)", [
 				workflowId,
+				owner.id,
 				JSON.stringify(draftOf(workflowId, [], [])),
 				createdAt,
 			]);
@@ -683,9 +684,9 @@ describe.skipIf(!url)("workflow routes", () => {
 				`WITH w AS (
 					INSERT INTO workflows (owner_id, name, created_at)
 					SELECT $1::uuid, n::text, '2026-01-01T00:00:00Z'::timestamptz + n * INTERVAL '1 minute' FROM generate_series(1, $2::int) AS n
-					RETURNING id
+					RETURNING id, owner_id
 				)
-				INSERT INTO workflow_drafts (workflow_id, definition_json) SELECT id, '{}'::jsonb FROM w`,
+				INSERT INTO workflow_drafts (workflow_id, owner_id, definition_json) SELECT id, owner_id, '{}'::jsonb FROM w`,
 				[owner.id, count],
 			);
 		}
@@ -738,15 +739,15 @@ describe.skipIf(!url)("workflow routes", () => {
 		it("reports the run created last, with its status and mode, and counts test runs", async () => {
 			const ran = await insertWorkflow(alice, "ran", "2026-01-01T10:00:00Z");
 			const tested = await insertWorkflow(alice, "tested", "2026-01-02T10:00:00Z");
-			const version = (await one<{ id: string }>("INSERT INTO workflow_versions (workflow_id, version, definition_json) VALUES ($1, 1, '{}'::jsonb) RETURNING id", [ran])).id;
+			const version = (await one<{ id: string }>("INSERT INTO workflow_versions (workflow_id, owner_id, version, definition_json) VALUES ($1, (SELECT owner_id FROM workflows WHERE id = $1), 1, '{}'::jsonb) RETURNING id", [ran])).id;
 			const testedVersion = (
-				await one<{ id: string }>("INSERT INTO workflow_versions (workflow_id, version, definition_json) VALUES ($1, 1, '{}'::jsonb) RETURNING id", [tested])
+				await one<{ id: string }>("INSERT INTO workflow_versions (workflow_id, owner_id, version, definition_json) VALUES ($1, (SELECT owner_id FROM workflows WHERE id = $1), 1, '{}'::jsonb) RETURNING id", [tested])
 			).id;
-			const snapshot = (await one<{ id: string }>("INSERT INTO draft_snapshots (workflow_id, definition_json) VALUES ($1, '{}'::jsonb) RETURNING id", [tested])).id;
+			const snapshot = (await one<{ id: string }>("INSERT INTO draft_snapshots (workflow_id, owner_id, definition_json) VALUES ($1, (SELECT owner_id FROM workflows WHERE id = $1), '{}'::jsonb) RETURNING id", [tested])).id;
 			const run = async (workflowId: string, reference: { version?: string; snapshot?: string }, status: string, createdAt: string) =>
 				(
 					await one<{ id: string }>(
-						"INSERT INTO runs (workflow_id, workflow_version_id, draft_snapshot_id, status, created_at) VALUES ($1, $2, $3, $4, $5::timestamptz) RETURNING id",
+						"INSERT INTO runs (workflow_id, owner_id, workflow_version_id, draft_snapshot_id, status, created_at) VALUES ($1, (SELECT owner_id FROM workflows WHERE id = $1), $2, $3, $4, $5::timestamptz) RETURNING id",
 						[workflowId, reference.version ?? null, reference.snapshot ?? null, status, createdAt],
 					)
 				).id;

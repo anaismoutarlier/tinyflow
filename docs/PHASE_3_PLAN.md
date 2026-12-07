@@ -1,0 +1,197 @@
+# Phase 3 — Row-Level Security: Implementation Plan
+
+**Status (2026-12-04): approved; steps 1 and 2 are done, step 3 is next and waits for a go-ahead.** All twelve decisions in [section 3](#3-decisions-needed-before-coding) (R1–R12) were approved as recommended on 2026-12-04, and with them the full phase rather than a reduced one. The steps in [section 4](#4-steps) follow the recommendation in every row; what a step would have been under another answer to R1 or R3 is kept in the text for the record.
+
+**Scope:** [spec.md §14](spec.md#14-roadmap) (Phase 3) and the outline in [system-design.md §12.1](system-design.md#121-database-access). The five points that outline leaves open are listed in [PHASE_2_HANDOFF.md §4](PHASE_2_HANDOFF.md). This document settles them, adds the choices that only became visible when reading the code and trying the policies on a scratch database, and gives the order of work.
+
+**Done when** ([spec.md §14](spec.md#14-roadmap)): a query sent with the API's role and without an owner filter returns only the current user's rows, and none when no user is stated. The complete test suite passes with the policies switched on.
+
+**What it will not do** ([system-design.md §12.1](system-design.md#121-database-access)): protect against someone who holds the migration role's password, or the worker's if the worker is exempt (R2). It also does not check that the API states the right user: the API's role can state any user. It turns "every query must remember the filter" into "a query that forgets it returns nothing".
+
+---
+
+## 1. Where the code stands
+
+Read on 2026-12-04 at `3c35308`, working tree clean.
+
+| Area | Today | Consequence for Phase 3 |
+| --- | --- | --- |
+| Policies | No table has row-level security. Migrations `001`–`005` contain no function and no trigger. | Everything is new. |
+| Roles (migration `005`) | `tinyflow_api` and `tinyflow_worker`, 46 table privileges, pinned one by one in `roles.test.ts`. The same test asserts `rolbypassrls = false` for both. | Policies are written `TO` these roles. The table of privileges changes if R3 is approved. |
+| Owner columns | `workflows`, `sessions`, and `credentials` have `owner_id`. Eight tables do not: `workflow_drafts`, `workflow_versions`, `draft_snapshots`, `runs`, `trigger_deliveries` (children of a workflow), `step_executions` (child of a run), `step_attempts`, `jobs` (children of a step). | R1. The longest chain to an owner is `step_attempts` → `step_executions` → `runs` → `workflows`. |
+| The worker's role | No privilege on `workflows`. It inserts into `step_executions`, `step_attempts`, and `jobs`. | A policy that looks up the workflow cannot work for the worker as it stands. R1 and R2 depend on each other. |
+| Statements without a user | Four: the login reads `users` by username (`apps/api/src/auth.ts`); `SessionStore.validate`, `destroy`, and `deleteExpired` reach `sessions` by token hash or by expiry. `SessionStore.create` knows its user. | R3. `deleteExpired` is called by tests only (R12). |
+| `DatabaseClient`, owner-scoped | Seventeen methods take an `ownerId`. Eleven are a single statement on the pool: `createWorkflow`, `listWorkflows`, `getWorkflow`, `updateWorkflow`, `getDraft`, `listVersions`, `getVersion`, `listRuns`, `getRun`, `listSteps`, `getStep`. Six are transactions: `saveDraft`, `publishDraft`, `startRun`, `createTestRun`, `rerunRun`, `cancelRun`. | A transaction-local setting needs a transaction. The eleven have none (R4). |
+| `createWorkflow` | One statement that inserts the workflow and its draft in two CTEs. | Fails under a policy that looks up the workflow ([section 2](#2-what-was-tried-and-measured), check 5). |
+| `DatabaseClient`, without an owner | `claimJob`, `beginAttempt`, `loadStepContext`, `completeStep`, `failStep` are the worker's. `createRun` is called by tests only, to seed a run; it names no owner. | The worker's methods state no user (R2). `createRun` cannot run as a service once the policies exist (R8). |
+| The run list across workflows | No index serves it; about 20 ms on 200,000 runs ([system-design.md §11.4](system-design.md#114-runs), known limit). | R1 can remove this limit. |
+| Tests of `packages/database` | 284 calls go through `t.db`, the `DatabaseClient` of the role that owns the tables (7 files; 2 more calls in `worker.integration.test.ts`). On the throwaway server that role is a superuser. No policy applies to it. | "The complete suite passes with the policies on" would be true of these tests without testing anything. They must call through `t.api.db` and `t.worker.db` (R8). |
+| Tests of `apps/api` | Already run as `tinyflow_api` (`makeDatabaseTestApp`), with a fake session store. `login.test.ts` uses the real `SessionStore` and the real login on `t.api.pool`. | `login.test.ts` is where R3 shows. |
+| Test seeding | `seedUser`, `seedWorkflowVersion`, and about 31 `INSERT` statements in tests write through `t.pool`, the owner's connection. | Seeding keeps working: the owner is exempt (R7). With R1 the inserts name an owner. |
+| `checkRole` | Warns at startup when the role is a superuser or may create tables. | Says nothing when policies do not apply to the role (R11). |
+| The Docker stack | Not touched since November; has none of the migrations after `002`. | Not touched in this phase either. The migrations of this phase reach an existing installation through the setup step, like `005`. |
+
+Still open and not blocking: the Phase 2 review, the Phase 1 review of [PHASE_1_NODE_HARDENING.md §4](PHASE_1_NODE_HARDENING.md#4-implementation-notes), and the Docker verification.
+
+---
+
+## 2. What was tried and measured
+
+On 2026-12-04, on the throwaway PostgreSQL 16 server, in a scratch database with migrations `001`–`005` applied and policies written by hand. Nothing of this is in the repository; the scratch database is gone with the container. The numbers are from one machine (Docker on Windows, warm cache, the third run of each query); they show proportions, not absolutes.
+
+### 2.1 How PostgreSQL behaves
+
+| # | Tried | Result |
+| --- | --- | --- |
+| 1 | `current_setting('tinyflow.user_id', true)` on a connection that never set it | `NULL`. The policy matches no row. |
+| 2 | The same on the same connection after a transaction that set it with `set_config(…, true)` | The empty string, not `NULL`. A policy that casts it to `uuid` raises `invalid input syntax for type uuid: ""`. With `NULLIF(…, '')::uuid` the policy matches no row. |
+| 3 | A policy with `USING` only, as `tinyflow_api` with a user stated | Own rows are read. An `INSERT` for another owner and an `UPDATE` that hands a row to another owner are refused (`new row violates row-level security policy`). An `UPDATE` of another owner's row changes 0 rows. `FOR SHARE` and `FOR NO KEY UPDATE` work on own rows. |
+| 4 | Foreign keys | Checked without regard to policies: the API inserts a session for a user while it cannot read `users`. |
+| 5 | `createWorkflow` as it is, under a policy on `workflow_drafts` that looks up the workflow | Refused. The workflow inserted by the same statement is not visible to the check on the draft. With an owner column on the draft it works. |
+| 6 | A policy `TO tinyflow_worker USING (true) WITH CHECK (true)` | The worker reads all 200,000 runs. No role attribute is needed. |
+| 7 | `SECURITY DEFINER` functions owned by a table owner that is no superuser, `search_path` pinned with `format('%I', current_schema())`, `EXECUTE` revoked from `PUBLIC` and granted to `tinyflow_api` | The API has no privilege on `users` and `sessions` and can still look up a login by username, look up a session by token hash, and end one. A wrong token returns nothing. |
+| 8 | `FORCE ROW LEVEL SECURITY` on `users` with such an owner | The owner sees no row, and neither do the functions of check 7. Foreign-key checks still pass. |
+
+### 2.2 What the policies cost
+
+Data: two users with 40 workflows each, 2,500 runs per workflow (200,000 runs), two steps per run, one attempt per step. All queries as `tinyflow_api` with one user stated. Execution time in milliseconds.
+
+| Variant | Run list across workflows | Run list of one workflow | Steps of one run | Workflow list | `count(*)` of `runs` / `step_attempts`, no filter |
+| --- | --- | --- | --- | --- | --- |
+| No policies (today) | 22–25 | 0.1–0.3 | 0.1–0.2 | 0.3–0.8 | 6 / 9 (all users' rows) |
+| A: lookup of the parent in every policy | 71–74 | 0.2–0.4 | 0.5 | 0.3 | 97–188 / 364–406 |
+| B: `owner_id` on every table | 16 | 0.1 | 0.1 | 0.4–0.5 | 24 / 43 |
+| B with an index on `runs (owner_id, created_at DESC, id DESC)` | 0.15 | 0.1 | 0.1 | 0.4–0.5 | 24 / 43 |
+| C: `owner_id` and that index on `runs` only, lookups elsewhere | 0.15 | 0.2 | 0.15 | 0.3 | 24–29 / 330–724 |
+
+- Rows B and C were measured after the tables had been rewritten for the new column. On the rewritten tables the run list without any policy takes 16 ms, so B without the index costs nothing measurable there.
+- With the index the planner uses the policy's own condition: the run list is fast with the query unchanged (0.15 ms), filtered on `runs.owner_id` (0.13–0.25 ms), and with no owner filter at all (0.25–0.43 ms).
+- The last column is the case the phase exists for: a query that forgot its filter. It returns half the rows in every variant, which is right. What differs is its price.
+
+**One statement against a transaction** (through `pg`, as `tinyflow_api`, 2,000 calls each, localhost): one statement on the pool takes 0.32 ms (median); `BEGIN`, `set_config`, the statement, `COMMIT` take 1.0 ms. Stating the user costs about 0.7 ms per call here, and three more round trips wherever the database is further away.
+
+---
+
+## 3. Decisions needed before coding
+
+### 3.1 The five points of the handoff
+
+| # | Decision | Recommendation | Alternative |
+| --- | --- | --- | --- |
+| R1 | How a table without `owner_id` gets its policy | **An `owner_id` on all eight tables** (variant B). `NOT NULL`, filled from the parent by the migration, and tied to the parent's owner by a composite foreign key (`(workflow_id, owner_id)` → `workflows (id, owner_id)`, likewise to `runs` and `step_executions`), as migration `004` ties a run to the workflow of its version. Every table then has the same one-line policy, a later table needs no thought about chains, `createWorkflow` stays one statement, and the index on `runs (owner_id, created_at DESC, id DESC)` removes the known limit of the run list (22 ms → 0.15 ms). The price: the largest migration so far (8 columns, 3 unique constraints, 8 foreign keys, 1 index), about 11 `INSERT` statements in `queries.ts` and 31 in tests name an owner, and the worker's three inserts copy the owner of the run. | **C: `owner_id` on `runs` only,** lookups for the other seven. One column, one foreign key, the same index and the same run list. Four different policy texts; `createWorkflow` becomes two statements; a forgotten filter on steps or attempts is slow (330 ms and more). **A: lookups everywhere.** No schema change. The run list across workflows goes from 22 ms to 72 ms; `createWorkflow` becomes two statements. |
+| R2 | The worker | **Exempt, through a policy of its own** on each of the six tables it has privileges on: `TO tinyflow_worker USING (true) WITH CHECK (true)`. It is visible in the schema, needs no superuser, and `rolbypassrls` stays `false`. The worker runs steps for every user and has no user to state. | The role attribute `BYPASSRLS`: applies to every database of the server, needs a superuser to set, and is not part of the schema. Or real policies for the worker, keyed on the run of the job it holds: every worker transaction would state a run, for a process that by design touches all users' runs. |
+| R3 | Login and session lookup before a user is known | **Five `SECURITY DEFINER` functions,** named after what calls them: `login_lookup(username)`, `session_create(user_id, token_hash, expires_at)`, `session_validate(token_hash)`, `session_destroy(token_hash)`, `sessions_delete_expired()`. Owned by the migration role, `search_path` pinned, `EXECUTE` for `tinyflow_api` only. The API's privileges on `users` (1) and `sessions` (4) are revoked, so it can no longer read all password hashes or all sessions with one query; it reaches one row when it knows the username or the token. `SessionStore` stays one statement per call, and `packages/auth` needs no dependency on `packages/database`. These are the first functions in the schema. | Policies keyed on a second setting (`tinyflow.login_username`, `tinyflow.session_token_hash`), stated per transaction. No functions; the API keeps its privileges; every request's session check becomes a transaction of four round trips. Or a permissive policy for the API on these two tables: simplest, and it leaves both tables as readable as today. |
+| R4 | Methods that are a single statement | **One private helper in `DatabaseClient`** that opens a transaction, runs `SELECT set_config('tinyflow.user_id', $1, true)`, runs the method's statements, and commits. All seventeen owner-scoped methods go through it: the eleven single statements gain a transaction, the six transactions gain the `set_config`. The owner filters in the queries stay, as decided in the design. | A session-level `SET` when a connection is taken and a reset when it is returned: one missed reset hands one request's user to the next. Or one transaction per HTTP request, opened by a middleware: a connection is then held while a request validates a workflow. The design already rules out the first. |
+| R5 | The cost | **Accept about 0.7 ms per call for the transaction** (section 2.2) and take the index of R1. `BEGIN` and `set_config` stay two bound statements. The queries of section 2.2 are measured again in the last step, on the schema the migrations produce, and the numbers go into [system-design.md §12.1](system-design.md#121-database-access). | Send `BEGIN` and `set_config` as one unparameterized query with the user's ID written into the text: one round trip less, against the rule that every value is a bound parameter. |
+
+### 3.2 New: choices the design does not settle
+
+| # | Decision | Recommendation | Alternative |
+| --- | --- | --- | --- |
+| R6 | The form of a policy | The setting is `tinyflow.user_id`. A policy reads `owner_id = NULLIF(current_setting('tinyflow.user_id', true), '')::uuid`, written out in each policy; this is the form that was measured, and without the `NULLIF` a reused connection raises an error instead of returning nothing (check 2). One policy per table and role, for all commands, with `USING` only, so the same condition holds for rows read and rows written (check 3). Which commands a role may send at all stays with the privileges of migration `005`. | A SQL function `current_user_id()` that every policy calls: shorter policies, one more thing between the planner and the index, not measured. Or one policy per command: more text for the same rule. |
+| R7 | The role that owns the tables | **Not forced.** The owner stays outside the policies: the migrations, the setup wizard (it creates the admin), the functions of R3, and the seeding in tests all run as the owner. `FORCE ROW LEVEL SECURITY` would need policies for each of them (check 8). The catalog test asserts that no table is forced. | Force it and give the owner policies of its own. Protects against nothing new: the owner can drop a policy. |
+| R8 | The tests of `packages/database` | **Run them as the role that makes each call in production:** owner-scoped methods through `t.api.db`, the worker's through `t.worker.db`, seeding and reading back through `t.pool`. **`TestDatabase.db` (the owner's `DatabaseClient`) is removed,** so that no test can call a method as the owner without meaning to. `createRun` names no owner and only tests call it: it leaves `DatabaseClient` and becomes a seed helper in `testing.ts`, on the owner's connection like the other seeds. This is the first step, before any policy, and it also shows whether the privileges of `005` are enough for these tests. | Keep `t.db` and rely on care. A test written against it later passes with or without policies. |
+| R9 | The test that a table cannot be forgotten | In `packages/database/src/__tests__/`, built like the table of privileges in `roles.test.ts`: **one line for every table of the schema,** saying either which policy each role has (the exact text) or that the table holds no user's data. It reads `pg_class` and `pg_policies` and fails for a table that is not listed, a listed table without row-level security, a policy that differs, and a forced table. **It lists the functions as well:** every function of the schema, whether it is `SECURITY DEFINER`, its `search_path`, and who may execute it, since a new function is executable by everyone unless that is revoked. | A test that only checks `relrowsecurity` for every table: it passes for a table whose policy is `USING (true)`. |
+| R10 | Tables the API cannot reach, and tables without user data | `users`: row-level security on, no policy; after R3 no service role has a privilege on it. `sessions`: the owner policy of R6, like every table with an `owner_id`, although after R3 the API reaches it through the functions only. `credentials`: row-level security on and the owner policy of R6 for the API now, although the API gets its privileges only in Phase 4; the privilege can then not arrive without the rule. `login_failures` and `schema_migrations` hold no user's data and stay without row-level security, on the list of R9. `users.owner_id` (nullable, unused) is left as it is. | Leave `credentials` until Phase 4. The test of R9 would need an exception that someone has to remember to remove. |
+| R11 | `checkRole` | **A third warning:** when the connected role owns the tables or has `BYPASSRLS`, the API and the worker log at startup that row-level security does not apply to them. This is the case of a process started with only `DATABASE_URL`. They start either way, as today. The worker's own role is exempt by policy (R2) and gets no warning. | Refuse to start. The fallback to `DATABASE_URL` was kept on purpose in Phase 2 (decision 4 of step 8). |
+| R12 | `SessionStore.deleteExpired` | **Keep it,** through the fifth function of R3. It deletes expired sessions of all users, which no policy keyed on one user allows; no production code calls it yet (Phase 6 will). | Remove the method and its tests until something calls it. One function less. |
+
+---
+
+## 4. Steps
+
+Every step is test-first: the failing tests are written before the code. Every step ends with `pnpm typecheck`, the full `pnpm test` against a throwaway PostgreSQL (`tinyflow-test-pg` on port 55432, started for the step and stopped afterwards), and a check-in.
+
+**Check-ins.** After each step I stop and report: what was built and why it was built that way, what the tests show (with numbers), every judgment call made during the step, and what comes next. I continue when you say so. Nothing is staged or committed by me; each check-in is a natural commit point. A finished step gets a "Done" note under its heading.
+
+`docs/database-diagram.md` is updated in the same step as each migration.
+
+### Step 1 — The tests of `packages/database` under the application roles
+
+**Why first:** the criterion of the phase is a test suite that passes with the policies on. Today 286 calls run as a role no policy applies to. Moving them before any policy exists separates two questions: are the privileges of `005` enough for these tests, and later, are the policies right.
+
+- Every `t.db` call in the seven test files of `packages/database` and in `worker.integration.test.ts` moves to `t.api.db` or `t.worker.db`, by who makes the call in production.
+- `createRun` (five calls, all seeding a run) becomes a seed helper in `testing.ts` and leaves `DatabaseClient` (R8).
+- `db` is removed from the owner's side of `TestDatabase` (R8). `t.pool` stays for seeding, for reading back, and for what no service does (`expireLease`).
+- No other production code changes. A test that fails under its role is a finding and is reported, not worked around: either a privilege is missing, or the test does something no service does and belongs on `t.pool`.
+- Tests: the existing ones; the count stays at 2,006.
+
+**Done 2026-12-04.** Not committed at the time of writing (HEAD `3c35308`).
+
+- **What moved.** 302 calls on 286 lines (the 286 above counted lines): 228 calls of the seventeen owner-scoped methods go through `t.api.db`, 69 calls of `claimJob`, `beginAttempt`, `loadStepContext`, `completeStep`, and `failStep` through `t.worker.db`, and the five `createRun` calls became `seedRun(t.pool, …)`. No `t.db` is left in a test.
+- **`seedRun`** in `testing.ts` takes what `createRun` took and returns what it returned. It writes its three rows itself, on the owner's connection, and does not go through `DatabaseClient`. `createRun` and `CreateRunParams` are gone from `queries.ts` and `index.ts`; `insertRun` stays, for `startRun`, `createTestRun`, and `rerunRun`. `TestDatabase` has no `db` any more.
+- **Test first.** With the tests moved and no `seedRun` yet: 48 tests failed (37 in the database package, 11 in the worker), every one with "seedRun is not a function". The other 381 database tests passed under their roles at once.
+- **Result: the 46 privileges of `005` are enough.** No test failed for a missing privilege, and none had to move to `t.pool`. 2,006 tests pass with a database (database 418, worker 46, api 733, the rest unchanged); `pnpm typecheck` is clean.
+- **One finding, in the test setup and not in a privilege.** `migration-004.test.ts` builds its database from migrations `001`–`003` and applies the rest itself. On a server that has never seen migration `005`, `createTestDatabase` finds no roles and lets none log in; the test then failed with "password authentication failed for user tinyflow_worker" when run alone on a new server. In a run of the whole package it passed only because another file had let the role log in by then. The test now calls `setRoleLogin` for the worker's role after its migrations, as a setup does. Checked alone on a new server: 9 of 10 before, 10 of 10 after.
+- **Judgment calls.** (1) `seedRun` repeats three inserts of `insertRun` instead of sharing them: a test helper that reached into a private method would keep `createRun` alive under another name. Step 2 adds the owner to both. (2) The two groups of tests of `createRun` (eight in `queries.test.ts`, one in `runStarts.test.ts`) are kept as tests of `seedRun`, since the queue tests rest on what it writes; this is also why the count did not change. (3) The fix of the finding is in the one test and not in `createTestDatabase`: no other file passes a `migrationsDir`.
+- **Left for step 6.** `PHASE_2_HANDOFF.md` (sections 3, 4, and 5: `t.db`, `createRun` among the queue methods) and `system-design.md` (§11.1 and §11.6: `DatabaseClient.createRun`) describe the state at the end of Phase 2 and still name both.
+
+### Step 2 — Migration `006`: an owner on every table
+
+**Why:** R1. Done before the policies, so that this step changes the schema and nothing about who sees what: the suite must pass unchanged in behavior.
+
+- `owner_id` on the eight tables: added nullable, filled from the parent, set `NOT NULL`. Unique constraints on `workflows`, `runs`, and `step_executions` `(id, owner_id)`; a composite foreign key from each child, beside the key that exists, with the same delete rule. `idx_runs_owner_created` on `runs (owner_id, created_at DESC, id DESC)`.
+- Every `INSERT` into the eight tables names the owner: in `queries.ts` (the API's and the worker's), in `testing.ts`, and in the tests' seeds. The worker copies the owner of the run it holds.
+- `listRuns` filters on `runs.owner_id`, so that it is fast for a role without policies as well. The other queries keep their filter through `workflows`.
+- Tests first: a migration test in the manner of `migration-004.test.ts` (rows written under `005` have the right owner after `006`); a child row with another user's `owner_id` is refused, for each of the eight tables, as the owner and as each service role; the run list returns what it returned.
+- If R1 is answered with C, this step adds the column, the key, and the index to `runs` only and splits `createWorkflow` into two statements. With A it only splits `createWorkflow`.
+
+**Done 2026-12-04.** Not committed at the time of writing (HEAD `3c35308`; the changes of step 1 are in the same working tree).
+
+- **The migration** (`006_owner_columns.sql`) does what the first bullet says, in that order. The three unique constraints are `uq_workflows_id_owner`, `uq_runs_id_owner`, and `uq_step_executions_id_owner`. The eight keys are named `<table>_same_owner`. Seven delete by cascade, like the key beside them; `runs_same_owner` refuses, like `runs.workflow_id`. No grant changes: a foreign key is checked as the owner of the tables.
+- **The code.** The API's methods write the `ownerId` they were called with (`publishDraft`, `startRun`, `createTestRun`, `rerunRun`, and through them `claimKey` and `insertRun`); the draft of `createWorkflow` takes the owner of the workflow written in the same statement. The worker's `beginAttempt` and `completeStep` take the owner from the run they have locked: `lockRun` now reads `owner_id`. `listRuns` filters on `r.owner_id`. The eight row types in `schema.ts` have `owner_id`. No response of the API gained a field: the API's queries name their columns.
+- **Test first.** `migration-006.test.ts`, 51 tests, written before the migration: 11 failed and 39 could not start (their setup needs the column). Only "the run list returns what it returned" passed, as it should before and after. In it: a database built from `001`–`005` with rows of two users in all eight tables, then `006` (every row has the owner of its parent; a worker carries on a run queued before the migration and its new rows have the run's owner); a row with another user's `owner_id` is refused in each table as the owner role (8), as the API (7; it may not insert attempts), and as a worker (3); a row without an owner is refused (8); the owner of a row cannot be changed (8), nor that of a workflow with rows below it; the delete rules, from the catalog and by deleting; the index.
+- **Result.** 2,057 tests pass with a database (2,006 + 51; database 469, worker 46, api 733, the rest unchanged), none skipped; `pnpm typecheck` is clean. Behavior is unchanged: no existing test changed what it expects.
+- **The run list, measured.** On a scratch schema of the throwaway server with 100,000 runs of two users (50,000 each, over 50 workflows each), the first page of one user's list: 17.8 ms with the filter on `w.owner_id` (reads every run and sorts), 0.24 ms with the filter on `r.owner_id` (reads 51 entries of `idx_runs_owner_created`). A page from the middle of the list: 0.28 ms, the keyset condition is part of the index condition. No test can tell the two filters apart, because the key makes them return the same rows; the plan was read by hand. Step 6 repeats the measurement.
+- **Judgment calls.**
+  - *The API names the owner it was given; it does not copy the workflow's.* The value is the same when the code is right, and when it is not, the key refuses the row. A copy in SQL would always pass the key and check nothing. The trigger step of a new run does copy its run's owner, in the statement that already reads the run.
+  - *No key follows a change of owner* (`ON UPDATE` is left at its default). Nothing in TinyFlow hands a workflow to another user; if that is ever built, it has to decide what happens to the rows below. Until then the database refuses it.
+  - *No foreign key from the new columns to `users`.* The key to the parent already guarantees that the owner is the owner of the workflow, and that one points at `users`.
+  - *`runs.rerun_of_run_id` and `trigger_deliveries.run_id` keep their single-column keys.* R1 names the parent of each table, and both runs of such a pair belong to the same workflow by the code that writes them. A key with the owner there is possible later.
+  - *The tests' seeds take the owner from the parent row* (`(SELECT owner_id FROM workflows WHERE id = $1)` and the like), 23 statements in seven files, or name the user the test already has. They then never fail on the new key, and the tests that expect another refusal (a duplicate, the version of another workflow, a missing creation time) still get that one. `migration-004.test.ts` did not change: its rows are written before `004` and `006` fills them in.
+- **To know when deploying.** After `006`, a service that still runs the code from before fails on its first insert (`owner_id` is `NOT NULL`). Migrate and restart together, as the setup step does. This goes into the handoff in step 6.
+- **Left for step 6.** `system-design.md` §7 (the data model) does not show the eight columns yet, and §11.4 still lists the run list across workflows as a known limit. `database-diagram.md` is current (updated with this step).
+
+### Step 3 — Migration `007`: login and sessions through functions
+
+**Why:** R3 and R12. Independent of the policies, and it takes the two tables the API reads before it knows a user out of the question before step 5.
+
+- The five functions, created in the schema of the migration with a pinned `search_path`; `EXECUTE` revoked from `PUBLIC` and granted to `tinyflow_api`. The API's privileges on `users` and `sessions` are revoked.
+- `SessionStore` and the login in `apps/api/src/auth.ts` call the functions. Their behavior does not change: the same answers, the same timing of the bcrypt comparison for an unknown user.
+- `roles.test.ts`: the table of privileges loses five lines' worth for the API (46 → 41); both roles are refused on `users` and `sessions`; the worker is refused on all five functions.
+- Tests first: `login.test.ts` and the tests of `packages/auth` against the functions; a session is found by its token and by nothing else; an expired session is not found; `sessions_delete_expired` deletes only expired ones.
+- If R3 is answered with the second setting, this step writes those two policies and the transaction in `SessionStore` instead, and moves after step 4.
+
+### Step 4 — Every owner-scoped method states its user
+
+**Why:** R4. Without policies this changes nothing a user can see, which makes it reviewable on its own: after it, the suite passes and every call of the seventeen methods is a transaction that begins by naming its user.
+
+- The helper in `DatabaseClient`; the seventeen methods use it. The setting's name is a constant in `packages/database`.
+- Tests first, on a real database with a pool that records what is sent: for each of the seventeen methods, `set_config` with the caller's ID comes after `BEGIN` and before any other statement, on the same connection; the setting is gone after the method returns, also when it throws; the worker's methods state no user.
+- The cost is measured as in section 2.2 and reported in the check-in.
+
+### Step 5 — Migration `008`: the policies
+
+**Why:** the phase. Everything before it was preparation that could be checked alone.
+
+- Row-level security on the twelve tables with user data; the owner policy of R6 for the API on eleven of them (`users` has none); the worker's policy of R2 on its six. No table is forced (R7).
+- `checkRole` gains its third warning (R11).
+- Tests first, in a new `rls.test.ts`, as `tinyflow_api` on the bare pool, for every table: no row without a user stated; only the stated user's rows with one; no row on the same connection after the transaction has ended; an `UPDATE` and a `DELETE` without a filter touch only own rows, where the role has the privilege; an `INSERT` for another user is refused. As `tinyflow_worker`: all rows on its six tables. Then the catalog test of R9.
+- The complete suite passes. Then each policy is dropped in turn and the suite is run, as was done for the 46 privileges in Phase 2: a policy whose removal no test notices is reported.
+
+### Step 6 — Proof and documents
+
+- By hand, on a database of its own on the throwaway server, with the real processes and `psql`: the API as `tinyflow_api` with two users; `psql` as `tinyflow_api` without a user, with one, and with the other; a workflow run by the worker; the API started with only `DATABASE_URL` (the new warning).
+- The measurements of section 2.2 again, on the schema of the migrations.
+- Documents: [system-design.md §12.1](system-design.md#121-database-access) describes what exists (the policies, the functions, the new table of privileges, the numbers) and §11.4 loses its known limit if the index is in; `README.md` where it speaks of roles; [spec.md §14](spec.md#14-roadmap) (status); `docs/architecture-diagram.md` if a box changes; a handoff for Phase 3 in the form of Phase 2's, with the walk-through and its output and what an existing installation has to do.
+
+---
+
+## 5. Not in this phase
+
+- Policies for tables that do not exist yet (webhook tokens, step logs). They come with their tables; the test of R9 makes sure of it.
+- Policies of its own for the worker, and anything that limits the role that owns the tables.
+- Privileges per column, encryption of stored data, an audit log.
+- More than one user in the product: there is still one admin, created by the setup wizard. The tests use two users, as since Phase 2.
+- A caller for `sessions_delete_expired` (Phase 6), a password change, and everything else listed for later phases in [system-design.md §11.7](system-design.md#117-endpoints-of-later-phases).
+- Rebuilding the Docker stack. It stays a reviewer action, now with migrations `003`–`008` to apply.

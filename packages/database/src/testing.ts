@@ -12,9 +12,13 @@ import { API_ROLE, WORKER_ROLE, roleConnectionString, setRoleLogin } from "./rol
  * can run in parallel against the same server without seeing each other.
  */
 export interface TestDatabase {
-	/** Connected as the role that owns the tables. For seeding and for looking at what a test left behind. */
+	/**
+	 * Connected as the role that owns the tables. For seeding and for looking at
+	 * what a test left behind. It has no DatabaseClient: no service connects as
+	 * this role, and row-level security does not apply to it, so a call made
+	 * through it would show nothing about what a service may do.
+	 */
 	pool: Pool;
-	db: DatabaseClient;
 	/** Connected as the API's role, with the API's grants only. What a test hands to the API. */
 	api: RoleConnection;
 	/** Connected as the worker's role, with the worker's grants only. What a test hands to a worker. */
@@ -71,7 +75,6 @@ export async function createTestDatabase(connectionString: string, options: Test
 
 	return {
 		pool,
-		db: new DatabaseClient(pool),
 		api,
 		worker,
 		schema,
@@ -100,12 +103,63 @@ export async function seedUser(pool: Pool): Promise<string> {
 export async function seedWorkflowVersion(pool: Pool, definition: unknown): Promise<string> {
 	const userId = await seedUser(pool);
 	const workflow = await pool.query<{ id: string }>("INSERT INTO workflows (owner_id, name) VALUES ($1, 'test workflow') RETURNING id", [userId]);
-	await pool.query("INSERT INTO workflow_drafts (workflow_id, definition_json) VALUES ($1, $2::jsonb)", [workflow.rows[0].id, JSON.stringify(definition)]);
+	const workflowId = workflow.rows[0].id;
+	await pool.query("INSERT INTO workflow_drafts (workflow_id, owner_id, definition_json) VALUES ($1, $2, $3::jsonb)", [workflowId, userId, JSON.stringify(definition)]);
 	const version = await pool.query<{ id: string }>(
-		"INSERT INTO workflow_versions (workflow_id, version, definition_json) VALUES ($1, 1, $2::jsonb) RETURNING id",
-		[workflow.rows[0].id, JSON.stringify(definition)],
+		"INSERT INTO workflow_versions (workflow_id, owner_id, version, definition_json) VALUES ($1, $2, 1, $3::jsonb) RETURNING id",
+		[workflowId, userId, JSON.stringify(definition)],
 	);
 	return version.rows[0].id;
+}
+
+/**
+ * Inserts a queued run of a published version, the pending step for its
+ * trigger node, and the job for that step, and returns the ids of the run and
+ * the step. The payload becomes the trigger step's input, and the three rows
+ * get the owner of the version.
+ *
+ * For tests of the queue, which need a run to work on and not the checks of
+ * the API's `startRun`: nothing here asks who owns the workflow, whether it
+ * is archived, or whether the node is a trigger of the version.
+ */
+export async function seedRun(pool: Pool, params: { workflowVersionId: string; triggerNodeId: string; triggerPayload: unknown }): Promise<{ runId: string; stepExecutionId: string }> {
+	const client = await pool.connect();
+	try {
+		await client.query("BEGIN");
+
+		// The run's workflow and owner are read from the version, so they cannot disagree with it.
+		const version = await client.query<{ workflow_id: string; owner_id: string }>("SELECT workflow_id, owner_id FROM workflow_versions WHERE id = $1", [
+			params.workflowVersionId,
+		]);
+		if (version.rows.length === 0) {
+			throw new Error(`Workflow version ${params.workflowVersionId} not found`);
+		}
+		const { workflow_id: workflowId, owner_id: ownerId } = version.rows[0];
+
+		// Serialized here and cast in the query: left to the driver, an array would
+		// be sent as a PostgreSQL array and a string as invalid JSON.
+		const run = await client.query<{ id: string }>(
+			"INSERT INTO runs (workflow_id, owner_id, workflow_version_id, trigger_payload_json, status) VALUES ($1, $2, $3, $4::jsonb, 'queued') RETURNING id",
+			[workflowId, ownerId, params.workflowVersionId, params.triggerPayload === undefined ? null : JSON.stringify(params.triggerPayload)],
+		);
+		const runId = run.rows[0].id;
+
+		const step = await client.query<{ id: string }>(
+			"INSERT INTO step_executions (run_id, owner_id, node_id, status, input_json) SELECT id, owner_id, $2, 'pending', trigger_payload_json FROM runs WHERE id = $1 RETURNING id",
+			[runId, params.triggerNodeId],
+		);
+		const stepExecutionId = step.rows[0].id;
+
+		await client.query("INSERT INTO jobs (step_execution_id, owner_id) VALUES ($1, $2)", [stepExecutionId, ownerId]);
+
+		await client.query("COMMIT");
+		return { runId, stepExecutionId };
+	} catch (error) {
+		await client.query("ROLLBACK").catch(() => undefined);
+		throw error;
+	} finally {
+		client.release();
+	}
 }
 
 /** Makes a claimed job look like its worker died: the lease is over, nobody released it. */

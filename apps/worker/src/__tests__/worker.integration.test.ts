@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
 import { FencingError } from "@tinyflow/database";
-import { createTestDatabase, expireLease, seedWorkflowVersion, type TestDatabase } from "@tinyflow/database/testing";
+import { createTestDatabase, expireLease, seedRun, seedWorkflowVersion, type TestDatabase } from "@tinyflow/database/testing";
 import { NodeRegistry, REDACTED } from "@tinyflow/engine";
 import { registerBuiltinNodes } from "@tinyflow/nodes";
 import type { NodeDefinition, NodeLogRecord, WorkflowDefinition } from "@tinyflow/schemas";
@@ -63,7 +63,7 @@ describe.skipIf(!url)("worker against PostgreSQL", { timeout: 30_000 }, () => {
 
 	async function startRun(definition: WorkflowDefinition, payload: unknown): Promise<string> {
 		const versionId = await seedWorkflowVersion(t.pool, definition);
-		const { runId } = await t.db.createRun({ workflowVersionId: versionId, triggerNodeId: id(1), triggerPayload: payload });
+		const { runId } = await seedRun(t.pool, { workflowVersionId: versionId, triggerNodeId: id(1), triggerPayload: payload });
 		return runId;
 	}
 
@@ -395,7 +395,7 @@ describe.skipIf(!url)("worker against PostgreSQL", { timeout: 30_000 }, () => {
 			const versionId = await seedWorkflowVersion(t.pool, fakeFlow);
 			const runIds: string[] = [];
 			for (let n = 0; n < 12; n++) {
-				const { runId } = await t.db.createRun({ workflowVersionId: versionId, triggerNodeId: id(1), triggerPayload: { n } });
+				const { runId } = await seedRun(t.pool, { workflowVersionId: versionId, triggerNodeId: id(1), triggerPayload: { n } });
 				runIds.push(runId);
 			}
 

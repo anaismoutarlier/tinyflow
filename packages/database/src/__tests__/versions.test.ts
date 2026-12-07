@@ -67,7 +67,7 @@ describe.skipIf(!url)("DatabaseClient publishing and versions", () => {
 
 	/** A workflow of alice whose draft (revision 1) is `graph(id)`. Neither was touched since long ago. */
 	async function workflowWithDraft(name = "Invoices"): Promise<string> {
-		const { id } = await t.db.createWorkflow(alice, { name, definition: graph(UNKNOWN_ID) });
+		const { id } = await t.api.db.createWorkflow(alice, { name, definition: graph(UNKNOWN_ID) });
 		await t.pool.query("UPDATE workflow_drafts SET updated_at = $2 WHERE workflow_id = $1", [id, LONG_AGO]);
 		await t.pool.query("UPDATE workflows SET updated_at = $2 WHERE id = $1", [id, LONG_AGO]);
 		return id;
@@ -75,7 +75,7 @@ describe.skipIf(!url)("DatabaseClient publishing and versions", () => {
 
 	/** Inserts a version as it is, around `publishDraft`. A missing time is what a row from before Phase 2 can have. */
 	async function insertVersion(workflowId: string, version: number, publishedAt: string | null = "2026-12-01T10:00:00Z"): Promise<void> {
-		await t.pool.query("INSERT INTO workflow_versions (workflow_id, version, definition_json, published_at) VALUES ($1, $2, $3::jsonb, $4)", [
+		await t.pool.query("INSERT INTO workflow_versions (workflow_id, owner_id, version, definition_json, published_at) VALUES ($1, (SELECT owner_id FROM workflows WHERE id = $1), $2, $3::jsonb, $4)", [
 			workflowId,
 			version,
 			JSON.stringify(graph(workflowId, version)),
@@ -83,7 +83,7 @@ describe.skipIf(!url)("DatabaseClient publishing and versions", () => {
 		]);
 	}
 
-	const publish = (workflowId: string, revision?: number) => t.db.publishDraft<Problem>(alice, workflowId, { revision, validate: noProblems });
+	const publish = (workflowId: string, revision?: number) => t.api.db.publishDraft<Problem>(alice, workflowId, { revision, validate: noProblems });
 
 	/** Publishes, and fails the test if that is refused. */
 	async function published(workflowId: string): Promise<Extract<PublishDraftResult<Problem>, { status: "published" }>> {
@@ -119,7 +119,7 @@ describe.skipIf(!url)("DatabaseClient publishing and versions", () => {
 			}
 
 			expect((await versionRows(id)).map((row) => row.definition_json)).toEqual([graph(id, 1), graph(id, 2), graph(id, 3)]);
-			expect(await t.db.getWorkflow(alice, id)).toMatchObject({ latestVersion: 3, draftRevision: 1 });
+			expect(await t.api.db.getWorkflow(alice, id)).toMatchObject({ latestVersion: 3, draftRevision: 1 });
 		});
 
 		it("numbers a version after the highest one there is", async () => {
@@ -155,7 +155,7 @@ describe.skipIf(!url)("DatabaseClient publishing and versions", () => {
 			const id = await workflowWithDraft();
 			await published(id);
 
-			await t.db.saveDraft(alice, id, { definition: graph(id, 0, "second"), revision: 1 });
+			await t.api.db.saveDraft(alice, id, { definition: graph(id, 0, "second"), revision: 1 });
 			expect((await versionRows(id)).map((row) => row.definition_json)).toEqual([graph(id, 1, "first")]);
 
 			await published(id);
@@ -167,7 +167,7 @@ describe.skipIf(!url)("DatabaseClient publishing and versions", () => {
 				const id = await workflowWithDraft();
 				const seen: unknown[] = [];
 
-				await t.db.publishDraft<Problem>(alice, id, {
+				await t.api.db.publishDraft<Problem>(alice, id, {
 					validate: (definition) => {
 						seen.push(definition);
 						return [];
@@ -181,7 +181,7 @@ describe.skipIf(!url)("DatabaseClient publishing and versions", () => {
 				const id = await workflowWithDraft();
 				const problems = [{ code: "NO_TRIGGER" }, { code: "UNREACHABLE_NODE" }];
 
-				const result = await t.db.publishDraft<Problem>(alice, id, { validate: () => problems });
+				const result = await t.api.db.publishDraft<Problem>(alice, id, { validate: () => problems });
 
 				expect(result).toEqual({ status: "invalid", errors: problems });
 				expect(await versionRows(id)).toEqual([]);
@@ -193,7 +193,7 @@ describe.skipIf(!url)("DatabaseClient publishing and versions", () => {
 					throw new Error("The stored draft cannot be read");
 				};
 
-				await expect(t.db.publishDraft<Problem>(alice, id, { validate: crash })).rejects.toThrow("The stored draft cannot be read");
+				await expect(t.api.db.publishDraft<Problem>(alice, id, { validate: crash })).rejects.toThrow("The stored draft cannot be read");
 
 				expect(await versionRows(id)).toEqual([]);
 				// The lock went with the transaction.
@@ -204,7 +204,7 @@ describe.skipIf(!url)("DatabaseClient publishing and versions", () => {
 		describe("with a revision", () => {
 			it("publishes a draft that is at that revision", async () => {
 				const id = await workflowWithDraft();
-				await t.db.saveDraft(alice, id, { definition: graph(id, 0, "second"), revision: 1 });
+				await t.api.db.saveDraft(alice, id, { definition: graph(id, 0, "second"), revision: 1 });
 
 				expect(await publish(id, 2)).toMatchObject({ status: "published", version: 1 });
 				expect((await versionRows(id))[0].definition_json).toEqual(graph(id, 1, "second"));
@@ -215,10 +215,10 @@ describe.skipIf(!url)("DatabaseClient publishing and versions", () => {
 				["newer than the draft", 9],
 			])("refuses a revision that is %s and names the current one", async (_label, revision) => {
 				const id = await workflowWithDraft();
-				await t.db.saveDraft(alice, id, { definition: graph(id, 0, "second"), revision: 1 });
+				await t.api.db.saveDraft(alice, id, { definition: graph(id, 0, "second"), revision: 1 });
 
 				// A stale revision is reported before the draft is looked at: the validator is not asked.
-				const result = await t.db.publishDraft<Problem>(alice, id, { revision, validate: mustNotValidate });
+				const result = await t.api.db.publishDraft<Problem>(alice, id, { revision, validate: mustNotValidate });
 
 				expect(result).toEqual({ status: "conflict", currentRevision: 2 });
 				expect(await versionRows(id)).toEqual([]);
@@ -227,10 +227,10 @@ describe.skipIf(!url)("DatabaseClient publishing and versions", () => {
 
 		it("refuses to publish an archived workflow, whatever the revision and the draft", async () => {
 			const id = await workflowWithDraft();
-			await t.db.updateWorkflow(alice, id, { archived: true });
+			await t.api.db.updateWorkflow(alice, id, { archived: true });
 
 			for (const revision of [undefined, 1, 5]) {
-				expect(await t.db.publishDraft<Problem>(alice, id, { revision, validate: mustNotValidate })).toEqual({ status: "archived" });
+				expect(await t.api.db.publishDraft<Problem>(alice, id, { revision, validate: mustNotValidate })).toEqual({ status: "archived" });
 			}
 
 			expect(await versionRows(id)).toEqual([]);
@@ -238,8 +238,8 @@ describe.skipIf(!url)("DatabaseClient publishing and versions", () => {
 
 		it("publishes again once the workflow is restored", async () => {
 			const id = await workflowWithDraft();
-			await t.db.updateWorkflow(alice, id, { archived: true });
-			await t.db.updateWorkflow(alice, id, { archived: false });
+			await t.api.db.updateWorkflow(alice, id, { archived: true });
+			await t.api.db.updateWorkflow(alice, id, { archived: false });
 
 			expect(await publish(id)).toMatchObject({ status: "published", version: 1 });
 		});
@@ -247,8 +247,8 @@ describe.skipIf(!url)("DatabaseClient publishing and versions", () => {
 		it("answers not_found for another user's workflow and for one that does not exist, and publishes nothing", async () => {
 			const id = await workflowWithDraft();
 
-			expect(await t.db.publishDraft<Problem>(bob, id, { validate: mustNotValidate })).toEqual({ status: "not_found" });
-			expect(await t.db.publishDraft<Problem>(alice, UNKNOWN_ID, { validate: mustNotValidate })).toEqual({ status: "not_found" });
+			expect(await t.api.db.publishDraft<Problem>(bob, id, { validate: mustNotValidate })).toEqual({ status: "not_found" });
+			expect(await t.api.db.publishDraft<Problem>(alice, UNKNOWN_ID, { validate: mustNotValidate })).toEqual({ status: "not_found" });
 
 			expect(await versionCount()).toBe(0);
 		});
@@ -336,7 +336,7 @@ describe.skipIf(!url)("DatabaseClient publishing and versions", () => {
 			const starting = await t.pool.connect();
 			try {
 				await starting.query("BEGIN");
-				await starting.query("INSERT INTO draft_snapshots (workflow_id, definition_json) VALUES ($1, '{}'::jsonb)", [id]);
+				await starting.query("INSERT INTO draft_snapshots (workflow_id, owner_id, definition_json) VALUES ($1, (SELECT owner_id FROM workflows WHERE id = $1), '{}'::jsonb)", [id]);
 
 				const publishing = publish(id);
 				expect(await settlesWithin(publishing, 2000)).toBe(true);
@@ -349,7 +349,7 @@ describe.skipIf(!url)("DatabaseClient publishing and versions", () => {
 	});
 
 	describe("listVersions", () => {
-		const page = (workflowId: string, limit = 50, after?: number) => t.db.listVersions(alice, workflowId, { limit, after });
+		const page = (workflowId: string, limit = 50, after?: number) => t.api.db.listVersions(alice, workflowId, { limit, after });
 
 		it("returns an empty page for a workflow that was never published", async () => {
 			const id = await workflowWithDraft();
@@ -361,8 +361,8 @@ describe.skipIf(!url)("DatabaseClient publishing and versions", () => {
 			const id = await workflowWithDraft();
 			await published(id);
 
-			expect(await t.db.listVersions(bob, id, { limit: 50 })).toBeNull();
-			expect(await t.db.listVersions(alice, UNKNOWN_ID, { limit: 50 })).toBeNull();
+			expect(await t.api.db.listVersions(bob, id, { limit: 50 })).toBeNull();
+			expect(await t.api.db.listVersions(alice, UNKNOWN_ID, { limit: 50 })).toBeNull();
 		});
 
 		it("lists the versions of the workflow, newest first, and of no other", async () => {
@@ -384,7 +384,7 @@ describe.skipIf(!url)("DatabaseClient publishing and versions", () => {
 		it("still lists the versions of an archived workflow", async () => {
 			const id = await workflowWithDraft();
 			await published(id);
-			await t.db.updateWorkflow(alice, id, { archived: true });
+			await t.api.db.updateWorkflow(alice, id, { archived: true });
 
 			expect((await page(id))?.versions.map((entry) => entry.version)).toEqual([1]);
 		});
@@ -432,7 +432,7 @@ describe.skipIf(!url)("DatabaseClient publishing and versions", () => {
 		it("dates a version that has no published_at from the creation of its workflow", async () => {
 			const id = await workflowWithDraft();
 			await insertVersion(id, 1, null);
-			const { createdAt } = (await t.db.getWorkflow(alice, id))!;
+			const { createdAt } = (await t.api.db.getWorkflow(alice, id))!;
 
 			expect(await page(id)).toEqual({ versions: [{ version: 1, publishedAt: createdAt }], next: null });
 		});
@@ -448,27 +448,27 @@ describe.skipIf(!url)("DatabaseClient publishing and versions", () => {
 		it("returns the number, the time and the definition, which carries the number", async () => {
 			const id = await workflowWithDraft();
 			const { publishedAt } = await published(id);
-			await t.db.saveDraft(alice, id, { definition: graph(id, 0, "second"), revision: 1 });
+			await t.api.db.saveDraft(alice, id, { definition: graph(id, 0, "second"), revision: 1 });
 			const second = await published(id);
 
-			expect(await t.db.getVersion(alice, id, 1)).toEqual({ version: 1, publishedAt, definition: graph(id, 1, "first") });
-			expect(await t.db.getVersion(alice, id, 2)).toEqual({ version: 2, publishedAt: second.publishedAt, definition: graph(id, 2, "second") });
+			expect(await t.api.db.getVersion(alice, id, 1)).toEqual({ version: 1, publishedAt, definition: graph(id, 1, "first") });
+			expect(await t.api.db.getVersion(alice, id, 2)).toEqual({ version: 2, publishedAt: second.publishedAt, definition: graph(id, 2, "second") });
 		});
 
 		it("returns null for a version that does not exist", async () => {
 			const id = await workflowWithDraft();
 			await published(id);
 
-			expect(await t.db.getVersion(alice, id, 2)).toBeNull();
-			expect(await t.db.getVersion(alice, id, 2_147_483_647)).toBeNull();
+			expect(await t.api.db.getVersion(alice, id, 2)).toBeNull();
+			expect(await t.api.db.getVersion(alice, id, 2_147_483_647)).toBeNull();
 		});
 
 		it("returns null for another user's workflow and for one that does not exist", async () => {
 			const id = await workflowWithDraft();
 			await published(id);
 
-			expect(await t.db.getVersion(bob, id, 1)).toBeNull();
-			expect(await t.db.getVersion(alice, UNKNOWN_ID, 1)).toBeNull();
+			expect(await t.api.db.getVersion(bob, id, 1)).toBeNull();
+			expect(await t.api.db.getVersion(alice, UNKNOWN_ID, 1)).toBeNull();
 		});
 
 		it("does not reach a version of another workflow", async () => {
@@ -476,23 +476,23 @@ describe.skipIf(!url)("DatabaseClient publishing and versions", () => {
 			const other = await workflowWithDraft("Other");
 			await published(other);
 
-			expect(await t.db.getVersion(alice, id, 1)).toBeNull();
+			expect(await t.api.db.getVersion(alice, id, 1)).toBeNull();
 		});
 
 		it("still returns a version of an archived workflow", async () => {
 			const id = await workflowWithDraft();
 			await published(id);
-			await t.db.updateWorkflow(alice, id, { archived: true });
+			await t.api.db.updateWorkflow(alice, id, { archived: true });
 
-			expect(await t.db.getVersion(alice, id, 1)).toMatchObject({ version: 1, definition: graph(id, 1) });
+			expect(await t.api.db.getVersion(alice, id, 1)).toMatchObject({ version: 1, definition: graph(id, 1) });
 		});
 
 		it("dates a version that has no published_at from the creation of its workflow", async () => {
 			const id = await workflowWithDraft();
 			await insertVersion(id, 1, null);
-			const { createdAt } = (await t.db.getWorkflow(alice, id))!;
+			const { createdAt } = (await t.api.db.getWorkflow(alice, id))!;
 
-			expect((await t.db.getVersion(alice, id, 1))?.publishedAt).toEqual(createdAt);
+			expect((await t.api.db.getVersion(alice, id, 1))?.publishedAt).toEqual(createdAt);
 		});
 	});
 });

@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { WorkflowDefinitionSchema } from "@tinyflow/schemas";
 import { defaultMigrationsDir, runMigrations } from "../migrator.js";
 import type { Job } from "../queries.js";
-import { createTestDatabase, type TestDatabase } from "../testing.js";
+import { WORKER_ROLE, setRoleLogin } from "../roles.js";
+import { TEST_ROLE_PASSWORD, createTestDatabase, type TestDatabase } from "../testing.js";
 
 // Integration test: needs a real PostgreSQL. Skipped unless TEST_DATABASE_URL
 // points at a disposable server (see testing.ts).
@@ -72,6 +73,10 @@ describe.skipIf(!url)("migration 004 on a database that holds Phase 1 data", () 
 		);
 
 		applied = (await runMigrations(t.pool)).applied;
+
+		// The worker's role came with migration 005 just now. createTestDatabase
+		// looked for it before that, and on a new server found none to let log in.
+		await setRoleLogin(t.pool, WORKER_ROLE, TEST_ROLE_PASSWORD);
 	});
 
 	afterAll(async () => {
@@ -134,14 +139,14 @@ describe.skipIf(!url)("migration 004 on a database that holds Phase 1 data", () 
 	});
 
 	it("lets a worker finish a run that was queued before the migration", async () => {
-		const job = (await t.db.claimJob("w1", 30)) as Job;
+		const job = (await t.worker.db.claimJob("w1", 30)) as Job;
 		const lease = { jobId: job.id, workerId: "w1", leaseToken: job.lease_token, stepExecutionId: job.step_execution_id };
-		const attempt = await t.db.beginAttempt(lease);
+		const attempt = await t.worker.db.beginAttempt(lease);
 
-		const context = await t.db.loadStepContext(job.step_execution_id);
+		const context = await t.worker.db.loadStepContext(job.step_execution_id);
 		expect(context).toMatchObject({ runId: queuedRun, nodeId: TRIGGER, triggerPayload: { n: 1 }, definition: v2 });
 
-		await t.db.completeStep({ ...lease, attemptNo: attempt?.attemptNo as number, output: { n: 1 }, next: [], skippedNodeIds: [] });
+		await t.worker.db.completeStep({ ...lease, attemptNo: attempt?.attemptNo as number, output: { n: 1 }, next: [], skippedNodeIds: [] });
 		expect(await one("SELECT status FROM runs WHERE id = $1", [queuedRun])).toEqual({ status: "succeeded" });
 	});
 });

@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
 import type { CreateTestRunResult, RerunRunResult, StartRunResult, StartedRun } from "../queries.js";
-import { createTestDatabase, seedUser, type TestDatabase } from "../testing.js";
+import { createTestDatabase, seedRun, seedUser, type TestDatabase } from "../testing.js";
 
 // Integration tests: need a real PostgreSQL. Skipped unless TEST_DATABASE_URL
 // points at a disposable server (see testing.ts).
@@ -118,12 +118,12 @@ describe.skipIf(!url)("DatabaseClient starting runs", () => {
 
 	/** A workflow whose draft (revision 1) is `graph(id)`. */
 	async function workflowWithDraft(owner = alice): Promise<string> {
-		const { id } = await t.db.createWorkflow(owner, { name: "Invoices", definition: graph(UNKNOWN_ID) });
+		const { id } = await t.api.db.createWorkflow(owner, { name: "Invoices", definition: graph(UNKNOWN_ID) });
 		return id;
 	}
 
 	async function publish(workflowId: string, owner = alice): Promise<void> {
-		const result = await t.db.publishDraft<Problem>(owner, workflowId, { validate: noProblems });
+		const result = await t.api.db.publishDraft<Problem>(owner, workflowId, { validate: noProblems });
 		if (result.status !== "published") throw new Error(`Expected the draft to be published, got ${result.status}`);
 	}
 
@@ -131,13 +131,13 @@ describe.skipIf(!url)("DatabaseClient starting runs", () => {
 	async function publishedWorkflow(versions = 1, owner = alice): Promise<string> {
 		const id = await workflowWithDraft(owner);
 		for (let n = 1; n <= versions; n++) {
-			await t.db.saveDraft(owner, id, { definition: graph(id, 0, `v${n}`), revision: n });
+			await t.api.db.saveDraft(owner, id, { definition: graph(id, 0, `v${n}`), revision: n });
 			await publish(id, owner);
 		}
 		return id;
 	}
 
-	const archive = (workflowId: string, archived = true) => t.db.updateWorkflow(alice, workflowId, { archived });
+	const archive = (workflowId: string, archived = true) => t.api.db.updateWorkflow(alice, workflowId, { archived });
 
 	/** Ends a run the way a worker would have: no job left, and a final status. */
 	async function finish(runId: string, status = "succeeded"): Promise<void> {
@@ -147,13 +147,13 @@ describe.skipIf(!url)("DatabaseClient starting runs", () => {
 	}
 
 	const start = (workflowId: string, params: { version?: number; payload?: unknown; idempotencyKey?: string } = {}, owner = alice) =>
-		t.db.startRun(owner, workflowId, { payload: { n: 1 }, findTrigger, ...params });
+		t.api.db.startRun(owner, workflowId, { payload: { n: 1 }, findTrigger, ...params });
 
 	const testRun = (workflowId: string, params: { revision?: number; payload?: unknown; idempotencyKey?: string } = {}, owner = alice) =>
-		t.db.createTestRun<Problem>(owner, workflowId, { payload: { n: 1 }, validate: noProblems, findTrigger, ...params });
+		t.api.db.createTestRun<Problem>(owner, workflowId, { payload: { n: 1 }, validate: noProblems, findTrigger, ...params });
 
 	const rerun = (runId: string, params: { version?: "same" | "latest"; idempotencyKey?: string } = {}, owner = alice) =>
-		t.db.rerunRun(owner, runId, { version: "same", findTrigger, ...params });
+		t.api.db.rerunRun(owner, runId, { version: "same", findTrigger, ...params });
 
 	/** A finished run of version 1 of a new workflow. */
 	async function finishedRun(payload: unknown = { n: 1 }): Promise<{ workflowId: string; runId: string }> {
@@ -224,10 +224,10 @@ describe.skipIf(!url)("DatabaseClient starting runs", () => {
 
 		it("runs the latest version, not the draft that was saved after it", async () => {
 			const id = await publishedWorkflow();
-			await t.db.saveDraft(alice, id, { definition: graph(id, 0, "not published"), revision: 2 });
+			await t.api.db.saveDraft(alice, id, { definition: graph(id, 0, "not published"), revision: 2 });
 			const seen: unknown[] = [];
 
-			await t.db.startRun(alice, id, {
+			await t.api.db.startRun(alice, id, {
 				findTrigger: (definition) => {
 					seen.push(definition);
 					return NODE.trigger;
@@ -241,7 +241,7 @@ describe.skipIf(!url)("DatabaseClient starting runs", () => {
 			const id = await publishedWorkflow(2);
 			const seen: unknown[] = [];
 
-			const result = await t.db.startRun(alice, id, {
+			const result = await t.api.db.startRun(alice, id, {
 				version: 1,
 				findTrigger: (definition) => {
 					seen.push(definition);
@@ -256,7 +256,7 @@ describe.skipIf(!url)("DatabaseClient starting runs", () => {
 		it("stores no payload as SQL NULL, on the run and on the trigger step", async () => {
 			const id = await publishedWorkflow();
 
-			const { id: runId } = runOf(await t.db.startRun(alice, id, { findTrigger }));
+			const { id: runId } = runOf(await t.api.db.startRun(alice, id, { findTrigger }));
 
 			expect(await payloadIsSqlNull(runId)).toEqual({ run: true, step: true });
 		});
@@ -336,7 +336,7 @@ describe.skipIf(!url)("DatabaseClient starting runs", () => {
 			it("reports trigger_refused when the trigger lookup returns null, and starts nothing", async () => {
 				const id = await publishedWorkflow();
 
-				const result = await t.db.startRun(alice, id, { payload: {}, idempotencyKey: "k", findTrigger: () => null });
+				const result = await t.api.db.startRun(alice, id, { payload: {}, idempotencyKey: "k", findTrigger: () => null });
 
 				expect(result).toEqual({ status: "trigger_refused" });
 				expect(await written()).toEqual(NOTHING);
@@ -346,7 +346,7 @@ describe.skipIf(!url)("DatabaseClient starting runs", () => {
 				const id = await publishedWorkflow();
 				const broken = new Error("Version has no trigger node");
 
-				const starting = t.db.startRun(alice, id, {
+				const starting = t.api.db.startRun(alice, id, {
 					idempotencyKey: "k",
 					findTrigger: () => {
 						throw broken;
@@ -372,7 +372,7 @@ describe.skipIf(!url)("DatabaseClient starting runs", () => {
 					[published, { version: 9 }],
 					[UNKNOWN_ID, {}],
 				] as const) {
-					const result = await t.db.startRun(alice, id, { ...params, findTrigger: mustNotLookForTrigger });
+					const result = await t.api.db.startRun(alice, id, { ...params, findTrigger: mustNotLookForTrigger });
 					expect(result.status).not.toBe("started");
 				}
 			});
@@ -452,7 +452,7 @@ describe.skipIf(!url)("DatabaseClient starting runs", () => {
 				const first = runOf(await start(id, { idempotencyKey: "order-7" }));
 				await archive(id);
 
-				const repeated = await t.db.startRun(alice, id, { version: 9, idempotencyKey: "order-7", findTrigger: mustNotLookForTrigger });
+				const repeated = await t.api.db.startRun(alice, id, { version: 9, idempotencyKey: "order-7", findTrigger: mustNotLookForTrigger });
 
 				expect(repeated).toMatchObject({ status: "repeated", run: { id: first.id } });
 				// A key that is new is refused like any start of an archived workflow.
@@ -520,8 +520,8 @@ describe.skipIf(!url)("DatabaseClient starting runs", () => {
 				await whileHolding("SELECT 1 FROM workflows WHERE id = $1 FOR NO KEY UPDATE", [id], async (publishing) => {
 					await publishing.query(
 						`
-						INSERT INTO workflow_versions (workflow_id, version, definition_json)
-						SELECT workflow_id, 2, definition_json || jsonb_build_object('version', 2) FROM workflow_drafts WHERE workflow_id = $1
+						INSERT INTO workflow_versions (workflow_id, owner_id, version, definition_json)
+						SELECT workflow_id, owner_id, 2, definition_json || jsonb_build_object('version', 2) FROM workflow_drafts WHERE workflow_id = $1
 						`,
 						[id],
 					);
@@ -575,12 +575,12 @@ describe.skipIf(!url)("DatabaseClient starting runs", () => {
 			expect((await testRun(id)).status).toBe("started");
 
 			expect(await count("workflow_versions")).toBe(0);
-			expect(await t.db.getWorkflow(alice, id)).toMatchObject({ latestVersion: null, draftRevision: 1 });
+			expect(await t.api.db.getWorkflow(alice, id)).toMatchObject({ latestVersion: null, draftRevision: 1 });
 		});
 
 		it("runs the draft, not the version that was published before it was changed", async () => {
 			const id = await publishedWorkflow();
-			await t.db.saveDraft(alice, id, { definition: graph(id, 0, "not published"), revision: 2 });
+			await t.api.db.saveDraft(alice, id, { definition: graph(id, 0, "not published"), revision: 2 });
 
 			const { id: runId } = runOf(await testRun(id));
 
@@ -593,19 +593,19 @@ describe.skipIf(!url)("DatabaseClient starting runs", () => {
 			const id = await workflowWithDraft();
 			const { id: runId } = runOf(await testRun(id));
 
-			await t.db.saveDraft(alice, id, { definition: graph(id, 0, "second"), revision: 1 });
+			await t.api.db.saveDraft(alice, id, { definition: graph(id, 0, "second"), revision: 1 });
 
 			expect((await snapshotRows(id)).map((row) => row.definition_json)).toEqual([graph(id, 0, "first")]);
 			// What a worker would load for the run is still the first draft.
 			const step = (await stepRows(runId))[0];
-			expect((await t.db.loadStepContext(step.id)).definition).toEqual(graph(id, 0, "first"));
+			expect((await t.worker.db.loadStepContext(step.id)).definition).toEqual(graph(id, 0, "first"));
 		});
 
 		it("takes a snapshot per test run", async () => {
 			const id = await workflowWithDraft();
 
 			const first = runOf(await testRun(id));
-			await t.db.saveDraft(alice, id, { definition: graph(id, 0, "second"), revision: 1 });
+			await t.api.db.saveDraft(alice, id, { definition: graph(id, 0, "second"), revision: 1 });
 			const second = runOf(await testRun(id));
 
 			expect((await snapshotRows(id)).map((row) => row.definition_json)).toEqual([graph(id, 0, "first"), graph(id, 0, "second")]);
@@ -626,7 +626,7 @@ describe.skipIf(!url)("DatabaseClient starting runs", () => {
 		it("stores no payload as SQL NULL", async () => {
 			const id = await workflowWithDraft();
 
-			const { id: runId } = runOf(await t.db.createTestRun<Problem>(alice, id, { validate: noProblems, findTrigger }));
+			const { id: runId } = runOf(await t.api.db.createTestRun<Problem>(alice, id, { validate: noProblems, findTrigger }));
 
 			expect(await payloadIsSqlNull(runId)).toEqual({ run: true, step: true });
 		});
@@ -636,7 +636,7 @@ describe.skipIf(!url)("DatabaseClient starting runs", () => {
 				const id = await workflowWithDraft();
 				const calls: [string, unknown][] = [];
 
-				const result = await t.db.createTestRun<Problem>(alice, id, {
+				const result = await t.api.db.createTestRun<Problem>(alice, id, {
 					validate: (definition) => {
 						calls.push(["validate", definition]);
 						return [];
@@ -658,7 +658,7 @@ describe.skipIf(!url)("DatabaseClient starting runs", () => {
 				const id = await workflowWithDraft();
 				const problems = [{ code: "NO_TRIGGER" }, { code: "UNREACHABLE_NODE" }];
 
-				const result = await t.db.createTestRun<Problem>(alice, id, { idempotencyKey: "k", validate: () => problems, findTrigger: mustNotLookForTrigger });
+				const result = await t.api.db.createTestRun<Problem>(alice, id, { idempotencyKey: "k", validate: () => problems, findTrigger: mustNotLookForTrigger });
 
 				expect(result).toEqual({ status: "invalid", errors: problems });
 				expect(await written()).toEqual(NOTHING);
@@ -670,7 +670,7 @@ describe.skipIf(!url)("DatabaseClient starting runs", () => {
 			])("keep the draft from being run when %s throws, and the error is passed on", async (_label, callbacks) => {
 				const id = await workflowWithDraft();
 
-				await expect(t.db.createTestRun<Problem>(alice, id, { idempotencyKey: "k", ...callbacks })).rejects.toThrow(/must not/);
+				await expect(t.api.db.createTestRun<Problem>(alice, id, { idempotencyKey: "k", ...callbacks })).rejects.toThrow(/must not/);
 				expect(await written()).toEqual(NOTHING);
 			});
 		});
@@ -697,14 +697,14 @@ describe.skipIf(!url)("DatabaseClient starting runs", () => {
 
 			it("runs the draft when it is at the revision that is named", async () => {
 				const id = await workflowWithDraft();
-				await t.db.saveDraft(alice, id, { definition: graph(id, 0, "second"), revision: 1 });
+				await t.api.db.saveDraft(alice, id, { definition: graph(id, 0, "second"), revision: 1 });
 
 				expect((await testRun(id, { revision: 2 })).status).toBe("started");
 			});
 
 			it("reports a conflict with the current revision when the draft is not at the revision that is named", async () => {
 				const id = await workflowWithDraft();
-				await t.db.saveDraft(alice, id, { definition: graph(id, 0, "second"), revision: 1 });
+				await t.api.db.saveDraft(alice, id, { definition: graph(id, 0, "second"), revision: 1 });
 
 				expect(await testRun(id, { revision: 1 })).toEqual({ status: "conflict", currentRevision: 2 });
 				expect(await testRun(id, { revision: 3 })).toEqual({ status: "conflict", currentRevision: 2 });
@@ -714,9 +714,9 @@ describe.skipIf(!url)("DatabaseClient starting runs", () => {
 			it("checks in this order: the workflow, the archive, the revision, the validator", async () => {
 				const id = await workflowWithDraft();
 				const invalid = (params: { revision?: number } = {}, owner = alice) =>
-					t.db.createTestRun<Problem>(owner, id, { ...params, validate: () => [{ code: "NO_TRIGGER" }], findTrigger: mustNotLookForTrigger });
+					t.api.db.createTestRun<Problem>(owner, id, { ...params, validate: () => [{ code: "NO_TRIGGER" }], findTrigger: mustNotLookForTrigger });
 				const unasked = (params: { revision?: number } = {}, owner = alice) =>
-					t.db.createTestRun<Problem>(owner, id, { ...params, validate: mustNotValidate, findTrigger: mustNotLookForTrigger });
+					t.api.db.createTestRun<Problem>(owner, id, { ...params, validate: mustNotValidate, findTrigger: mustNotLookForTrigger });
 
 				expect((await invalid()).status).toBe("invalid");
 				// A stale revision comes before an invalid draft, and the validator is not asked.
@@ -745,7 +745,7 @@ describe.skipIf(!url)("DatabaseClient starting runs", () => {
 				const first = runOf(await testRun(id, { idempotencyKey: "try-1" }));
 				await archive(id);
 
-				const repeated = await t.db.createTestRun<Problem>(alice, id, {
+				const repeated = await t.api.db.createTestRun<Problem>(alice, id, {
 					revision: 9,
 					idempotencyKey: "try-1",
 					validate: mustNotValidate,
@@ -767,7 +767,7 @@ describe.skipIf(!url)("DatabaseClient starting runs", () => {
 
 			it("does not keep the key of a test run that was refused", async () => {
 				const id = await workflowWithDraft();
-				const refused = await t.db.createTestRun<Problem>(alice, id, { idempotencyKey: "try-1", validate: () => [{ code: "NO_TRIGGER" }], findTrigger });
+				const refused = await t.api.db.createTestRun<Problem>(alice, id, { idempotencyKey: "try-1", validate: () => [{ code: "NO_TRIGGER" }], findTrigger });
 				expect(refused.status).toBe("invalid");
 
 				expect((await testRun(id, { idempotencyKey: "try-1" })).status).toBe("started");
@@ -819,7 +819,7 @@ describe.skipIf(!url)("DatabaseClient starting runs", () => {
 
 				// What a test run holds between reading the draft and committing.
 				await whileHolding("SELECT 1 FROM workflow_drafts WHERE workflow_id = $1 FOR SHARE", [id], async () => {
-					saving = t.db.saveDraft(alice, id, { definition: graph(id, 0, "second"), revision: 1 });
+					saving = t.api.db.saveDraft(alice, id, { definition: graph(id, 0, "second"), revision: 1 });
 					expect(await settlesWithin(saving, 300)).toBe(false);
 					// Another test run does not wait.
 					expect(await settlesWithin(testRun(id), 2000)).toBe(true);
@@ -892,7 +892,7 @@ describe.skipIf(!url)("DatabaseClient starting runs", () => {
 			const workflowId = await publishedWorkflow(2);
 			const runId = runOf(await start(workflowId, { version: 1 })).id;
 			await finish(runId);
-			await t.db.saveDraft(alice, workflowId, { definition: graph(workflowId, 0, "v3"), revision: 3 });
+			await t.api.db.saveDraft(alice, workflowId, { definition: graph(workflowId, 0, "v3"), revision: 3 });
 			await publish(workflowId);
 
 			const same = runOf(await rerun(runId));
@@ -907,10 +907,10 @@ describe.skipIf(!url)("DatabaseClient starting runs", () => {
 			const workflowId = await workflowWithDraft();
 			const runId = runOf(await testRun(workflowId, { payload: ["a"] })).id;
 			await finish(runId);
-			await t.db.saveDraft(alice, workflowId, { definition: graph(workflowId, 0, "second"), revision: 1 });
+			await t.api.db.saveDraft(alice, workflowId, { definition: graph(workflowId, 0, "second"), revision: 1 });
 			const seen: unknown[] = [];
 
-			const result = await t.db.rerunRun(alice, runId, {
+			const result = await t.api.db.rerunRun(alice, runId, {
 				version: "same",
 				findTrigger: (definition) => {
 					seen.push(definition);
@@ -955,8 +955,8 @@ describe.skipIf(!url)("DatabaseClient starting runs", () => {
 				return NODE.log;
 			};
 
-			const same = await t.db.rerunRun(alice, runId, { version: "same", findTrigger: lookup });
-			await t.db.rerunRun(alice, runId, { version: "latest", findTrigger: lookup });
+			const same = await t.api.db.rerunRun(alice, runId, { version: "same", findTrigger: lookup });
+			await t.api.db.rerunRun(alice, runId, { version: "latest", findTrigger: lookup });
 
 			expect(seen).toEqual([graph(workflowId, 1, "v1"), graph(workflowId, 2, "v2")]);
 			expect((await stepRows(runOf(same).id)).map((step) => step.node_id)).toEqual([NODE.log]);
@@ -964,7 +964,7 @@ describe.skipIf(!url)("DatabaseClient starting runs", () => {
 
 		it("repeats a run that had no payload without one", async () => {
 			const workflowId = await publishedWorkflow();
-			const runId = runOf(await t.db.startRun(alice, workflowId, { findTrigger })).id;
+			const runId = runOf(await t.api.db.startRun(alice, workflowId, { findTrigger })).id;
 			await finish(runId);
 
 			const again = runOf(await rerun(runId));
@@ -1028,7 +1028,7 @@ describe.skipIf(!url)("DatabaseClient starting runs", () => {
 			it("checks in this order: the run, the archive, whether it is finished, a published version", async () => {
 				const workflowId = await workflowWithDraft();
 				const runId = runOf(await testRun(workflowId)).id;
-				const unasked = (owner = alice) => t.db.rerunRun(owner, runId, { version: "latest", findTrigger: mustNotLookForTrigger });
+				const unasked = (owner = alice) => t.api.db.rerunRun(owner, runId, { version: "latest", findTrigger: mustNotLookForTrigger });
 
 				// Not finished comes before never published.
 				expect(await unasked()).toEqual({ status: "not_finished" });
@@ -1041,7 +1041,7 @@ describe.skipIf(!url)("DatabaseClient starting runs", () => {
 			it("starts nothing and passes the error on when the trigger lookup throws", async () => {
 				const { runId } = await finishedRun();
 
-				await expect(t.db.rerunRun(alice, runId, { version: "same", idempotencyKey: "k", findTrigger: mustNotLookForTrigger })).rejects.toThrow(/must not/);
+				await expect(t.api.db.rerunRun(alice, runId, { version: "same", idempotencyKey: "k", findTrigger: mustNotLookForTrigger })).rejects.toThrow(/must not/);
 				expect(await written()).toEqual({ ...NOTHING, runs: 1, steps: 1 });
 			});
 		});
@@ -1073,7 +1073,7 @@ describe.skipIf(!url)("DatabaseClient starting runs", () => {
 				await archive(workflowId);
 
 				// The rerun itself is still queued, and rerunning it with the key that created it returns it.
-				const repeated = await t.db.rerunRun(alice, first.id, { version: "same", idempotencyKey: "again-1", findTrigger: mustNotLookForTrigger });
+				const repeated = await t.api.db.rerunRun(alice, first.id, { version: "same", idempotencyKey: "again-1", findTrigger: mustNotLookForTrigger });
 
 				expect(repeated).toMatchObject({ status: "repeated", run: { id: first.id } });
 				expect(await rerun(runId, { idempotencyKey: "again-1" }, bob)).toEqual({ status: "not_found" });
@@ -1115,11 +1115,11 @@ describe.skipIf(!url)("DatabaseClient starting runs", () => {
 		});
 	});
 
-	describe("createRun", () => {
+	describe("seedRun", () => {
 		it("still creates a run of a version by its id, as the queue tests use it", async () => {
 			const id = await publishedWorkflow();
 
-			const { runId, stepExecutionId } = await t.db.createRun({ workflowVersionId: await versionId(id, 1), triggerNodeId: NODE.trigger, triggerPayload: { n: 1 } });
+			const { runId, stepExecutionId } = await seedRun(t.pool, { workflowVersionId: await versionId(id, 1), triggerNodeId: NODE.trigger, triggerPayload: { n: 1 } });
 
 			expect(await runRow(runId)).toMatchObject({ workflow_id: id, draft_snapshot_id: null, rerun_of_run_id: null, status: "queued", trigger_payload_json: { n: 1 } });
 			expect((await stepRows(runId)).map((step) => step.id)).toEqual([stepExecutionId]);

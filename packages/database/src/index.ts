@@ -10,7 +10,6 @@ export {
   type Run,
   type WorkflowVersion,
   type Lease,
-  type CreateRunParams,
   type CompleteStepParams,
   type FailStepParams,
   type StepContext,

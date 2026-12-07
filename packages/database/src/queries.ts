@@ -21,12 +21,6 @@ export interface Lease {
 	stepExecutionId: string;
 }
 
-export interface CreateRunParams {
-	workflowVersionId: string;
-	triggerNodeId: string;
-	triggerPayload: unknown;
-}
-
 export interface CompleteStepParams extends Lease {
 	attemptNo: number;
 	/** `skipped` records a step whose node decided not to run. Default: `succeeded`. */
@@ -529,27 +523,6 @@ export class DatabaseClient {
 	}
 
 	/**
-	 * Creates a run of a published version, the step for its trigger node, and
-	 * the job for that step. The payload becomes the trigger step's input.
-	 */
-	async createRun(params: CreateRunParams): Promise<{ runId: string; stepExecutionId: string }> {
-		return this.transaction(async (client) => {
-			// The run's workflow is read from the version, so the two cannot disagree.
-			const version = await client.query<{ workflow_id: string }>("SELECT workflow_id FROM workflow_versions WHERE id = $1", [params.workflowVersionId]);
-			if (version.rows.length === 0) {
-				throw new Error(`Workflow version ${params.workflowVersionId} not found`);
-			}
-
-			return this.insertRun(client, {
-				workflowId: version.rows[0].workflow_id,
-				workflowVersionId: params.workflowVersionId,
-				triggerNodeId: params.triggerNodeId,
-				payload: params.triggerPayload,
-			});
-		});
-	}
-
-	/**
 	 * Claims one job that is due and not leased, or returns null.
 	 *
 	 * FOR UPDATE SKIP LOCKED lets concurrent workers each take a different job
@@ -623,13 +596,13 @@ export class DatabaseClient {
 
 			const attempt = await client.query<{ attempt_no: number }>(
 				`
-				INSERT INTO step_attempts (step_execution_id, attempt_no, status, started_at, lease_token)
-				SELECT $1, COALESCE(MAX(attempt_no), 0) + 1, 'running', NOW(), $2
+				INSERT INTO step_attempts (step_execution_id, owner_id, attempt_no, status, started_at, lease_token)
+				SELECT $1, $3::uuid, COALESCE(MAX(attempt_no), 0) + 1, 'running', NOW(), $2
 				FROM step_attempts
 				WHERE step_execution_id = $1
 				RETURNING attempt_no
 				`,
-				[lease.stepExecutionId, lease.leaseToken],
+				[lease.stepExecutionId, lease.leaseToken, run.owner_id],
 			);
 
 			await client.query("UPDATE step_executions SET status = 'running', updated_at = NOW() WHERE id = $1", [lease.stepExecutionId]);
@@ -722,24 +695,24 @@ export class DatabaseClient {
 			for (const { nodeId, input } of params.next) {
 				const created = await client.query<{ id: string }>(
 					`
-					INSERT INTO step_executions (run_id, node_id, status, input_json)
-					VALUES ($1, $2, 'pending', $3::jsonb)
+					INSERT INTO step_executions (run_id, owner_id, node_id, status, input_json)
+					VALUES ($1, $2, $3, 'pending', $4::jsonb)
 					ON CONFLICT (run_id, node_id) DO NOTHING
 					RETURNING id
 					`,
-					[run.id, nodeId, toJson(input)],
+					[run.id, run.owner_id, nodeId, toJson(input)],
 				);
 				// No row back means the step already exists, and so does (or did) its job.
 				if (created.rows.length > 0) {
-					await client.query("INSERT INTO jobs (step_execution_id) VALUES ($1)", [created.rows[0].id]);
+					await client.query("INSERT INTO jobs (step_execution_id, owner_id) VALUES ($1, $2)", [created.rows[0].id, run.owner_id]);
 				}
 			}
 
 			for (const nodeId of params.skippedNodeIds) {
-				await client.query("INSERT INTO step_executions (run_id, node_id, status) VALUES ($1, $2, 'skipped') ON CONFLICT (run_id, node_id) DO NOTHING", [
-					run.id,
-					nodeId,
-				]);
+				await client.query(
+					"INSERT INTO step_executions (run_id, owner_id, node_id, status) VALUES ($1, $2, $3, 'skipped') ON CONFLICT (run_id, node_id) DO NOTHING",
+					[run.id, run.owner_id, nodeId],
+				);
 			}
 
 			await client.query(
@@ -817,8 +790,8 @@ export class DatabaseClient {
 				INSERT INTO workflows (owner_id, name) VALUES ($1, $2)
 				RETURNING *
 			), d AS (
-				INSERT INTO workflow_drafts (workflow_id, definition_json)
-				SELECT w.id, $3::jsonb || jsonb_build_object('id', w.id, 'version', 0) FROM w
+				INSERT INTO workflow_drafts (workflow_id, owner_id, definition_json)
+				SELECT w.id, w.owner_id, $3::jsonb || jsonb_build_object('id', w.id, 'version', 0) FROM w
 				RETURNING revision
 			)
 			SELECT ${WORKFLOW_RECORD_COLUMNS}
@@ -1069,14 +1042,14 @@ export class DatabaseClient {
 			// would be dated before the version it follows.
 			const published = await client.query<{ version: number; published_at: Date }>(
 				`
-				INSERT INTO workflow_versions (workflow_id, version, definition_json, published_at)
-				SELECT d.workflow_id, n.version, d.definition_json || jsonb_build_object('version', n.version), clock_timestamp()
+				INSERT INTO workflow_versions (workflow_id, owner_id, version, definition_json, published_at)
+				SELECT d.workflow_id, $2::uuid, n.version, d.definition_json || jsonb_build_object('version', n.version), clock_timestamp()
 				FROM workflow_drafts d,
 					(SELECT COALESCE(MAX(version), 0) + 1 AS version FROM workflow_versions WHERE workflow_id = $1) n
 				WHERE d.workflow_id = $1
 				RETURNING version, published_at
 				`,
-				[workflowId],
+				[workflowId, ownerId],
 			);
 
 			return { status: "published", version: published.rows[0].version, publishedAt: published.rows[0].published_at };
@@ -1192,10 +1165,11 @@ export class DatabaseClient {
 			const triggerNodeId = params.findTrigger(version.rows[0].definition_json);
 			if (triggerNodeId === null) return { status: "trigger_refused" };
 
-			const key = await this.claimKey(client, workflowId, params.idempotencyKey);
+			const key = await this.claimKey(client, ownerId, workflowId, params.idempotencyKey);
 			if ("taken" in key) return { status: "repeated", run: key.taken };
 
 			const { runId } = await this.insertRun(client, {
+				ownerId,
 				workflowId,
 				workflowVersionId: version.rows[0].id,
 				triggerNodeId,
@@ -1245,16 +1219,17 @@ export class DatabaseClient {
 			if (errors.length > 0) return { status: "invalid", errors };
 			const triggerNodeId = params.findTrigger(definition);
 
-			const key = await this.claimKey(client, workflowId, params.idempotencyKey);
+			const key = await this.claimKey(client, ownerId, workflowId, params.idempotencyKey);
 			if ("taken" in key) return { status: "repeated", run: key.taken };
 
 			// Copied in SQL, so the snapshot is the draft exactly as it is stored.
 			const snapshot = await client.query<{ id: string }>(
-				"INSERT INTO draft_snapshots (workflow_id, definition_json) SELECT workflow_id, definition_json FROM workflow_drafts WHERE workflow_id = $1 RETURNING id",
-				[workflowId],
+				"INSERT INTO draft_snapshots (workflow_id, owner_id, definition_json) SELECT workflow_id, $2::uuid, definition_json FROM workflow_drafts WHERE workflow_id = $1 RETURNING id",
+				[workflowId, ownerId],
 			);
 
 			const { runId } = await this.insertRun(client, {
+				ownerId,
 				workflowId,
 				draftSnapshotId: snapshot.rows[0].id,
 				triggerNodeId,
@@ -1324,10 +1299,10 @@ export class DatabaseClient {
 
 			const triggerNodeId = params.findTrigger(definition);
 
-			const key = await this.claimKey(client, workflowId, params.idempotencyKey);
+			const key = await this.claimKey(client, ownerId, workflowId, params.idempotencyKey);
 			if ("taken" in key) return { status: "repeated", run: key.taken };
 
-			const created = await this.insertRun(client, { workflowId, ...source, rerunOfRunId: runId, triggerNodeId, deliveryId: key.deliveryId });
+			const created = await this.insertRun(client, { ownerId, workflowId, ...source, rerunOfRunId: runId, triggerNodeId, deliveryId: key.deliveryId });
 			return { status: "started", run: { id: created.runId, status: "queued", mode: "draftSnapshotId" in source ? "test" : "published" } };
 		});
 	}
@@ -1401,9 +1376,9 @@ export class DatabaseClient {
 	 * narrows the list.
 	 *
 	 * Paged by keyset on (created_at, id), like the workflow list. With
-	 * `workflowId` that is the order of idx_runs_workflow_created. Without it
-	 * no index has the order, and the runs of all the user's workflows are
-	 * sorted for each page.
+	 * `workflowId` that is the order of idx_runs_workflow_created, and without
+	 * it the order of idx_runs_owner_created. The owner in the filter is the
+	 * run's own (migration 006), which is what lets that index be used.
 	 */
 	async listRuns(ownerId: string, params: ListRunsParams): Promise<RunPage> {
 		if (!Number.isInteger(params.limit) || params.limit < 1) {
@@ -1429,7 +1404,7 @@ export class DatabaseClient {
 			FROM runs r
 			JOIN workflows w ON w.id = r.workflow_id
 			LEFT JOIN workflow_versions v ON v.id = r.workflow_version_id
-			WHERE ${["w.owner_id = $1", ...conditions].join(" AND ")}
+			WHERE ${["r.owner_id = $1", ...conditions].join(" AND ")}
 			ORDER BY r.created_at DESC, r.id DESC
 			LIMIT $2
 			`,
@@ -1668,17 +1643,22 @@ export class DatabaseClient {
 	 * If that one commits, the second inserts nothing and is `taken`: it gets
 	 * the first one's run. If it rolls back, the second goes ahead.
 	 */
-	private async claimKey(client: PoolClient, workflowId: string, key: string | undefined): Promise<{ deliveryId: string | null } | { taken: StartedRun }> {
+	private async claimKey(
+		client: PoolClient,
+		ownerId: string,
+		workflowId: string,
+		key: string | undefined,
+	): Promise<{ deliveryId: string | null } | { taken: StartedRun }> {
 		if (key === undefined) return { deliveryId: null };
 
 		const claimed = await client.query<{ id: string }>(
 			`
-			INSERT INTO trigger_deliveries (workflow_id, source, delivery_id)
-			VALUES ($1, $2, $3)
+			INSERT INTO trigger_deliveries (workflow_id, owner_id, source, delivery_id)
+			VALUES ($1, $2, $3, $4)
 			ON CONFLICT (workflow_id, source, delivery_id) DO NOTHING
 			RETURNING id
 			`,
-			[workflowId, API_DELIVERY_SOURCE, key],
+			[workflowId, ownerId, API_DELIVERY_SOURCE, key],
 		);
 		if (claimed.rows.length > 0) return { deliveryId: claimed.rows[0].id };
 
@@ -1692,11 +1672,14 @@ export class DatabaseClient {
 
 	/**
 	 * Writes a queued run, the step for its trigger node, and the job for that
-	 * step. The run's payload becomes the trigger step's input.
+	 * step. The run's payload becomes the trigger step's input, and the three
+	 * rows get the owner of the workflow.
 	 */
 	private async insertRun(
 		client: PoolClient,
 		params: {
+			/** The owner of the workflow. The database refuses a run with anyone else as its owner (migration 006). */
+			ownerId: string;
 			workflowId: string;
 			/** What the run executes: exactly one of the two. */
 			workflowVersionId?: string;
@@ -1713,29 +1696,29 @@ export class DatabaseClient {
 		// as it is stored: no payload stays SQL NULL, and a JSON null stays one.
 		const run = await client.query<{ id: string }>(
 			`
-			INSERT INTO runs (workflow_id, workflow_version_id, draft_snapshot_id, rerun_of_run_id, trigger_payload_json, status)
+			INSERT INTO runs (workflow_id, owner_id, workflow_version_id, draft_snapshot_id, rerun_of_run_id, trigger_payload_json, status)
 			VALUES (
-				$1::uuid, $2::uuid, $3::uuid, $4::uuid,
+				$1::uuid, $6::uuid, $2::uuid, $3::uuid, $4::uuid,
 				CASE WHEN $4::uuid IS NULL THEN $5::jsonb ELSE (SELECT o.trigger_payload_json FROM runs o WHERE o.id = $4::uuid) END,
 				'queued'
 			)
 			RETURNING id
 			`,
-			[params.workflowId, params.workflowVersionId ?? null, params.draftSnapshotId ?? null, params.rerunOfRunId ?? null, toJson(params.payload)],
+			[params.workflowId, params.workflowVersionId ?? null, params.draftSnapshotId ?? null, params.rerunOfRunId ?? null, toJson(params.payload), params.ownerId],
 		);
 		const runId = run.rows[0].id;
 
 		const step = await client.query<{ id: string }>(
 			`
-			INSERT INTO step_executions (run_id, node_id, status, input_json)
-			SELECT id, $2, 'pending', trigger_payload_json FROM runs WHERE id = $1
+			INSERT INTO step_executions (run_id, owner_id, node_id, status, input_json)
+			SELECT id, owner_id, $2, 'pending', trigger_payload_json FROM runs WHERE id = $1
 			RETURNING id
 			`,
 			[runId, params.triggerNodeId],
 		);
 		const stepExecutionId = step.rows[0].id;
 
-		await client.query("INSERT INTO jobs (step_execution_id) VALUES ($1)", [stepExecutionId]);
+		await client.query("INSERT INTO jobs (step_execution_id, owner_id) VALUES ($1, $2)", [stepExecutionId, params.ownerId]);
 
 		if (params.deliveryId) {
 			await client.query("UPDATE trigger_deliveries SET run_id = $2 WHERE id = $1", [params.deliveryId, runId]);
@@ -1751,7 +1734,7 @@ export class DatabaseClient {
 	private async lockRun(client: PoolClient, lease: Lease): Promise<LockedRun> {
 		const result = await client.query<LockedRun>(
 			`
-			SELECT id, status, cancellation_requested_at
+			SELECT id, owner_id, status, cancellation_requested_at
 			FROM runs
 			WHERE id = (SELECT run_id FROM step_executions WHERE id = $1)
 			FOR UPDATE
@@ -1884,8 +1867,8 @@ export class DatabaseClient {
 	}
 }
 
-/** The run a worker's transaction holds the lock of. */
-type LockedRun = Pick<Run, "id" | "status" | "cancellation_requested_at">;
+/** The run a worker's transaction holds the lock of. The rows the worker writes for it get its owner. */
+type LockedRun = Pick<Run, "id" | "owner_id" | "status" | "cancellation_requested_at">;
 
 function isFinished(runStatus: string): boolean {
 	return runStatus === "succeeded" || runStatus === "failed" || runStatus === "canceled";

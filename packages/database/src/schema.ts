@@ -27,6 +27,8 @@ export interface Workflow {
 
 export interface WorkflowDraft {
   workflow_id: string;
+  /** The owner of the workflow. Every table below has one since migration 006. */
+  owner_id: string;
   definition_json: Record<string, unknown>;
   /** Incremented on every save. */
   revision: number;
@@ -36,6 +38,7 @@ export interface WorkflowDraft {
 export interface WorkflowVersion {
   id: string;
   workflow_id: string;
+  owner_id: string;
   version: number;
   definition_json: Record<string, unknown>;
   published_at: Date;
@@ -45,6 +48,7 @@ export interface WorkflowVersion {
 export interface DraftSnapshot {
   id: string;
   workflow_id: string;
+  owner_id: string;
   definition_json: Record<string, unknown>;
   created_at: Date;
 }
@@ -52,6 +56,7 @@ export interface DraftSnapshot {
 export interface Run {
   id: string;
   workflow_id: string;
+  owner_id: string;
   /** Set for a run of a published version. Exactly one of this and draft_snapshot_id is set. */
   workflow_version_id: string | null;
   /** Set for a test run. */
@@ -68,6 +73,7 @@ export interface Run {
 export interface StepExecution {
   id: string;
   run_id: string;
+  owner_id: string;
   node_id: string;
   status: 'pending' | 'running' | 'succeeded' | 'failed_retryable' | 'failed_terminal' | 'skipped';
   input_json: unknown;
@@ -79,6 +85,7 @@ export interface StepExecution {
 export interface StepAttempt {
   id: string;
   step_execution_id: string;
+  owner_id: string;
   attempt_no: number;
   status: 'pending' | 'running' | 'succeeded' | 'failed_retryable' | 'failed_terminal';
   error: string | null;
@@ -92,6 +99,7 @@ export interface StepAttempt {
 export interface Job {
   id: string;
   step_execution_id: string;
+  owner_id: string;
   available_at: Date;
   claimed_by: string | null;
   lease_expires_at: Date | null;
@@ -102,6 +110,7 @@ export interface Job {
 export interface TriggerDelivery {
   id: string;
   workflow_id: string;
+  owner_id: string;
   source: string;
   delivery_id: string;
   run_id: string | null;

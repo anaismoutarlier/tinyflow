@@ -111,19 +111,19 @@ describe.skipIf(!url)("DatabaseClient canceling runs", () => {
 
 	/** A workflow whose draft (revision 1) is `graph(id)`. */
 	async function workflowWithDraft(owner = alice): Promise<string> {
-		const { id } = await t.db.createWorkflow(owner, { name: "Invoices", definition: graph(UNKNOWN_ID) });
+		const { id } = await t.api.db.createWorkflow(owner, { name: "Invoices", definition: graph(UNKNOWN_ID) });
 		return id;
 	}
 
 	/** A workflow with its draft published as version 1. */
 	async function publishedWorkflow(owner = alice): Promise<string> {
 		const id = await workflowWithDraft(owner);
-		const result = await t.db.publishDraft(owner, id, { validate: noProblems });
+		const result = await t.api.db.publishDraft(owner, id, { validate: noProblems });
 		if (result.status !== "published") throw new Error(`Expected the draft to be published, got ${result.status}`);
 		return id;
 	}
 
-	const start = async (workflowId: string, owner = alice) => runOf(await t.db.startRun(owner, workflowId, { payload: { n: 1 }, findTrigger })).id;
+	const start = async (workflowId: string, owner = alice) => runOf(await t.api.db.startRun(owner, workflowId, { payload: { n: 1 }, findTrigger })).id;
 
 	/** A queued run of version 1 of a new workflow. */
 	const newRun = async (owner = alice) => start(await publishedWorkflow(owner), owner);
@@ -155,14 +155,14 @@ describe.skipIf(!url)("DatabaseClient canceling runs", () => {
 	/** Claims the step's job and begins an attempt: the step is in flight. */
 	async function begin(runId: string, node: string): Promise<Held> {
 		const lease = await claim(runId, node);
-		const attempt = await t.db.beginAttempt(lease);
+		const attempt = await t.worker.db.beginAttempt(lease);
 		if (!attempt) throw new Error(`Node ${node} of run ${runId} has nothing to execute`);
 		return { ...lease, attemptNo: attempt.attemptNo };
 	}
 
 	/** Records that the step in flight succeeded. `next` are the nodes that follow, `skipped` the ones that can no longer run. */
 	const complete = (held: Held, result: { output?: unknown; next?: string[]; skipped?: string[]; status?: "succeeded" | "skipped" } = {}) =>
-		t.db.completeStep({
+		t.worker.db.completeStep({
 			...held,
 			status: result.status,
 			output: "output" in result ? result.output : { done: true },
@@ -172,7 +172,7 @@ describe.skipIf(!url)("DatabaseClient canceling runs", () => {
 
 	/** Records that the step in flight failed: for good, or with `retryInMs` to be tried again after that time. */
 	const fail = (held: Held, failure: { retryInMs?: number } = {}) =>
-		t.db.failStep({
+		t.worker.db.failStep({
 			...held,
 			error: "Connection reset",
 			errorCode: "UNKNOWN_ERROR",
@@ -188,7 +188,7 @@ describe.skipIf(!url)("DatabaseClient canceling runs", () => {
 
 	/** The run of a cancel that was accepted. Fails the test if the cancel was refused. */
 	async function cancel(runId: string, owner = alice): Promise<RunRecord> {
-		const result = await t.db.cancelRun(owner, runId);
+		const result = await t.api.db.cancelRun(owner, runId);
 		if (result.status !== "accepted") throw new Error(`Expected the cancel to be accepted, got ${result.status}`);
 		return result.run;
 	}
@@ -208,7 +208,7 @@ describe.skipIf(!url)("DatabaseClient canceling runs", () => {
 			expect(await stepStatuses(runId)).toEqual({ [NODE.trigger]: "skipped" });
 			expect(await attemptRows(runId, NODE.trigger)).toEqual([]);
 			expect(await jobCount(runId)).toBe(0);
-			expect(await t.db.claimJob("late-worker", 30)).toBeNull();
+			expect(await t.worker.db.claimJob("late-worker", 30)).toBeNull();
 		});
 
 		it("cancels a run between two steps: what ran is kept, what was next is skipped", async () => {
@@ -248,7 +248,7 @@ describe.skipIf(!url)("DatabaseClient canceling runs", () => {
 			// The attempt keeps what it recorded.
 			expect(await attemptRows(runId, NODE.yes)).toEqual([expect.objectContaining({ attempt_no: 1, status: "failed_retryable", error_code: "UNKNOWN_ERROR", error: "Connection reset" })]);
 			expect(await jobCount(runId)).toBe(0);
-			expect(await t.db.claimJob("late-worker", 30)).toBeNull();
+			expect(await t.worker.db.claimJob("late-worker", 30)).toBeNull();
 		});
 
 		it("returns the run as the run list shows it", async () => {
@@ -256,7 +256,7 @@ describe.skipIf(!url)("DatabaseClient canceling runs", () => {
 
 			const run = await cancel(runId);
 
-			expect(run).toEqual((await t.db.listRuns(alice, { limit: 10 })).runs[0]);
+			expect(run).toEqual((await t.api.db.listRuns(alice, { limit: 10 })).runs[0]);
 			expect(Object.keys(run).sort()).toEqual(
 				["cancellationRequestedAt", "createdAt", "finishedAt", "id", "mode", "rerunOfRunId", "startedAt", "status", "version", "workflowId", "workflowName"].sort(),
 			);
@@ -268,14 +268,14 @@ describe.skipIf(!url)("DatabaseClient canceling runs", () => {
 
 			const run = await cancel(runId);
 
-			expect(await t.db.getRun(alice, runId)).toMatchObject({
+			expect(await t.api.db.getRun(alice, runId)).toMatchObject({
 				status: "canceled",
 				cancellationRequestedAt: run.cancellationRequestedAt,
 				finishedAt: run.finishedAt,
 				outputs: [],
 				failedStep: null,
 			});
-			expect((await t.db.listRuns(alice, { limit: 10, status: "canceled" })).runs.map((listed) => listed.id)).toEqual([runId]);
+			expect((await t.api.db.listRuns(alice, { limit: 10, status: "canceled" })).runs.map((listed) => listed.id)).toEqual([runId]);
 		});
 
 		it("treats a waiting run like a running one", async () => {
@@ -288,7 +288,7 @@ describe.skipIf(!url)("DatabaseClient canceling runs", () => {
 
 		it("cancels a test run", async () => {
 			const workflowId = await workflowWithDraft();
-			const runId = runOf(await t.db.createTestRun(alice, workflowId, { payload: null, validate: noProblems, findTrigger })).id;
+			const runId = runOf(await t.api.db.createTestRun(alice, workflowId, { payload: null, validate: noProblems, findTrigger })).id;
 
 			expect(await cancel(runId)).toMatchObject({ status: "canceled", mode: "test", version: null });
 		});
@@ -296,7 +296,7 @@ describe.skipIf(!url)("DatabaseClient canceling runs", () => {
 		it("cancels a run of an archived workflow", async () => {
 			const workflowId = await publishedWorkflow();
 			const runId = await start(workflowId);
-			await t.db.updateWorkflow(alice, workflowId, { archived: true });
+			await t.api.db.updateWorkflow(alice, workflowId, { archived: true });
 
 			expect((await cancel(runId)).status).toBe("canceled");
 			expect(await jobCount(runId)).toBe(0);
@@ -356,7 +356,7 @@ describe.skipIf(!url)("DatabaseClient canceling runs", () => {
 
 			await complete(held, { output: { answer: 42 } });
 
-			const run = await t.db.getRun(alice, runId);
+			const run = await t.api.db.getRun(alice, runId);
 			expect(run).toMatchObject({ status: "canceled", finishedAt: expect.any(Date), failedStep: null });
 			expect(run!.outputs).toEqual([{ nodeId: NODE.done, nodeName: "done", output: { answer: 42 } }]);
 			expect(await stepStatuses(runId)).toEqual({ [NODE.trigger]: "succeeded", [NODE.done]: "succeeded" });
@@ -390,7 +390,7 @@ describe.skipIf(!url)("DatabaseClient canceling runs", () => {
 			]);
 			expect(await jobCount(runId)).toBe(0);
 			// The step list shows the error; the run names no failed step, because that failure did not end it.
-			expect((await t.db.getRun(alice, runId))!.failedStep).toBeNull();
+			expect((await t.api.db.getRun(alice, runId))!.failedStep).toBeNull();
 		});
 
 		it("refuses to begin a step whose job was claimed before the cancel: the step is skipped", async () => {
@@ -398,7 +398,7 @@ describe.skipIf(!url)("DatabaseClient canceling runs", () => {
 			const lease = await claim(runId, NODE.trigger);
 
 			const requested = await cancel(runId);
-			const attempt = await t.db.beginAttempt(lease);
+			const attempt = await t.worker.db.beginAttempt(lease);
 
 			expect(requested).toMatchObject({ status: "queued", startedAt: null, finishedAt: null });
 			expect(attempt).toBeNull();
@@ -414,7 +414,7 @@ describe.skipIf(!url)("DatabaseClient canceling runs", () => {
 			const lease = await claim(runId, NODE.yes);
 
 			const requested = await cancel(runId);
-			const attempt = await t.db.beginAttempt(lease);
+			const attempt = await t.worker.db.beginAttempt(lease);
 
 			expect(requested.status).toBe("running");
 			expect(attempt).toBeNull();
@@ -461,9 +461,9 @@ describe.skipIf(!url)("DatabaseClient canceling runs", () => {
 			const held = await begin(runId, NODE.check);
 			await cancel(runId);
 
-			const whileStopping = await t.db.rerunRun(alice, runId, { version: "same", findTrigger });
+			const whileStopping = await t.api.db.rerunRun(alice, runId, { version: "same", findTrigger });
 			await complete(held);
-			const afterwards = await t.db.rerunRun(alice, runId, { version: "same", findTrigger });
+			const afterwards = await t.api.db.rerunRun(alice, runId, { version: "same", findTrigger });
 
 			expect(whileStopping.status).toBe("not_finished");
 			expect(afterwards.status).toBe("started");
@@ -511,7 +511,7 @@ describe.skipIf(!url)("DatabaseClient canceling runs", () => {
 
 			expect(run).toMatchObject({ status: "canceled", startedAt: null });
 			expect(await stepStatuses(runId)).toEqual({ [NODE.trigger]: "skipped" });
-			await expect(t.db.beginAttempt(lease)).rejects.toBeInstanceOf(FencingError);
+			await expect(t.worker.db.beginAttempt(lease)).rejects.toBeInstanceOf(FencingError);
 		});
 
 		it("is removed by a second cancel when it ended after the first", async () => {
@@ -535,8 +535,8 @@ describe.skipIf(!url)("DatabaseClient canceling runs", () => {
 			await cancel(runId);
 			await expireLease(t.pool, held.jobId);
 
-			const job = await t.db.claimJob("second-worker", 30);
-			const attempt = await t.db.beginAttempt({ jobId: job!.id, workerId: "second-worker", leaseToken: job!.lease_token, stepExecutionId: job!.step_execution_id });
+			const job = await t.worker.db.claimJob("second-worker", 30);
+			const attempt = await t.worker.db.beginAttempt({ jobId: job!.id, workerId: "second-worker", leaseToken: job!.lease_token, stepExecutionId: job!.step_execution_id });
 
 			expect(job!.id).toBe(held.jobId);
 			expect(attempt).toBeNull();
@@ -602,13 +602,13 @@ describe.skipIf(!url)("DatabaseClient canceling runs", () => {
 		it("answers not_found for a run that does not exist", async () => {
 			await newRun();
 
-			expect(await t.db.cancelRun(alice, UNKNOWN_ID)).toEqual({ status: "not_found" });
+			expect(await t.api.db.cancelRun(alice, UNKNOWN_ID)).toEqual({ status: "not_found" });
 		});
 
 		it("answers not_found for another user's run, and leaves it alone", async () => {
 			const runId = await newRun(alice);
 
-			expect(await t.db.cancelRun(bob, runId)).toEqual({ status: "not_found" });
+			expect(await t.api.db.cancelRun(bob, runId)).toEqual({ status: "not_found" });
 			expect(await runRow(runId)).toMatchObject({ status: "queued", cancellation_requested_at: null, finished_at: null });
 			expect(await stepStatuses(runId)).toEqual({ [NODE.trigger]: "pending" });
 			expect(await jobCount(runId)).toBe(1);
@@ -619,7 +619,7 @@ describe.skipIf(!url)("DatabaseClient canceling runs", () => {
 			await finish(runId, status);
 			const row = await runRow(runId);
 
-			expect(await t.db.cancelRun(alice, runId)).toEqual({ status: "finished", runStatus: status });
+			expect(await t.api.db.cancelRun(alice, runId)).toEqual({ status: "finished", runStatus: status });
 			expect(await runRow(runId)).toEqual(row);
 			expect(row.cancellation_requested_at).toBeNull();
 		});
@@ -628,7 +628,7 @@ describe.skipIf(!url)("DatabaseClient canceling runs", () => {
 			const runId = await runAfterTrigger([NODE.done]);
 			await complete(await begin(runId, NODE.done));
 
-			expect(await t.db.cancelRun(alice, runId)).toEqual({ status: "finished", runStatus: "succeeded" });
+			expect(await t.api.db.cancelRun(alice, runId)).toEqual({ status: "finished", runStatus: "succeeded" });
 		});
 
 		it("refuses a failed run that still has a branch in flight, and leaves that branch to its worker", async () => {
@@ -636,7 +636,7 @@ describe.skipIf(!url)("DatabaseClient canceling runs", () => {
 			const yes = await begin(runId, NODE.yes);
 			await fail(await begin(runId, NODE.no));
 
-			expect(await t.db.cancelRun(alice, runId)).toEqual({ status: "finished", runStatus: "failed" });
+			expect(await t.api.db.cancelRun(alice, runId)).toEqual({ status: "finished", runStatus: "failed" });
 			expect(await stepStatuses(runId)).toEqual({ [NODE.trigger]: "succeeded", [NODE.yes]: "running", [NODE.no]: "failed_terminal" });
 			expect(await jobCount(runId)).toBe(1);
 			await complete(yes);
@@ -668,10 +668,10 @@ describe.skipIf(!url)("DatabaseClient canceling runs", () => {
 
 				/** Takes the job and records a result, like a worker whose node returns at once. */
 				const work = async (): Promise<void> => {
-					const job = await t.db.claimJob(`worker-${round}`, 30);
+					const job = await t.worker.db.claimJob(`worker-${round}`, 30);
 					if (!job) return;
 					const lease: Lease = { jobId: job.id, workerId: `worker-${round}`, leaseToken: job.lease_token, stepExecutionId: job.step_execution_id };
-					const attempt = await t.db.beginAttempt(lease);
+					const attempt = await t.worker.db.beginAttempt(lease);
 					if (attempt) await complete({ ...lease, attemptNo: attempt.attemptNo }, { next: [NODE.check] });
 				};
 

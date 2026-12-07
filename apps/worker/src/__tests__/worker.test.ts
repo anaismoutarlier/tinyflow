@@ -69,6 +69,7 @@ class FakeStore implements WorkerStore {
 const job = (): Job => ({
 	id: "job-1",
 	step_execution_id: "step-1",
+	owner_id: "user-1",
 	available_at: new Date(),
 	claimed_by: "w1",
 	lease_expires_at: new Date(Date.now() + 30_000),

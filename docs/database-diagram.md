@@ -5,7 +5,7 @@ title: TinyFlow — Database Tables and Relations
 
 # TinyFlow Database Diagram
 
-Every table of the PostgreSQL database and every foreign key between them, as the database stands after migrations `001_initial.sql` to `005_access_hardening.sql` (`packages/database/migrations/`).
+Every table of the PostgreSQL database and every foreign key between them, as the database stands after migrations `001_initial.sql` to `006_owner_columns.sql` (`packages/database/migrations/`).
 
 > **Keep this file current.** Any change to the database (a new migration, a table, a column, a foreign key, a unique key, a check, an index) updates this diagram and the tables below it in the same piece of work. The line above names the last migration the file reflects.
 
@@ -54,6 +54,7 @@ erDiagram
 
     workflow_drafts {
         uuid workflow_id PK, FK "one draft per workflow"
+        uuid owner_id FK "the owner of the workflow"
         jsonb definition_json
         integer revision "starts at 1, +1 on every save"
         timestamptz updated_at "nullable"
@@ -62,6 +63,7 @@ erDiagram
     workflow_versions {
         uuid id PK
         uuid workflow_id FK
+        uuid owner_id FK "the owner of the workflow"
         integer version "unique per workflow"
         jsonb definition_json "never changed after publishing"
         timestamptz published_at "nullable"
@@ -70,6 +72,7 @@ erDiagram
     draft_snapshots {
         uuid id PK
         uuid workflow_id FK
+        uuid owner_id FK "the owner of the workflow"
         jsonb definition_json "copy of the draft a test run executes"
         timestamptz created_at
     }
@@ -77,6 +80,7 @@ erDiagram
     runs {
         uuid id PK
         uuid workflow_id FK
+        uuid owner_id FK "the owner of the workflow"
         uuid workflow_version_id FK "nullable; set for a published run"
         uuid draft_snapshot_id FK "nullable; set for a test run"
         uuid rerun_of_run_id FK "nullable"
@@ -91,6 +95,7 @@ erDiagram
     step_executions {
         uuid id PK
         uuid run_id FK
+        uuid owner_id FK "the owner of the run"
         varchar(255) node_id "unique per run"
         varchar(50) status "default pending"
         jsonb input_json "nullable"
@@ -102,6 +107,7 @@ erDiagram
     step_attempts {
         uuid id PK
         uuid step_execution_id FK
+        uuid owner_id FK "the owner of the step"
         integer attempt_no "unique per step"
         varchar(50) status "default pending"
         varchar(1000) error "nullable"
@@ -115,6 +121,7 @@ erDiagram
     jobs {
         uuid id PK
         uuid step_execution_id FK, UK "one job per step"
+        uuid owner_id FK "the owner of the step"
         timestamptz available_at "nullable; default now"
         varchar(255) claimed_by "nullable"
         timestamptz lease_expires_at "nullable"
@@ -125,6 +132,7 @@ erDiagram
     trigger_deliveries {
         uuid id PK
         uuid workflow_id FK
+        uuid owner_id FK "the owner of the workflow"
         varchar(255) source
         varchar(255) delivery_id "unique per workflow and source"
         uuid run_id FK "nullable"
@@ -169,6 +177,8 @@ erDiagram
 
 Migration 005 also creates the database roles `tinyflow_api` and `tinyflow_worker` and grants each its privileges table by table. Roles and grants are not drawn here; the table of privileges is in [system-design.md §12.1](system-design.md#121-database-access). A migration that adds a table must grant on it.
 
+Since migration 006 every table that holds a user's data has an `owner_id`. On `workflows`, `sessions` and `credentials` it points at `users`. On the eight tables below `workflows` it is the second column of a key to the row above (`…_same_owner` under [Foreign keys](#foreign-keys)), so a row always has the owner of its workflow. These keys follow the lines that are drawn and have no line of their own. A migration that adds a table with a user's data gives it an `owner_id` and such a key. Why each row names its owner is in [PHASE_3_PLAN.md](PHASE_3_PLAN.md) (decision R1).
+
 ## Foreign keys
 
 | From | To | On delete | Notes |
@@ -191,14 +201,25 @@ Migration 005 also creates the database roles `tinyflow_api` and `tinyflow_worke
 | `jobs.step_execution_id` | `step_executions.id` | cascade | |
 | `trigger_deliveries.workflow_id` | `workflows.id` | cascade | |
 | `trigger_deliveries.run_id` | `runs.id` | refused | Nullable. |
+| `workflow_drafts (workflow_id, owner_id)` | `workflows (id, owner_id)` | cascade | `workflow_drafts_same_owner`: the draft has the owner of its workflow. |
+| `workflow_versions (workflow_id, owner_id)` | `workflows (id, owner_id)` | cascade | `workflow_versions_same_owner` |
+| `draft_snapshots (workflow_id, owner_id)` | `workflows (id, owner_id)` | cascade | `draft_snapshots_same_owner` |
+| `trigger_deliveries (workflow_id, owner_id)` | `workflows (id, owner_id)` | cascade | `trigger_deliveries_same_owner` |
+| `runs (workflow_id, owner_id)` | `workflows (id, owner_id)` | refused | `runs_same_owner` |
+| `step_executions (run_id, owner_id)` | `runs (id, owner_id)` | cascade | `step_executions_same_owner`: the step has the owner of its run. |
+| `step_attempts (step_execution_id, owner_id)` | `step_executions (id, owner_id)` | cascade | `step_attempts_same_owner`: the attempt has the owner of its step. |
+| `jobs (step_execution_id, owner_id)` | `step_executions (id, owner_id)` | cascade | `jobs_same_owner`: the job has the owner of its step. |
 
 "Refused" is PostgreSQL's default (`NO ACTION`): the referenced row cannot be deleted while a row still points at it.
+
+The eight `…_same_owner` keys (migration 006) stand beside the single-column key to the same row and delete as that one does. None of them follows an update.
 
 What follows from the table:
 
 - A workflow that has a run cannot be deleted. The delete would cascade to its versions and snapshots, and `runs` refuses to lose any of the three. The API archives workflows (`workflows.archived_at`) and has no delete.
 - A run cannot be deleted while a trigger delivery names it. Deleting a run removes its steps, their attempts and their jobs, and clears `rerun_of_run_id` on its reruns.
 - A user who owns a workflow, a credential or another user cannot be deleted. Deleting a user removes that user's sessions.
+- A draft, a version, a snapshot, a run, a trigger delivery, a step, an attempt and a job have the owner of their workflow, whichever database role writes them: a row with another owner, or with none, is refused. The owner of such a row cannot be changed, and a workflow cannot be handed to another user while a row hangs off it. Nothing in TinyFlow changes an owner.
 
 ## Constraints
 
@@ -209,6 +230,9 @@ Unique keys over several columns, and checks. A diagram cannot show these.
 | `workflow_versions` | `UNIQUE (workflow_id, version)` | Version numbers are a sequence per workflow. Two publishes at once cannot both get the same number. |
 | `workflow_versions` | `uq_workflow_versions_id_workflow UNIQUE (id, workflow_id)` | Target of `runs_version_same_workflow`. |
 | `draft_snapshots` | `uq_draft_snapshots_id_workflow UNIQUE (id, workflow_id)` | Target of `runs_snapshot_same_workflow`. |
+| `workflows` | `uq_workflows_id_owner UNIQUE (id, owner_id)` | Target of the `…_same_owner` keys of drafts, versions, snapshots, runs and trigger deliveries. |
+| `runs` | `uq_runs_id_owner UNIQUE (id, owner_id)` | Target of `step_executions_same_owner`. |
+| `step_executions` | `uq_step_executions_id_owner UNIQUE (id, owner_id)` | Target of `step_attempts_same_owner` and `jobs_same_owner`. |
 | `runs` | `runs_version_xor_snapshot CHECK (num_nonnulls(workflow_version_id, draft_snapshot_id) = 1)` | A run executes a published version or a draft snapshot, never both and never neither. Which one is set tells a published run from a test run. |
 | `step_executions` | `uq_step_executions_run_node UNIQUE (run_id, node_id)` | One step per node per run. |
 | `step_attempts` | `uq_step_attempts_execution_attempt UNIQUE (step_execution_id, attempt_no)` | Attempt numbers are a sequence per step. |
@@ -227,6 +251,7 @@ Not enforced by the database: the values of the `status` columns (plain `varchar
 | `workflow_versions` | `idx_workflow_versions_workflow_id` | `workflow_id` |
 | `draft_snapshots` | `idx_draft_snapshots_workflow_id` | `workflow_id` |
 | `runs` | `idx_runs_workflow_created` | `workflow_id, created_at DESC, id DESC` |
+| `runs` | `idx_runs_owner_created` | `owner_id, created_at DESC, id DESC` |
 | `runs` | `idx_runs_workflow_version_id` | `workflow_version_id` |
 | `runs` | `idx_runs_draft_snapshot_id` | `draft_snapshot_id` |
 | `runs` | `idx_runs_status` | `status` |

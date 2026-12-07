@@ -100,12 +100,12 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 
 	/** A workflow whose draft (revision 1) is `graph(id)`. */
 	async function workflowWithDraft(owner = alice, name = "Invoices"): Promise<string> {
-		const { id } = await t.db.createWorkflow(owner, { name, definition: graph(UNKNOWN_ID) });
+		const { id } = await t.api.db.createWorkflow(owner, { name, definition: graph(UNKNOWN_ID) });
 		return id;
 	}
 
 	async function publish(workflowId: string, owner = alice): Promise<void> {
-		const result = await t.db.publishDraft<Problem>(owner, workflowId, { validate: noProblems });
+		const result = await t.api.db.publishDraft<Problem>(owner, workflowId, { validate: noProblems });
 		if (result.status !== "published") throw new Error(`Expected the draft to be published, got ${result.status}`);
 	}
 
@@ -117,10 +117,10 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 	}
 
 	const start = async (workflowId: string, params: { version?: number; payload?: unknown } = {}, owner = alice) =>
-		runOf(await t.db.startRun(owner, workflowId, { payload: { n: 1 }, findTrigger, ...params })).id;
+		runOf(await t.api.db.startRun(owner, workflowId, { payload: { n: 1 }, findTrigger, ...params })).id;
 	const testRun = async (workflowId: string, params: { payload?: unknown } = {}, owner = alice) =>
-		runOf(await t.db.createTestRun<Problem>(owner, workflowId, { payload: { n: 1 }, validate: noProblems, findTrigger, ...params })).id;
-	const rerun = async (runId: string, owner = alice) => runOf(await t.db.rerunRun(owner, runId, { version: "same", findTrigger })).id;
+		runOf(await t.api.db.createTestRun<Problem>(owner, workflowId, { payload: { n: 1 }, validate: noProblems, findTrigger, ...params })).id;
+	const rerun = async (runId: string, owner = alice) => runOf(await t.api.db.rerunRun(owner, runId, { version: "same", findTrigger })).id;
 
 	/** A queued run of version 1 of a new workflow. */
 	const newRun = async (owner = alice) => start(await publishedWorkflow(owner), {}, owner);
@@ -159,7 +159,7 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 	/** Claims the step's job and begins an attempt. */
 	async function begin(runId: string, node: string): Promise<Held> {
 		const lease = await claim(runId, node);
-		const attempt = await t.db.beginAttempt(lease);
+		const attempt = await t.worker.db.beginAttempt(lease);
 		if (!attempt) throw new Error(`Node ${node} of run ${runId} has nothing to execute`);
 		return { ...lease, attemptNo: attempt.attemptNo };
 	}
@@ -167,7 +167,7 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 	/** Executes a step with success. `next` are the nodes that follow, `skipped` the ones that can no longer run. */
 	async function succeed(runId: string, node: string, result: { output?: unknown; next?: string[]; skipped?: string[] } = {}): Promise<void> {
 		const held = await begin(runId, node);
-		await t.db.completeStep({
+		await t.worker.db.completeStep({
 			...held,
 			output: "output" in result ? result.output : { from: node },
 			next: (result.next ?? []).map((next) => ({ nodeId: next, input: { to: next } })),
@@ -178,7 +178,7 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 	/** Executes a step with a failure: one that is retried at once, or without `retry` one that ends the run. */
 	async function fail(runId: string, node: string, failure: { code?: string; error?: string; retry?: boolean } = {}): Promise<void> {
 		const held = await begin(runId, node);
-		await t.db.failStep({
+		await t.worker.db.failStep({
 			...held,
 			error: failure.error ?? "It did not work",
 			errorCode: failure.code ?? "NODE_FAILED",
@@ -194,7 +194,7 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 	}
 
 	describe("listRuns", () => {
-		const list = (params: Partial<ListRunsParams> = {}, owner = alice) => t.db.listRuns(owner, { limit: 50, ...params });
+		const list = (params: Partial<ListRunsParams> = {}, owner = alice) => t.api.db.listRuns(owner, { limit: 50, ...params });
 		const idsOf = async (params: Partial<ListRunsParams> = {}, owner = alice) => (await list(params, owner)).runs.map((run) => run.id);
 
 		/** Moves a run in time. */
@@ -288,7 +288,7 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 			const workflowId = await publishedWorkflow();
 			await start(workflowId);
 
-			await t.db.updateWorkflow(alice, workflowId, { name: "Receipts" });
+			await t.api.db.updateWorkflow(alice, workflowId, { name: "Receipts" });
 
 			expect((await list()).runs[0].workflowName).toBe("Receipts");
 		});
@@ -305,7 +305,7 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 			const workflowId = await publishedWorkflow();
 			const runId = await start(workflowId);
 
-			await t.db.updateWorkflow(alice, workflowId, { archived: true });
+			await t.api.db.updateWorkflow(alice, workflowId, { archived: true });
 
 			expect(await idsOf()).toEqual([runId]);
 			expect(await idsOf({ workflowId })).toEqual([runId]);
@@ -554,17 +554,17 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 		it("returns null for a run that does not exist and for one of someone else's workflow", async () => {
 			const runId = await newRun(alice);
 
-			expect(await t.db.getRun(alice, UNKNOWN_ID)).toBeNull();
-			expect(await t.db.getRun(bob, runId)).toBeNull();
+			expect(await t.api.db.getRun(alice, UNKNOWN_ID)).toBeNull();
+			expect(await t.api.db.getRun(bob, runId)).toBeNull();
 		});
 
 		it("describes a queued run as the list does, with its payload, no outputs, and no failed step", async () => {
 			const workflowId = await publishedWorkflow();
 			const runId = await start(workflowId, { payload: { order: 7 } });
 
-			const run = await t.db.getRun(alice, runId);
+			const run = await t.api.db.getRun(alice, runId);
 
-			const [listed] = (await t.db.listRuns(alice, { limit: 50 })).runs;
+			const [listed] = (await t.api.db.listRuns(alice, { limit: 50 })).runs;
 			expect(run).toEqual({ ...listed, payload: { order: 7 }, outputs: [], failedStep: null });
 			expect(run).toMatchObject({ id: runId, workflowId, workflowName: "Invoices", version: 1, mode: "published", status: "queued" });
 		});
@@ -575,8 +575,8 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 			await finish(original, "failed");
 			const again = await rerun(original);
 
-			expect(await t.db.getRun(alice, original)).toMatchObject({ version: null, mode: "test", status: "failed", rerunOfRunId: null, payload: [1, 2] });
-			expect(await t.db.getRun(alice, again)).toMatchObject({ version: null, mode: "test", status: "queued", rerunOfRunId: original, payload: [1, 2] });
+			expect(await t.api.db.getRun(alice, original)).toMatchObject({ version: null, mode: "test", status: "failed", rerunOfRunId: null, payload: [1, 2] });
+			expect(await t.api.db.getRun(alice, again)).toMatchObject({ version: null, mode: "test", status: "queued", rerunOfRunId: original, payload: [1, 2] });
 		});
 
 		it.each([
@@ -588,7 +588,7 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 		])("returns a payload that is %s as it was sent", async (_label, payload) => {
 			const runId = await start(await publishedWorkflow(), { payload });
 
-			expect((await t.db.getRun(alice, runId))?.payload).toEqual(payload);
+			expect((await t.api.db.getRun(alice, runId))?.payload).toEqual(payload);
 		});
 
 		it("returns null as the payload of a run that has none", async () => {
@@ -596,8 +596,8 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 			const none = await start(workflowId, { payload: undefined });
 			const jsonNull = await start(workflowId, { payload: null });
 
-			expect((await t.db.getRun(alice, none))?.payload).toBeNull();
-			expect((await t.db.getRun(alice, jsonNull))?.payload).toBeNull();
+			expect((await t.api.db.getRun(alice, none))?.payload).toBeNull();
+			expect((await t.api.db.getRun(alice, jsonNull))?.payload).toBeNull();
 		});
 
 		describe("outputs", () => {
@@ -605,7 +605,7 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 				const runId = await runAfterTrigger([NODE.done]);
 				await succeed(runId, NODE.done, { output: { total: 3 } });
 
-				const run = await t.db.getRun(alice, runId);
+				const run = await t.api.db.getRun(alice, runId);
 
 				expect(run?.status).toBe("succeeded");
 				expect(run?.outputs).toEqual([{ nodeId: NODE.done, nodeName: "done", output: { total: 3 } }]);
@@ -617,7 +617,7 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 				await succeed(runId, NODE.done, { output: "late" });
 				await succeed(runId, NODE.other, { output: ["early"] });
 
-				expect((await t.db.getRun(alice, runId))?.outputs).toEqual([
+				expect((await t.api.db.getRun(alice, runId))?.outputs).toEqual([
 					{ nodeId: NODE.other, nodeName: null, output: ["early"] },
 					{ nodeId: NODE.done, nodeName: "done", output: "late" },
 				]);
@@ -627,7 +627,7 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 				const runId = await runAfterTrigger([NODE.yes]);
 				await succeed(runId, NODE.yes, { output: { logged: true } });
 
-				const run = await t.db.getRun(alice, runId);
+				const run = await t.api.db.getRun(alice, runId);
 
 				expect(run?.status).toBe("succeeded");
 				expect(run?.outputs).toEqual([]);
@@ -637,7 +637,7 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 				const runId = await runAfterTrigger([NODE.done, NODE.other]);
 				await succeed(runId, NODE.done, { output: 1 });
 
-				const run = await t.db.getRun(alice, runId);
+				const run = await t.api.db.getRun(alice, runId);
 
 				expect(run?.status).toBe("running");
 				expect(run?.outputs).toEqual([{ nodeId: NODE.done, nodeName: "done", output: 1 }]);
@@ -648,7 +648,7 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 				await succeed(runId, NODE.done, { output: { kept: true } });
 				await fail(runId, NODE.other);
 
-				const run = await t.db.getRun(alice, runId);
+				const run = await t.api.db.getRun(alice, runId);
 
 				expect(run?.status).toBe("failed");
 				expect(run?.outputs).toEqual([{ nodeId: NODE.done, nodeName: "done", output: { kept: true } }]);
@@ -659,7 +659,7 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 				await succeed(runId, NODE.done, { output: null });
 				await succeed(runId, NODE.other, { output: undefined });
 
-				expect((await t.db.getRun(alice, runId))?.outputs.map((entry) => entry.output)).toEqual([null, null]);
+				expect((await t.api.db.getRun(alice, runId))?.outputs.map((entry) => entry.output)).toEqual([null, null]);
 			});
 
 			it("takes names from what the run executed, not from the draft or a later version", async () => {
@@ -669,7 +669,7 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 				// The End node "done" is renamed after both runs were started.
 				const renamed = graph(workflowId);
 				renamed.nodes[4].name = "finished";
-				await t.db.saveDraft(alice, workflowId, { definition: renamed, revision: 1 });
+				await t.api.db.saveDraft(alice, workflowId, { definition: renamed, revision: 1 });
 				await publish(workflowId);
 				const later = await start(workflowId);
 
@@ -678,20 +678,20 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 					await succeed(runId, NODE.done);
 				}
 
-				expect((await t.db.getRun(alice, real))?.outputs[0].nodeName).toBe("done");
-				expect((await t.db.getRun(alice, test))?.outputs[0].nodeName).toBe("done");
-				expect((await t.db.getRun(alice, later))?.outputs[0].nodeName).toBe("finished");
+				expect((await t.api.db.getRun(alice, real))?.outputs[0].nodeName).toBe("done");
+				expect((await t.api.db.getRun(alice, test))?.outputs[0].nodeName).toBe("done");
+				expect((await t.api.db.getRun(alice, later))?.outputs[0].nodeName).toBe("finished");
 			});
 		});
 
 		describe("failedStep", () => {
-			const failedStepOf = async (runId: string) => (await t.db.getRun(alice, runId))?.failedStep;
+			const failedStepOf = async (runId: string) => (await t.api.db.getRun(alice, runId))?.failedStep;
 
 			it("is the step that failed, with its node and the error of its last attempt", async () => {
 				const runId = await runAfterTrigger([NODE.check]);
 				await fail(runId, NODE.check, { code: "EXPR_TYPE_MISMATCH", error: "Condition must evaluate to a boolean but got string" });
 
-				const run = await t.db.getRun(alice, runId);
+				const run = await t.api.db.getRun(alice, runId);
 
 				expect(run?.status).toBe("failed");
 				expect(run?.failedStep).toEqual({
@@ -756,7 +756,7 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 				await fail(runId, NODE.no, { code: "BROKEN", error: "for good" });
 				const before = await failedStepOf(runId);
 
-				await t.db.failStep({ ...inFlight, error: "too late", errorCode: "LATE", retryAt: new Date() });
+				await t.worker.db.failStep({ ...inFlight, error: "too late", errorCode: "LATE", retryAt: new Date() });
 
 				expect((await stepRow(runId, NODE.yes)).status).toBe("failed_terminal");
 				expect(before).toMatchObject({ nodeId: NODE.no, errorCode: "BROKEN" });
@@ -767,7 +767,7 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 				const runId = await runAfterTrigger([NODE.yes]);
 				await fail(runId, NODE.yes, { retry: true });
 
-				const run = await t.db.getRun(alice, runId);
+				const run = await t.api.db.getRun(alice, runId);
 
 				expect(run?.status).toBe("running");
 				expect(run?.failedStep).toBeNull();
@@ -799,7 +799,7 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 				/** Records an attempt of a step as it is given. */
 				const attemptOf = async (runId: string, node: string, status: string, finishedAt: string, code: string) =>
 					t.pool.query(
-						"INSERT INTO step_attempts (step_execution_id, attempt_no, status, error, error_code, started_at, finished_at) VALUES ($1, 1, $2, $3, $4, $5::timestamptz, $5::timestamptz)",
+						"INSERT INTO step_attempts (step_execution_id, owner_id, attempt_no, status, error, error_code, started_at, finished_at) VALUES ($1, (SELECT owner_id FROM step_executions WHERE id = $1), 1, $2, $3, $4, $5::timestamptz, $5::timestamptz)",
 						[await stepId(runId, node), status, `error of ${code}`, code, finishedAt],
 					);
 
@@ -864,7 +864,7 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 				await fail(runId, NODE.check, { code: "WORKFLOW_INVALID", error: "The stored definition is not valid" });
 				await storeAsDefinition(runId, stored);
 
-				const run = await t.db.getRun(alice, runId);
+				const run = await t.api.db.getRun(alice, runId);
 
 				expect(run).toMatchObject({ id: runId, status: "failed", version: 1 });
 				// Which steps are End steps is not known without the definition.
@@ -892,7 +892,7 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 					],
 				});
 
-				const run = await t.db.getRun(alice, runId);
+				const run = await t.api.db.getRun(alice, runId);
 
 				expect(run?.outputs).toEqual([{ nodeId: NODE.done, nodeName: null, output: 1 }]);
 				expect(run?.failedStep).toMatchObject({ nodeId: NODE.check, nodeName: null, nodeKind: "somethingNew" });
@@ -902,17 +902,17 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 				const runId = await testRun(await workflowWithDraft());
 				await storeAsDefinition(runId, { nodes: "none" });
 
-				expect(await t.db.getRun(alice, runId)).toMatchObject({ id: runId, mode: "test", outputs: [], failedStep: null });
+				expect(await t.api.db.getRun(alice, runId)).toMatchObject({ id: runId, mode: "test", outputs: [], failedStep: null });
 			});
 		});
 	});
 
 	describe("listSteps", () => {
-		const nodesOf = async (runId: string) => ((await t.db.listSteps(alice, runId)) ?? []).map((step) => step.nodeId);
+		const nodesOf = async (runId: string) => ((await t.api.db.listSteps(alice, runId)) ?? []).map((step) => step.nodeId);
 
 		/** The steps of the run by node id. */
 		async function stepsByNode(runId: string) {
-			const steps = await t.db.listSteps(alice, runId);
+			const steps = await t.api.db.listSteps(alice, runId);
 			if (!steps) throw new Error(`Run ${runId} was not found`);
 			return Object.fromEntries(steps.map((step) => [step.nodeId, step]));
 		}
@@ -920,14 +920,14 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 		it("returns null for a run that does not exist and for one of someone else's workflow", async () => {
 			const runId = await newRun(alice);
 
-			expect(await t.db.listSteps(alice, UNKNOWN_ID)).toBeNull();
-			expect(await t.db.listSteps(bob, runId)).toBeNull();
+			expect(await t.api.db.listSteps(alice, UNKNOWN_ID)).toBeNull();
+			expect(await t.api.db.listSteps(bob, runId)).toBeNull();
 		});
 
 		it("has the trigger step of a queued run: pending, never started, no attempts", async () => {
 			const runId = await newRun();
 
-			const steps = await t.db.listSteps(alice, runId);
+			const steps = await t.api.db.listSteps(alice, runId);
 
 			const row = await stepRow(runId, NODE.trigger);
 			expect(steps).toEqual([
@@ -953,7 +953,7 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 			const runId = await newRun();
 			await t.pool.query("DELETE FROM step_executions WHERE run_id = $1", [runId]);
 
-			expect(await t.db.listSteps(alice, runId)).toEqual([]);
+			expect(await t.api.db.listSteps(alice, runId)).toEqual([]);
 		});
 
 		it("lists the steps in the order they were created", async () => {
@@ -1068,7 +1068,7 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 			const real = await start(workflowId);
 			const test = await testRun(workflowId);
 
-			await t.db.saveDraft(alice, workflowId, { definition: graph(workflowId, 0, "begin"), revision: 1 });
+			await t.api.db.saveDraft(alice, workflowId, { definition: graph(workflowId, 0, "begin"), revision: 1 });
 			await publish(workflowId);
 			const later = await start(workflowId);
 			const laterTest = await testRun(workflowId);
@@ -1098,7 +1098,7 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 				const runId = await runAfterTrigger([NODE.check]);
 				await storeAsDefinition(runId, stored);
 
-				const steps = await t.db.listSteps(alice, runId);
+				const steps = await t.api.db.listSteps(alice, runId);
 
 				expect(steps?.map((step) => [step.nodeId, step.nodeName, step.nodeKind, step.status])).toEqual([
 					[NODE.trigger, null, null, "succeeded"],
@@ -1115,7 +1115,7 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 					],
 				});
 
-				const steps = await t.db.listSteps(alice, runId);
+				const steps = await t.api.db.listSteps(alice, runId);
 
 				expect(steps?.map((step) => [step.nodeId, step.nodeName, step.nodeKind])).toEqual([[NODE.trigger, "first", "manualTrigger"]]);
 			});
@@ -1140,9 +1140,9 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 			const runId = await runAfterTrigger([NODE.check]);
 			await fail(runId, NODE.check, { retry: true });
 			await succeed(runId, NODE.check, { output: { branch: "yes" }, next: [NODE.yes] });
-			const listed = (await t.db.listSteps(alice, runId))!;
+			const listed = (await t.api.db.listSteps(alice, runId))!;
 
-			const step = await t.db.getStep(alice, runId, await stepId(runId, NODE.check));
+			const step = await t.api.db.getStep(alice, runId, await stepId(runId, NODE.check));
 
 			expect(step).toEqual({ ...listed[1], input: { to: NODE.check }, output: { branch: "yes" } });
 			expect(step?.attempts.map((attempt) => [attempt.attemptNo, attempt.status])).toEqual([
@@ -1154,7 +1154,7 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 		it("returns the payload as the input of the trigger step", async () => {
 			const runId = await start(await publishedWorkflow(), { payload: { order: 7 } });
 
-			const step = await t.db.getStep(alice, runId, await stepId(runId, NODE.trigger));
+			const step = await t.api.db.getStep(alice, runId, await stepId(runId, NODE.trigger));
 
 			expect(step).toMatchObject({ nodeId: NODE.trigger, nodeName: "start", status: "pending", input: { order: 7 }, output: null, attempts: [] });
 		});
@@ -1163,8 +1163,8 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 			const runId = await start(await publishedWorkflow(), { payload: undefined });
 			await succeed(runId, NODE.trigger, { next: [NODE.check], skipped: [NODE.no] });
 
-			const skipped = await t.db.getStep(alice, runId, await stepId(runId, NODE.no));
-			const trigger = await t.db.getStep(alice, runId, await stepId(runId, NODE.trigger));
+			const skipped = await t.api.db.getStep(alice, runId, await stepId(runId, NODE.no));
+			const trigger = await t.api.db.getStep(alice, runId, await stepId(runId, NODE.trigger));
 
 			expect(skipped).toMatchObject({ status: "skipped", input: null, output: null });
 			expect(trigger).toMatchObject({ status: "succeeded", input: null, output: { from: NODE.trigger } });
@@ -1173,7 +1173,7 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 		it("returns null for a step that does not exist", async () => {
 			const runId = await newRun();
 
-			expect(await t.db.getStep(alice, runId, UNKNOWN_ID)).toBeNull();
+			expect(await t.api.db.getStep(alice, runId, UNKNOWN_ID)).toBeNull();
 		});
 
 		it("returns null for a step of another run, also of the same workflow", async () => {
@@ -1181,25 +1181,25 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 			const one = await start(workflowId);
 			const two = await start(workflowId);
 
-			expect(await t.db.getStep(alice, one, await stepId(two, NODE.trigger))).toBeNull();
-			expect(await t.db.getStep(alice, two, await stepId(two, NODE.trigger))).not.toBeNull();
+			expect(await t.api.db.getStep(alice, one, await stepId(two, NODE.trigger))).toBeNull();
+			expect(await t.api.db.getStep(alice, two, await stepId(two, NODE.trigger))).not.toBeNull();
 		});
 
 		it("returns null for a run that does not exist and for one of someone else's workflow", async () => {
 			const runId = await newRun(alice);
 			const step = await stepId(runId, NODE.trigger);
 
-			expect(await t.db.getStep(alice, UNKNOWN_ID, step)).toBeNull();
-			expect(await t.db.getStep(bob, runId, step)).toBeNull();
+			expect(await t.api.db.getStep(alice, UNKNOWN_ID, step)).toBeNull();
+			expect(await t.api.db.getStep(bob, runId, step)).toBeNull();
 			// Not through a run of their own either.
-			expect(await t.db.getStep(bob, await newRun(bob), step)).toBeNull();
+			expect(await t.api.db.getStep(bob, await newRun(bob), step)).toBeNull();
 		});
 
 		it("answers for a step whose run has a definition that cannot be read", async () => {
 			const runId = await newRun();
 			await storeAsDefinition(runId, "text");
 
-			expect(await t.db.getStep(alice, runId, await stepId(runId, NODE.trigger))).toMatchObject({ nodeId: NODE.trigger, nodeName: null, nodeKind: null });
+			expect(await t.api.db.getStep(alice, runId, await stepId(runId, NODE.trigger))).toMatchObject({ nodeId: NODE.trigger, nodeName: null, nodeKind: null });
 		});
 	});
 });

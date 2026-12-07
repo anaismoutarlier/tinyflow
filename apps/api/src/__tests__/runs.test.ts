@@ -880,7 +880,7 @@ describe.skipIf(!url)("run inspection routes", { timeout: 30_000 }, () => {
 
 		it("returns all the steps of a run at once, however many there are", async () => {
 			const runId = await newRun(alice);
-			await t.pool.query("INSERT INTO step_executions (run_id, node_id, status) SELECT $1, 'extra-' || n, 'skipped' FROM generate_series(1, 300) AS n", [runId]);
+			await t.pool.query("INSERT INTO step_executions (run_id, owner_id, node_id, status) SELECT r.id, r.owner_id, 'extra-' || n, 'skipped' FROM runs r, generate_series(1, 300) AS n WHERE r.id = $1", [runId]);
 
 			const res = await getSteps(alice, runId);
 
