@@ -94,6 +94,45 @@ describe.skipIf(!url)("login on a real database, as the API's role", () => {
 			expect((await login(app, A, PASSWORD, "ghost")).status).toBe(401);
 			expect(await sessions()).toBe(0);
 		});
+
+		it("is found by its token and by nothing else", async () => {
+			const store = new SessionStore(t.api.pool);
+			const { token } = await store.create(adminId);
+			const stored = (await t.pool.query<{ id: string; token_hash: string }>("SELECT id, token_hash FROM sessions")).rows[0];
+
+			expect(stored.token_hash).not.toBe(token);
+			expect(await store.validate(token)).toBe(adminId);
+
+			// Not by what the database holds of it, not by a part of it, not by its user.
+			for (const guess of [stored.token_hash, stored.id, token.slice(0, 63), `${token}0`, token.toUpperCase(), adminId, "admin", "%", ""]) {
+				expect(await store.validate(guess), guess).toBeNull();
+			}
+		});
+
+		it("is not found once it has expired, and is left for the cleanup", async () => {
+			const app = makeApp();
+			const cookie = (await login(app, A, PASSWORD)).headers["set-cookie"][0];
+			expect((await request(app).get("/auth/me").set("Cookie", cookie)).status).toBe(200);
+
+			await t.pool.query("UPDATE sessions SET expires_at = now() - interval '1 second'");
+
+			expect((await request(app).get("/auth/me").set("Cookie", cookie)).status).toBe(401);
+			expect((await request(app).get("/api/workflows").set("Cookie", cookie)).status).toBe(401);
+			expect(await sessions()).toBe(1);
+		});
+
+		it("is ended alone: the other sessions of the user stay", async () => {
+			const store = new SessionStore(t.api.pool);
+			const first = await store.create(adminId);
+			const second = await store.create(adminId);
+
+			await store.destroy(first.token);
+			await store.destroy("a-token-nobody-has");
+
+			expect(await store.validate(first.token)).toBeNull();
+			expect(await store.validate(second.token)).toBe(adminId);
+			expect(await sessions()).toBe(1);
+		});
 	});
 
 	describe("the limit on failed logins", () => {
@@ -228,17 +267,39 @@ describe.skipIf(!url)("login on a real database, as the API's role", () => {
 			expect(await failures()).toBe(0);
 		});
 
-		it("do not let the worker's role create or read a session", async () => {
+		it("do not let the worker's role create, read, end, or clean up a session", async () => {
 			const store = new SessionStore(t.worker.pool);
+			const { token } = await new SessionStore(t.api.pool).create(adminId);
 
 			await expect(store.create(adminId)).rejects.toMatchObject({ code: "42501" });
-			await expect(store.validate("any-token")).rejects.toMatchObject({ code: "42501" });
+			await expect(store.validate(token)).rejects.toMatchObject({ code: "42501" });
+			await expect(store.destroy(token)).rejects.toMatchObject({ code: "42501" });
+			await expect(store.deleteExpired()).rejects.toMatchObject({ code: "42501" });
+			expect(await sessions()).toBe(1);
 		});
 
-		it("let the API's role remove sessions that have expired", async () => {
-			await t.pool.query("INSERT INTO sessions (owner_id, user_id, token_hash, expires_at) VALUES ($1, $1, 'expired', now() - interval '1 hour')", [adminId]);
+		it("let the API's role remove the sessions that have expired, and only those", async () => {
+			const store = new SessionStore(t.api.pool);
+			const live = await store.create(adminId);
+			await t.pool.query(
+				"INSERT INTO sessions (owner_id, user_id, token_hash, expires_at) VALUES ($1, $1, 'expired', now() - interval '1 second'), ($1, $1, 'expired-long-ago', now() - interval '30 days')",
+				[adminId],
+			);
 
-			expect(await new SessionStore(t.api.pool).deleteExpired()).toBe(1);
+			expect(await store.deleteExpired()).toBe(2);
+
+			expect(await sessions()).toBe(1);
+			expect(await store.validate(live.token)).toBe(adminId);
+			expect(await store.deleteExpired()).toBe(0);
+		});
+
+		// Migration 007: the login and the session store work through functions,
+		// and the role they run as can no longer read either table.
+		it("do not let the API's role read users or sessions with a statement of its own", async () => {
+			await new SessionStore(t.api.pool).create(adminId);
+
+			await expect(t.api.pool.query("SELECT password_hash FROM users")).rejects.toMatchObject({ code: "42501" });
+			await expect(t.api.pool.query("SELECT token_hash FROM sessions")).rejects.toMatchObject({ code: "42501" });
 		});
 	});
 });

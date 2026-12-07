@@ -12,13 +12,25 @@ interface FakeUser {
   password_hash: string;
 }
 
+/**
+ * A database that knows the one thing the login asks of it: the function
+ * login_lookup of migration 007. The API's role has no privilege on the table
+ * of users, so a statement that names the table is refused as PostgreSQL would.
+ */
 function createFakeDb(users: FakeUser[]) {
   const lookups: unknown[] = [];
   const db = {
     async query(text: string, params?: unknown[]) {
-      if (text.includes('FROM users')) {
+      if (/\busers\b/.test(text)) {
+        throw Object.assign(new Error('permission denied for table users'), { code: '42501' });
+      }
+      if (text.includes('login_lookup($1)')) {
         lookups.push(params?.[0]);
-        return { rows: users.filter((u) => u.username === params?.[0]) };
+        return {
+          rows: users
+            .filter((u) => u.username === params?.[0])
+            .map(({ id, password_hash }) => ({ id, password_hash }))
+        };
       }
       return { rows: [] };
     }

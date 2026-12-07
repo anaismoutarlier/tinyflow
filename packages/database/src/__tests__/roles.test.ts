@@ -136,11 +136,11 @@ describe.skipIf(!url)("database roles", () => {
 			login_failures: { api: ["DELETE", "INSERT", "SELECT"], worker: [] },
 			runs: { api: ["INSERT", "SELECT", "UPDATE"], worker: ["SELECT", "UPDATE"] },
 			schema_migrations: { api: [], worker: [] },
-			sessions: { api: ["DELETE", "INSERT", "SELECT", "UPDATE"], worker: [] },
+			sessions: { api: [], worker: [] },
 			step_attempts: { api: ["SELECT", "UPDATE"], worker: ["INSERT", "SELECT", "UPDATE"] },
 			step_executions: { api: ["INSERT", "SELECT", "UPDATE"], worker: ["INSERT", "SELECT", "UPDATE"] },
 			trigger_deliveries: { api: ["INSERT", "SELECT", "UPDATE"], worker: [] },
-			users: { api: ["SELECT"], worker: [] },
+			users: { api: [], worker: [] },
 			workflow_drafts: { api: ["INSERT", "SELECT", "UPDATE"], worker: [] },
 			workflow_versions: { api: ["INSERT", "SELECT"], worker: ["SELECT"] },
 			workflows: { api: ["INSERT", "SELECT", "UPDATE"], worker: [] },
@@ -181,20 +181,49 @@ describe.skipIf(!url)("database roles", () => {
 			expect(beyondTheTable).toEqual([]);
 		});
 
-		it("lets the API's role read users and keeps the worker's role out of users, sessions, and login failures", async () => {
+		it("keeps both roles out of users and sessions: no statement of theirs reads, adds, changes, or removes a row", async () => {
 			await seedUser(t.pool);
-			expect((await t.api.pool.query("SELECT id FROM users")).rows.length).toBeGreaterThan(0);
 
-			await refused(t.worker.pool, "SELECT * FROM users");
-			await refused(t.worker.pool, "SELECT * FROM sessions");
+			for (const { pool } of roles()) {
+				await refused(pool, "SELECT * FROM users");
+				await refused(pool, "INSERT INTO users (username, password_hash) VALUES ('intruder', 'x')");
+				await refused(pool, "UPDATE users SET password_hash = 'x'");
+				await refused(pool, "DELETE FROM users");
+
+				await refused(pool, "SELECT * FROM sessions");
+				await refused(pool, "INSERT INTO sessions (owner_id, user_id, token_hash, expires_at) SELECT id, id, 'intruder', now() + interval '1 day' FROM users");
+				await refused(pool, "UPDATE sessions SET expires_at = now() + interval '1 day'");
+				await refused(pool, "DELETE FROM sessions");
+			}
+		});
+
+		it("keeps the worker's role out of login failures and workflows", async () => {
 			await refused(t.worker.pool, "SELECT * FROM login_failures");
 			await refused(t.worker.pool, "SELECT * FROM workflows");
 		});
 
-		it("lets the API's role read users only: no user can be added, changed, or removed over it", async () => {
-			await refused(t.api.pool, "INSERT INTO users (username, password_hash) VALUES ('intruder', 'x')");
-			await refused(t.api.pool, "UPDATE users SET password_hash = 'x'");
-			await refused(t.api.pool, "DELETE FROM users");
+		// Migration 007: the API reaches users and sessions through five functions,
+		// one row at a time, and only when it knows the username or the token.
+		it("lets the API's role look up a login and create, check, and end a session through the functions", async () => {
+			const userId = await seedUser(t.pool);
+			const { username } = (await t.pool.query("SELECT username FROM users WHERE id = $1", [userId])).rows[0];
+
+			expect((await t.api.pool.query("SELECT id FROM login_lookup($1)", [username])).rows).toEqual([{ id: userId }]);
+			await t.api.pool.query("SELECT session_create($1, 'token-hash-of-roles-test', now() + interval '1 hour')", [userId]);
+			expect((await t.api.pool.query("SELECT session_validate('token-hash-of-roles-test') AS user_id")).rows).toEqual([{ user_id: userId }]);
+			await t.api.pool.query("SELECT session_destroy('token-hash-of-roles-test')");
+			expect((await t.api.pool.query("SELECT session_validate('token-hash-of-roles-test') AS user_id")).rows).toEqual([{ user_id: null }]);
+			expect((await t.api.pool.query("SELECT sessions_delete_expired() AS deleted")).rows).toEqual([{ deleted: 0 }]);
+		});
+
+		it.each([
+			"SELECT * FROM login_lookup('admin')",
+			"SELECT session_create(gen_random_uuid(), 'intruder', now() + interval '1 day')",
+			"SELECT session_validate('intruder')",
+			"SELECT session_destroy('intruder')",
+			"SELECT sessions_delete_expired()",
+		])("refuses the worker's role the function: %s", async (sql) => {
+			await refused(t.worker.pool, sql);
 		});
 
 		it("keeps both roles out of credentials and of the migration record", async () => {
@@ -242,8 +271,16 @@ describe.skipIf(!url)("database roles", () => {
 
 		it("cannot be given away by a role: a grant of its own rights to the other role does nothing", async () => {
 			// PostgreSQL answers this with a warning, not an error.
-			await t.api.pool.query(`GRANT SELECT ON users TO ${WORKER_ROLE}`);
-			await refused(t.worker.pool, "SELECT * FROM users");
+			await t.api.pool.query(`GRANT SELECT ON workflows TO ${WORKER_ROLE}`);
+			await refused(t.worker.pool, "SELECT * FROM workflows");
+
+			await t.api.pool.query(`GRANT EXECUTE ON FUNCTION login_lookup(text) TO ${WORKER_ROLE}`);
+			await refused(t.worker.pool, "SELECT * FROM login_lookup('admin')");
+		});
+
+		it("cannot be widened by a role: a grant on a table it has no right on is refused", async () => {
+			await refused(t.api.pool, `GRANT SELECT ON users TO ${WORKER_ROLE}`);
+			await refused(t.api.pool, `GRANT SELECT ON sessions TO ${API_ROLE}`);
 		});
 	});
 
@@ -252,9 +289,16 @@ describe.skipIf(!url)("database roles", () => {
 			const second = await createTestDatabase(url as string);
 			try {
 				expect(second.schema).not.toBe(t.schema);
-				await seedUser(second.pool);
-				expect((await second.api.pool.query("SELECT count(*)::int AS n FROM users")).rows[0].n).toBe(1);
+				const userId = await seedUser(second.pool);
+				const { username } = (await second.pool.query("SELECT username FROM users WHERE id = $1", [userId])).rows[0];
+
+				// The functions of a database read the users of that database.
+				expect((await second.api.pool.query("SELECT id FROM login_lookup($1)", [username])).rows).toEqual([{ id: userId }]);
+				expect((await t.api.pool.query("SELECT id FROM login_lookup($1)", [username])).rows).toEqual([]);
+
+				await refused(second.api.pool, "SELECT * FROM users");
 				await refused(second.worker.pool, "SELECT * FROM users");
+				await refused(second.worker.pool, "SELECT * FROM login_lookup('admin')");
 				expect((await second.worker.pool.query("SELECT count(*)::int AS n FROM jobs")).rows[0].n).toBe(0);
 			} finally {
 				await second.destroy();

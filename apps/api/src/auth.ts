@@ -85,8 +85,10 @@ export function createAuthRouter(
         return;
       }
 
+      // The API's role cannot read the table of users. It asks the function
+      // of migration 007, which answers for the one name it is given.
       const result = await db.query<{ id: string; password_hash: string }>(
-        'SELECT id, password_hash FROM users WHERE username = $1',
+        'SELECT id, password_hash FROM login_lookup($1)',
         [username]
       );
       const user = result.rows[0];

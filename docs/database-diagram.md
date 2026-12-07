@@ -5,9 +5,9 @@ title: TinyFlow — Database Tables and Relations
 
 # TinyFlow Database Diagram
 
-Every table of the PostgreSQL database and every foreign key between them, as the database stands after migrations `001_initial.sql` to `006_owner_columns.sql` (`packages/database/migrations/`).
+Every table of the PostgreSQL database, every foreign key between them, and every function, as the database stands after migrations `001_initial.sql` to `007_login_functions.sql` (`packages/database/migrations/`).
 
-> **Keep this file current.** Any change to the database (a new migration, a table, a column, a foreign key, a unique key, a check, an index) updates this diagram and the tables below it in the same piece of work. The line above names the last migration the file reflects.
+> **Keep this file current.** Any change to the database (a new migration, a table, a column, a foreign key, a unique key, a check, an index, a function) updates this diagram and the tables below it in the same piece of work. The line above names the last migration the file reflects.
 
 The meaning of the tables is described in [system-design.md](system-design.md) §7 (data model), §8 (claims, leases, fencing), §11.6 (what the HTTP API added) and §12.1 (the failed-login table, and which database role may do what on each table).
 
@@ -177,6 +177,8 @@ erDiagram
 
 Migration 005 also creates the database roles `tinyflow_api` and `tinyflow_worker` and grants each its privileges table by table. Roles and grants are not drawn here; the table of privileges is in [system-design.md §12.1](system-design.md#121-database-access). A migration that adds a table must grant on it.
 
+Migration 007 takes the API's privileges on `users` and `sessions` away again: one on `users`, four on `sessions`, so the 46 privileges of the two roles are 41. No service role has a privilege on either table since. The API reaches them through the five [functions](#functions) at the end of this file. The table in §12.1 still shows the two lines as migration 005 wrote them; it is brought up to date with the last step of Phase 3 ([PHASE_3_PLAN.md](PHASE_3_PLAN.md), step 6).
+
 Since migration 006 every table that holds a user's data has an `owner_id`. On `workflows`, `sessions` and `credentials` it points at `users`. On the eight tables below `workflows` it is the second column of a key to the row above (`…_same_owner` under [Foreign keys](#foreign-keys)), so a row always has the owner of its workflow. These keys follow the lines that are drawn and have no line of their own. A migration that adds a table with a user's data gives it an `owner_id` and such a key. Why each row names its owner is in [PHASE_3_PLAN.md](PHASE_3_PLAN.md) (decision R1).
 
 ## Foreign keys
@@ -265,3 +267,25 @@ Not enforced by the database: the values of the `status` columns (plain `varchar
 | `sessions` | `idx_sessions_user_id` | `user_id` |
 | `sessions` | `idx_sessions_expires_at` | `expires_at` |
 | `login_failures` | `idx_login_failures_address_failed_at` | `address, failed_at` |
+
+## Functions
+
+The functions of migration 007, the only ones in the schema. The API checks a login and a session before it knows which user it works for; it does both through these functions and has no privilege on `users` or `sessions` itself. A function reaches one row, for the username or the token hash it is given; `sessions_delete_expired` is the exception.
+
+| Function | Returns | What it does |
+| --- | --- | --- |
+| `login_lookup(username text)` | `id uuid, password_hash text`: one row, or none | The user with exactly that name. Called by the login (`apps/api/src/auth.ts`). |
+| `session_create(user_id uuid, token_hash text, expires_at timestamptz)` | nothing | Inserts a session of the user, with the user as its owner. Refused for a user that does not exist and for a hash that is in use. |
+| `session_validate(token_hash text)` | `uuid`: the user, or `NULL` | Finds the session with that hash if it has not expired (`expires_at > now()`) and sets its `last_seen_at`. An expired session is left as it is. |
+| `session_destroy(token_hash text)` | nothing | Deletes the session with that hash, if there is one. |
+| `sessions_delete_expired()` | `integer`: how many | Deletes the expired sessions of every user. Nothing calls it yet outside the tests. |
+
+The last four are what `SessionStore` (`packages/auth/src/session-store.ts`) calls, one function per method.
+
+All five have the same three properties, and a migration that adds a function gives it the same:
+
+- **`SECURITY DEFINER`.** A function runs with the rights of its owner, which is the role the migrations run as and the owner of the tables. That is what lets it read a table its caller cannot.
+- **`search_path` set to the schema of the tables, then `pg_temp`.** The names `users` and `sessions` inside a function mean the tables of this schema, whatever the caller has set and whatever temporary table the caller has made.
+- **`EXECUTE` for `tinyflow_api` only.** PostgreSQL lets every role execute a new function; the migration takes that from `PUBLIC`. The worker's role cannot call any of the five.
+
+A token hash is compared as the type of the column (`char(64)`), so that the unique key on `sessions.token_hash` is used. A hash that is longer or shorter than the stored one finds nothing.

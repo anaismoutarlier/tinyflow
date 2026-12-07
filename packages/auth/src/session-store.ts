@@ -11,6 +11,11 @@ function hashToken(token: string): string {
  * Database-backed session store. The cookie value is a 32-byte random token;
  * only its SHA-256 hash is persisted, so a leaked sessions table doesn't
  * yield usable credentials.
+ *
+ * Every method calls one function of migration 007. The role the API
+ * connects as has no privilege on the sessions table itself: it reaches a
+ * session only when it holds the token, and the database decides by its own
+ * clock whether the session has expired.
  */
 export class SessionStore {
   constructor(
@@ -21,31 +26,24 @@ export class SessionStore {
   async create(userId: string): Promise<{ token: string; expiresAt: Date }> {
     const token = crypto.randomBytes(32).toString('hex');
     const expiresAt = new Date(Date.now() + this.durationMs);
-    await this.pool.query(
-      `INSERT INTO sessions (owner_id, user_id, token_hash, expires_at)
-       VALUES ($1, $1, $2, $3)`,
-      [userId, hashToken(token), expiresAt]
-    );
+    await this.pool.query('SELECT session_create($1, $2, $3)', [userId, hashToken(token), expiresAt]);
     return { token, expiresAt };
   }
 
   async validate(token: string): Promise<string | null> {
-    const result = await this.pool.query<{ user_id: string }>(
-      `UPDATE sessions
-       SET last_seen_at = now()
-       WHERE token_hash = $1 AND expires_at > now()
-       RETURNING user_id`,
+    const result = await this.pool.query<{ user_id: string | null }>(
+      'SELECT session_validate($1) AS user_id',
       [hashToken(token)]
     );
     return result.rows[0]?.user_id ?? null;
   }
 
   async destroy(token: string): Promise<void> {
-    await this.pool.query('DELETE FROM sessions WHERE token_hash = $1', [hashToken(token)]);
+    await this.pool.query('SELECT session_destroy($1)', [hashToken(token)]);
   }
 
   async deleteExpired(): Promise<number> {
-    const result = await this.pool.query('DELETE FROM sessions WHERE expires_at <= now()');
-    return result.rowCount ?? 0;
+    const result = await this.pool.query<{ deleted: number }>('SELECT sessions_delete_expired() AS deleted');
+    return result.rows[0]?.deleted ?? 0;
   }
 }
