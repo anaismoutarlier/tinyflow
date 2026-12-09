@@ -13,15 +13,6 @@ const url = process.env.TEST_DATABASE_URL;
 
 const BEFORE_007 = ["001_initial.sql", "002_sessions.sql", "003_step_durability.sql", "004_http_api.sql", "005_access_hardening.sql", "006_owner_columns.sql"];
 
-/** Every function of the schema, as PostgreSQL names it: the name and the types of its arguments. */
-const FUNCTIONS = [
-	"login_lookup(text)",
-	"session_create(uuid, text, timestamp with time zone)",
-	"session_destroy(text)",
-	"session_validate(text)",
-	"sessions_delete_expired()",
-];
-
 /** What the session store keeps of a token: its SHA-256, 64 hexadecimal digits. */
 const hash = (token: string): string => createHash("sha256").update(token).digest("hex");
 
@@ -45,12 +36,13 @@ const PRIVILEGE_COUNT = `
  *
  * Every call of a function is made as the API's role, which is the only one
  * that may; the rows are seeded and read back as the owner of the tables.
+ * What the catalog says about the functions (their owner, SECURITY DEFINER,
+ * the search_path, who may execute them) is in catalog.test.ts.
  */
 describe.skipIf(!url)("migration 007: login and sessions through functions", () => {
 	let t: TestDatabase;
 	let before007Dir: string;
 	let applied: string[];
-	let owner: string;
 	let alice: string;
 	let bob: string;
 	let before: { hashes: string[]; sessions: number; privileges: unknown[] };
@@ -77,7 +69,6 @@ describe.skipIf(!url)("migration 007: login and sessions through functions", () 
 			await copyFile(join(defaultMigrationsDir(), file), join(before007Dir, file));
 		}
 		t = await createTestDatabase(url as string, { migrationsDir: before007Dir });
-		owner = (await asOwner<{ current_user: string }>("SELECT current_user"))[0].current_user;
 
 		const user = async (username: string) =>
 			(await asOwner<{ id: string }>("INSERT INTO users (username, password_hash) VALUES ($1, $2) RETURNING id", [username, `hash-of-${username}`]))[0].id;
@@ -140,67 +131,6 @@ describe.skipIf(!url)("migration 007: login and sessions through functions", () 
 	});
 
 	describe("the five functions", () => {
-		interface FunctionRow {
-			signature: string;
-			security_definer: boolean;
-			config: string[] | null;
-			owner: string;
-			may_execute: string[] | null;
-			api: boolean;
-			worker: boolean;
-		}
-		let functions: FunctionRow[];
-
-		beforeAll(async () => {
-			// A function nobody has revoked anything on has no list of its own (NULL):
-			// its owner and PUBLIC may then execute it.
-			functions = await asOwner<FunctionRow>(
-				`
-				SELECT p.proname || '(' || oidvectortypes(p.proargtypes) || ')' AS signature,
-					p.prosecdef AS security_definer,
-					p.proconfig AS config,
-					pg_get_userbyid(p.proowner) AS owner,
-					(
-						SELECT array_agg((CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END)::text ORDER BY a.grantee)
-						FROM aclexplode(p.proacl) a
-						WHERE a.privilege_type = 'EXECUTE'
-					) AS may_execute,
-					has_function_privilege($2, p.oid, 'EXECUTE') AS api,
-					has_function_privilege($3, p.oid, 'EXECUTE') AS worker
-				FROM pg_proc p
-				WHERE p.pronamespace = $1::regnamespace
-				ORDER BY 1
-				`,
-				[t.schema, API_ROLE, WORKER_ROLE],
-			);
-		});
-
-		it("are the only functions of the schema", () => {
-			expect(functions.map((row) => row.signature)).toEqual(FUNCTIONS);
-		});
-
-		it("belong to the role that owns the tables and run with its rights", async () => {
-			const tableOwner = (await asOwner<{ tableowner: string }>("SELECT tableowner FROM pg_tables WHERE schemaname = $1 AND tablename = 'users'", [t.schema]))[0].tableowner;
-			expect(tableOwner).toBe(owner);
-
-			for (const row of functions) {
-				expect(row, row.signature).toMatchObject({ owner, security_definer: true });
-			}
-		});
-
-		it("look for their tables in their own schema, whatever the caller has set", () => {
-			for (const row of functions) {
-				expect(row.config, row.signature).toEqual([`search_path=${t.schema}, pg_temp`]);
-			}
-		});
-
-		it("may be executed by the API's role and the owner, and by nobody else", () => {
-			for (const row of functions) {
-				expect([...(row.may_execute ?? ["no list: PUBLIC"])].sort(), row.signature).toEqual([owner, API_ROLE].sort());
-				expect(row, row.signature).toMatchObject({ api: true, worker: false });
-			}
-		});
-
 		it("read the real users when the caller has put a table of the same name in front", async () => {
 			const client = await t.api.pool.connect();
 			try {

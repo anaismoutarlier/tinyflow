@@ -66,26 +66,93 @@ export async function setRoleLogin(pool: Pool, role: string, password: string): 
 }
 
 /**
- * Asks the server who this pool is connected as and returns a warning for
- * each thing that role can do that a service should not be able to. An empty
- * list for the roles of migration 005.
+ * Asks the server who this connection is and returns a warning for each thing
+ * that is wrong with the role for a service. An empty list for the roles of
+ * migration 005 on a database as the migrations leave it.
+ *
+ * A role that can do too much: row-level security (migration 008) does not
+ * apply to a superuser, to a role with BYPASSRLS, or to the role that owns the
+ * tables. The worker's own role is none of these: it is let through by a
+ * policy, and is not warned about.
+ *
+ * A role that can reach too little: one with a privilege on a table that has
+ * row-level security and no policy for it. PostgreSQL shows such a role no row
+ * and reports no error, so a service in that state looks idle, not broken. A
+ * policy counts when it is there for the role and the command; what it says is
+ * not looked at.
  */
-export async function checkRole(pool: Pool): Promise<string[]> {
-	const result = await pool.query<{ role: string; schema: string | null; superuser: boolean | null; can_create: boolean | null }>(`
+export async function checkRole(db: Pick<Pool, "query">): Promise<string[]> {
+	const result = await db.query<{
+		role: string;
+		schema: string | null;
+		superuser: boolean | null;
+		bypass_rls: boolean | null;
+		can_create: boolean | null;
+		owns_tables: boolean;
+		closed_tables: string[] | null;
+	}>(`
 		SELECT
 			current_user AS role,
 			current_schema() AS schema,
 			(SELECT rolsuper FROM pg_roles WHERE rolname = current_user) AS superuser,
-			has_schema_privilege(current_schema(), 'CREATE') AS can_create
+			(SELECT rolbypassrls FROM pg_roles WHERE rolname = current_user) AS bypass_rls,
+			has_schema_privilege(current_schema(), 'CREATE') AS can_create,
+			EXISTS (
+				SELECT 1
+				FROM pg_class c
+				WHERE c.relnamespace = current_schema()::regnamespace
+					AND c.relkind IN ('r', 'p')
+					AND c.relrowsecurity
+					AND NOT c.relforcerowsecurity
+					AND pg_has_role(current_user, c.relowner, 'USAGE')
+			) AS owns_tables,
+			(
+				SELECT array_agg(c.relname::text ORDER BY c.relname)
+				FROM pg_class c
+				WHERE c.relnamespace = current_schema()::regnamespace
+					AND c.relkind IN ('r', 'p')
+					AND c.relrowsecurity
+					AND (c.relforcerowsecurity OR NOT pg_has_role(current_user, c.relowner, 'USAGE'))
+					AND EXISTS (
+						SELECT 1
+						FROM (VALUES ('SELECT', 'r'), ('INSERT', 'a'), ('UPDATE', 'w'), ('DELETE', 'd')) AS command(privilege, letter)
+						WHERE has_table_privilege(c.oid, command.privilege)
+							AND NOT EXISTS (
+								SELECT 1
+								FROM pg_policy p
+								WHERE p.polrelid = c.oid
+									AND p.polpermissive
+									AND p.polcmd::text IN ('*', command.letter)
+									AND (0 = ANY (p.polroles) OR EXISTS (SELECT 1 FROM unnest(p.polroles) AS member(oid) WHERE pg_has_role(current_user, member.oid, 'USAGE')))
+							)
+					)
+			) AS closed_tables
 	`);
-	const { role, schema, superuser, can_create: canCreate } = result.rows[0];
+	const { role, schema, superuser, bypass_rls: bypassRls, can_create: canCreate, owns_tables: ownsTables, closed_tables: closedTables } = result.rows[0];
 	const advice = `Run the setup wizard with passwords for ${API_ROLE} and ${WORKER_ROLE}, and connect with API_DATABASE_URL / WORKER_DATABASE_URL.`;
+	const warnings: string[] = [];
 
 	if (superuser) {
-		return [`Connected to PostgreSQL as "${role}", a superuser: nothing in the database limits what this process can read, change, or drop. ${advice}`];
+		warnings.push(`Connected to PostgreSQL as "${role}", a superuser: nothing in the database limits what this process can read, change, or drop. ${advice}`);
+	} else if (canCreate) {
+		warnings.push(`Connected to PostgreSQL as "${role}", which may create tables in schema "${schema}": this is a role for migrations, not for a service. ${advice}`);
 	}
-	if (canCreate) {
-		return [`Connected to PostgreSQL as "${role}", which may create tables in schema "${schema}": this is a role for migrations, not for a service. ${advice}`];
+
+	const outsideThePolicies = superuser ? "a superuser" : bypassRls ? "which has BYPASSRLS" : ownsTables ? "which owns the tables" : null;
+	if (outsideThePolicies) {
+		warnings.push(
+			`Connected to PostgreSQL as "${role}", ${outsideThePolicies}: row-level security does not apply to it, so the database does not keep this process to the rows of one user. ${advice}`,
+		);
 	}
-	return [];
+
+	// A superuser and a role with BYPASSRLS need no policy; a table's owner is left out by the query.
+	if (!superuser && !bypassRls && closedTables) {
+		// The wizard cannot help a role that is the right one already: there the policies are what is wrong.
+		const isServiceRole = role === API_ROLE || role === WORKER_ROLE;
+		const remedy = isServiceRole ? "The policies of this database are not the ones the migrations create; docs/database-diagram.md lists them." : advice;
+		warnings.push(
+			`Connected to PostgreSQL as "${role}", which has privileges on ${closedTables.join(", ")} without a policy of row-level security to go with them: it finds no row there, to read or to change, and PostgreSQL does not report that as an error. ${remedy}`,
+		);
+	}
+	return warnings;
 }

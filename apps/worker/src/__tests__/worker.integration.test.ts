@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
 import { FencingError } from "@tinyflow/database";
-import { createTestDatabase, expireLease, seedRun, seedWorkflowVersion, type TestDatabase } from "@tinyflow/database/testing";
+import { assertWorkerSeesEveryRow, createTestDatabase, expireLease, seedRun, seedWorkflowVersion, type TestDatabase } from "@tinyflow/database/testing";
 import { NodeRegistry, REDACTED } from "@tinyflow/engine";
 import { registerBuiltinNodes } from "@tinyflow/nodes";
 import type { NodeDefinition, NodeLogRecord, WorkflowDefinition } from "@tinyflow/schemas";
@@ -76,6 +76,8 @@ describe.skipIf(!url)("worker against PostgreSQL", { timeout: 30_000 }, () => {
 	 * database's clock passes a time computed on this machine's clock.
 	 */
 	async function runUntilOver(worker: WorkflowWorker, runId: string): Promise<string> {
+		// Without this, a worker that is shown no row is waited for until the deadline below.
+		await assertWorkerSeesEveryRow(t);
 		const deadline = Date.now() + 20_000;
 		for (;;) {
 			const worked = await worker.runOnce();
@@ -292,6 +294,8 @@ describe.skipIf(!url)("worker against PostgreSQL", { timeout: 30_000 }, () => {
 			});
 
 			const runId = await startRun(fakeFlow, {});
+			// Before a worker is waited for: one that is shown no row never reaches the node, and `aStarted` is waited for in vain.
+			await assertWorkerSeesEveryRow(t);
 			const a = makeWorker({ nodes: [node], workerId: "worker-a" });
 			const b = makeWorker({ nodes: [node], workerId: "worker-b" });
 
@@ -398,6 +402,8 @@ describe.skipIf(!url)("worker against PostgreSQL", { timeout: 30_000 }, () => {
 				const { runId } = await seedRun(t.pool, { workflowVersionId: versionId, triggerNodeId: id(1), triggerPayload: { n } });
 				runIds.push(runId);
 			}
+			// Before the workers start: one that is shown no row is otherwise waited for until the deadline below.
+			await assertWorkerSeesEveryRow(t);
 
 			const workers = [1, 2, 3, 4].map((n) => makeWorker({ nodes: [counting], workerId: `worker-${n}` }).worker);
 			const loops = workers.map((worker) => worker.start());
@@ -434,6 +440,8 @@ describe.skipIf(!url)("worker against PostgreSQL", { timeout: 30_000 }, () => {
 			});
 
 			const runId = await startRun(fakeFlow, {});
+			// Before the worker starts: one that is shown no row never reaches the slow node, and `started` is waited for in vain.
+			await assertWorkerSeesEveryRow(t);
 			const { worker } = makeWorker({ nodes: [slow] });
 			const loop = worker.start();
 			await started;

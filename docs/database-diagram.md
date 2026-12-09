@@ -5,9 +5,9 @@ title: TinyFlow — Database Tables and Relations
 
 # TinyFlow Database Diagram
 
-Every table of the PostgreSQL database, every foreign key between them, and every function, as the database stands after migrations `001_initial.sql` to `007_login_functions.sql` (`packages/database/migrations/`).
+Every table of the PostgreSQL database, every foreign key between them, every function, and every policy of row-level security, as the database stands after migrations `001_initial.sql` to `008_row_level_security.sql` (`packages/database/migrations/`).
 
-> **Keep this file current.** Any change to the database (a new migration, a table, a column, a foreign key, a unique key, a check, an index, a function) updates this diagram and the tables below it in the same piece of work. The line above names the last migration the file reflects.
+> **Keep this file current.** Any change to the database (a new migration, a table, a column, a foreign key, a unique key, a check, an index, a function, a policy) updates this diagram and the tables below it in the same piece of work. The line above names the last migration the file reflects.
 
 The meaning of the tables is described in [system-design.md](system-design.md) §7 (data model), §8 (claims, leases, fencing), §11.6 (what the HTTP API added) and §12.1 (the failed-login table, and which database role may do what on each table).
 
@@ -177,9 +177,11 @@ erDiagram
 
 Migration 005 also creates the database roles `tinyflow_api` and `tinyflow_worker` and grants each its privileges table by table. Roles and grants are not drawn here; the table of privileges is in [system-design.md §12.1](system-design.md#121-database-access). A migration that adds a table must grant on it.
 
-Migration 007 takes the API's privileges on `users` and `sessions` away again: one on `users`, four on `sessions`, so the 46 privileges of the two roles are 41. No service role has a privilege on either table since. The API reaches them through the five [functions](#functions) at the end of this file. The table in §12.1 still shows the two lines as migration 005 wrote them; it is brought up to date with the last step of Phase 3 ([PHASE_3_PLAN.md](PHASE_3_PLAN.md), step 6).
+Migration 007 takes the API's privileges on `users` and `sessions` away again: one on `users`, four on `sessions`, so the 46 privileges of the two roles are 41. No service role has a privilege on either table since. The API reaches them through the five [functions](#functions) further down. The table in §12.1 still shows the two lines as migration 005 wrote them; it is brought up to date with the last step of Phase 3 ([PHASE_3_PLAN.md](PHASE_3_PLAN.md), step 6).
 
 Since migration 006 every table that holds a user's data has an `owner_id`. On `workflows`, `sessions` and `credentials` it points at `users`. On the eight tables below `workflows` it is the second column of a key to the row above (`…_same_owner` under [Foreign keys](#foreign-keys)), so a row always has the owner of its workflow. These keys follow the lines that are drawn and have no line of their own. A migration that adds a table with a user's data gives it an `owner_id` and such a key. Why each row names its owner is in [PHASE_3_PLAN.md](PHASE_3_PLAN.md) (decision R1).
+
+Since migration 008 the `owner_id` is what the database itself compares: the API's role reaches the rows of the user its transaction has stated, and no others. Policies are not drawn here; they are under [Row-level security](#row-level-security) at the end of this file.
 
 ## Foreign keys
 
@@ -289,3 +291,50 @@ All five have the same three properties, and a migration that adds a function gi
 - **`EXECUTE` for `tinyflow_api` only.** PostgreSQL lets every role execute a new function; the migration takes that from `PUBLIC`. The worker's role cannot call any of the five.
 
 A token hash is compared as the type of the column (`char(64)`), so that the unique key on `sessions.token_hash` is used. A hash that is longer or shorter than the stored one finds nothing.
+
+## Row-level security
+
+Since migration 008 PostgreSQL decides for every row whether a service role reaches it. Row-level security is on for the twelve tables that have an `owner_id`. On such a table a role reaches a row only through a policy written for that role, and no row where it has none. This holds for every statement the role sends, whatever its `WHERE` says.
+
+| Table | `tinyflow_api` | `tinyflow_worker` |
+| --- | --- | --- |
+| `users` | no policy | no policy |
+| `sessions` | `api_own_rows` | no policy |
+| `credentials` | `api_own_rows` | no policy |
+| `workflows` | `api_own_rows` | no policy |
+| `workflow_drafts` | `api_own_rows` | no policy |
+| `trigger_deliveries` | `api_own_rows` | no policy |
+| `workflow_versions` | `api_own_rows` | `worker_all_rows` |
+| `draft_snapshots` | `api_own_rows` | `worker_all_rows` |
+| `runs` | `api_own_rows` | `worker_all_rows` |
+| `step_executions` | `api_own_rows` | `worker_all_rows` |
+| `step_attempts` | `api_own_rows` | `worker_all_rows` |
+| `jobs` | `api_own_rows` | `worker_all_rows` |
+
+`login_failures` and `schema_migrations` hold no user's data and have no row-level security.
+
+The two policies, each written out on every table that has it:
+
+| Policy | For | Text | Rows |
+| --- | --- | --- | --- |
+| `api_own_rows` | `tinyflow_api`, all commands | `USING (owner_id = NULLIF(current_setting('tinyflow.user_id', true), '')::uuid)` | The rows of the user the transaction has stated. |
+| `worker_all_rows` | `tinyflow_worker`, all commands | `USING (true) WITH CHECK (true)` | Every row. The worker takes the next job, whoever it belongs to. |
+
+How the API's policy works:
+
+- **A transaction states its user** in the setting `tinyflow.user_id`, for that transaction only. `DatabaseClient` does it at the start of every method that is called for a user (`asUser` in `packages/database/src/queries.ts`).
+- **Nobody stated, no row.** The setting is `NULL` on a connection that never set it and empty after a transaction that did. An `owner_id` equals neither, so a statement outside such a transaction reads nothing and changes nothing. It is not an error. A value that is no UUID is one.
+- **Rows that are written are checked too.** The policy has no `WITH CHECK`, and PostgreSQL then asks the `USING` condition of a new row as well: an `INSERT` for another user and an `UPDATE` that hands a row to another user are refused (`new row violates row-level security policy`).
+- **A policy decides which rows, a privilege which commands.** The privileges of migrations 005 and 007 are unchanged. `sessions` and `credentials` have a policy for the API although the API has no privilege on either; `users` has none because no service role is meant to read it.
+
+What row-level security does not apply to:
+
+- **The role that owns the tables,** which the migrations and the setup wizard run as. No table is forced (`FORCE ROW LEVEL SECURITY`). The five [functions](#functions) run with the rights of that role and reach `users` and `sessions` as before.
+- **A superuser, and a role with `BYPASSRLS`.** Neither service role is one or has it.
+- **The checks of foreign keys.** A row is refused for a missing parent, and a parent is kept while a row points at it, also where the role cannot see the other row.
+
+A service that connects as one of these (a process started with only `DATABASE_URL`) is told so at startup (`checkRole` in `packages/database/src/roles.ts`).
+
+The same check reports the opposite case: a role that has a privilege on a table with row-level security and no policy for it, for one of the commands it may send. PostgreSQL shows such a role no row and reports no error, so a worker without its policy on `jobs` finds nothing to do and looks idle. The warning names the tables. It is given when a policy is missing; a policy that is there with another condition is not looked at, and `catalog.test.ts` is what notices that one.
+
+A migration that adds a table with a user's data turns row-level security on for it and writes its policies. `packages/database/src/__tests__/catalog.test.ts` has one line per table and per function, and fails for a table or a function that is not on its list, and for a policy that differs from its line. [system-design.md §12.1](system-design.md#121-database-access) does not describe the policies yet; it is brought up to date with the last step of Phase 3. The decisions behind them are in [PHASE_3_PLAN.md](PHASE_3_PLAN.md) (R2, R6, R7, R10).

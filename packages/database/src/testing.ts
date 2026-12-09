@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { Pool } from "pg";
 import { runMigrations } from "./migrator.js";
 import { DatabaseClient } from "./queries.js";
-import { API_ROLE, WORKER_ROLE, roleConnectionString, setRoleLogin } from "./roles.js";
+import { API_ROLE, WORKER_ROLE, checkRole, roleConnectionString, setRoleLogin } from "./roles.js";
 
 /**
  * Helpers for integration tests that need a real PostgreSQL.
@@ -165,4 +165,44 @@ export async function seedRun(pool: Pool, params: { workflowVersionId: string; t
 /** Makes a claimed job look like its worker died: the lease is over, nobody released it. */
 export async function expireLease(pool: Pool, jobId: string): Promise<void> {
 	await pool.query("UPDATE jobs SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1", [jobId]);
+}
+
+/** The tables the worker reads (migration 005). On each, a policy lets its role see the rows of every user (migration 008). */
+const WORKER_TABLES = ["workflow_versions", "draft_snapshots", "runs", "step_executions", "step_attempts", "jobs"];
+
+/**
+ * Fails when the worker's role cannot work on this database: it is not shown
+ * every row of the tables it works on, or `checkRole` has something to say
+ * about it. For a test that is about to wait for a worker, once the run it
+ * waits for is there.
+ *
+ * Row-level security hides rows without an error. A worker whose role has no
+ * policy on one of these tables finds nothing to do and says nothing, and the
+ * test would wait until its time is up; this fails at once, and names the
+ * table. `checkRole` is asked as well for the table that has no row yet, where
+ * nothing can be hidden and the worker is refused when it adds the first one.
+ *
+ * Everything is asked on one connection, in one snapshot, first as the owner
+ * of the tables and then as the worker's role: a worker at work in the
+ * meantime cannot make the two counts differ.
+ */
+export async function assertWorkerSeesEveryRow(t: TestDatabase): Promise<void> {
+	const counts = `SELECT ${WORKER_TABLES.map((table) => `(SELECT count(*)::int FROM ${table}) AS ${table}`).join(", ")}`;
+	const client = await t.pool.connect();
+	try {
+		await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+		const all = (await client.query<Record<string, number>>(counts)).rows[0];
+		await client.query(`SET LOCAL ROLE ${WORKER_ROLE}`);
+		const shown = (await client.query<Record<string, number>>(counts)).rows[0];
+		const warnings = await checkRole(client);
+
+		const hidden = WORKER_TABLES.filter((table) => shown[table] !== all[table]).map((table) => `${table} (${shown[table]} of ${all[table]})`);
+		const found = hidden.length > 0 ? [`The worker's role is not shown every row of ${hidden.join(", ")}: row-level security hides rows without an error.`, ...warnings] : warnings;
+		if (found.length > 0) {
+			throw new Error(`${found.join(" ")} A worker cannot do its work on this database, and a test that waits for it waits until its time is up.`);
+		}
+	} finally {
+		await client.query("ROLLBACK").catch(() => undefined);
+		client.release();
+	}
 }

@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { randomBytes } from "node:crypto";
 import { Client, Pool } from "pg";
 import { API_ROLE, WORKER_ROLE, checkRole, resolveConnectionString, roleConnectionString, setRoleLogin } from "../roles.js";
-import { createTestDatabase, seedUser, type TestDatabase } from "../testing.js";
+import { assertWorkerSeesEveryRow, createTestDatabase, seedRun, seedUser, seedWorkflowVersion, type TestDatabase } from "../testing.js";
 
 // The database tests need a real PostgreSQL. Skipped unless TEST_DATABASE_URL
 // points at a disposable server (see testing.ts).
@@ -312,13 +312,367 @@ describe.skipIf(!url)("database roles", () => {
 			expect(await checkRole(t.worker.pool)).toEqual([]);
 		});
 
-		it("warns about a superuser, by name", async () => {
+		it("warns about a superuser, by name, and says that row-level security does not apply to it", async () => {
 			const { current_user: owner } = (await t.pool.query("SELECT current_user")).rows[0];
 			const warnings = await checkRole(t.pool);
 
-			expect(warnings).toHaveLength(1);
+			expect(warnings).toHaveLength(2);
 			expect(warnings[0]).toContain(`"${owner}"`);
 			expect(warnings[0]).toMatch(/superuser/);
+			expect(warnings[0]).not.toMatch(/row-level security/);
+			expect(warnings[1]).toContain(`"${owner}"`);
+			expect(warnings[1]).toMatch(/a superuser: row-level security does not apply/);
+		});
+	});
+
+	// Decision R11 of Phase 3: a service whose role is outside the policies is
+	// told so at startup. (The owner of a whole database, who is no superuser,
+	// is in rls.test.ts.)
+	describe("checkRole and row-level security", () => {
+		const role = `tinyflow_test_rls_${randomBytes(4).toString("hex")}`;
+		const group = `${role}_group`;
+		const probe = `probe_${randomBytes(4).toString("hex")}`;
+		let pool: Pool;
+
+		beforeAll(async () => {
+			await t.pool.query(`CREATE ROLE ${role} NOLOGIN`);
+			await t.pool.query(`CREATE ROLE ${group} NOLOGIN`);
+			await t.pool.query(`GRANT ${group} TO ${role}`);
+			await setRoleLogin(t.pool, role, "rls-password");
+			await t.pool.query(`GRANT USAGE ON SCHEMA ${t.schema} TO ${role}`);
+			pool = new Pool({ connectionString: roleConnectionString(url as string, role, "rls-password"), max: 1, options: `-c search_path=${t.schema}` });
+		});
+
+		afterAll(async () => {
+			await pool?.end();
+			await t?.pool.query(`DROP TABLE IF EXISTS ${probe}`);
+			await t?.pool.query(`DROP OWNED BY ${role}`);
+			await t?.pool.query(`DROP ROLE IF EXISTS ${role}`);
+			await t?.pool.query(`DROP ROLE IF EXISTS ${group}`);
+		});
+
+		const rowsSeen = async (db: Pool): Promise<number> => (await db.query(`SELECT count(*)::int AS n FROM ${probe}`)).rows[0].n;
+
+		/** Runs `fn` with a table that has row-level security, one row, no policy, and `privileges` for the role. */
+		async function withProbe(privileges: string, fn: () => Promise<void>): Promise<void> {
+			await t.pool.query(`CREATE TABLE ${probe} (id uuid, owner_id uuid)`);
+			try {
+				await t.pool.query(`ALTER TABLE ${probe} ENABLE ROW LEVEL SECURITY`);
+				await t.pool.query(`INSERT INTO ${probe} VALUES (gen_random_uuid(), gen_random_uuid())`);
+				await t.pool.query(`GRANT ${privileges} ON ${probe} TO ${role}`);
+				await fn();
+			} finally {
+				await t.pool.query(`DROP TABLE ${probe}`);
+			}
+		}
+
+		it("has nothing to say about a role that owns nothing and has no attribute", async () => {
+			expect(await checkRole(pool)).toEqual([]);
+		});
+
+		it("warns about a role with BYPASSRLS, and no longer when the attribute is taken away", async () => {
+			await t.pool.query(`ALTER ROLE ${role} BYPASSRLS`);
+			try {
+				const warnings = await checkRole(pool);
+				expect(warnings).toHaveLength(1);
+				expect(warnings[0]).toContain(`"${role}"`);
+				expect(warnings[0]).toMatch(/BYPASSRLS: row-level security does not apply/);
+			} finally {
+				await t.pool.query(`ALTER ROLE ${role} NOBYPASSRLS`);
+			}
+			expect(await checkRole(pool)).toEqual([]);
+		});
+
+		it("warns about a role that owns a table with row-level security, unless the table is forced", async () => {
+			await t.pool.query(`CREATE TABLE ${probe} (id uuid, owner_id uuid)`);
+			try {
+				await t.pool.query(`ALTER TABLE ${probe} OWNER TO ${role}`);
+				// Nothing to be outside of: the table has no row-level security.
+				expect(await checkRole(pool)).toEqual([]);
+
+				await t.pool.query(`ALTER TABLE ${probe} ENABLE ROW LEVEL SECURITY`);
+				const warnings = await checkRole(pool);
+				expect(warnings).toHaveLength(1);
+				expect(warnings[0]).toContain(`"${role}"`);
+				expect(warnings[0]).toMatch(/owns the tables: row-level security does not apply/);
+
+				// Forced, the policies apply to the owner as to any role, and the table has none.
+				await t.pool.query(`ALTER TABLE ${probe} FORCE ROW LEVEL SECURITY`);
+				const forced = await checkRole(pool);
+				expect(forced).toHaveLength(1);
+				expect(forced[0]).toMatch(new RegExp(`privileges on ${probe} without a policy of row-level security`));
+				expect(forced[0]).not.toMatch(/does not apply/);
+
+				await t.pool.query(`CREATE POLICY probe_rows ON ${probe} TO ${role} USING (true)`);
+				expect(await checkRole(pool)).toEqual([]);
+			} finally {
+				await t.pool.query(`DROP TABLE ${probe}`);
+			}
+		});
+
+		it("warns about a role that is a member of the role that owns the tables", async () => {
+			const { current_user: owner } = (await t.pool.query("SELECT current_user")).rows[0];
+			await t.pool.query(`GRANT ${owner} TO ${role}`);
+			try {
+				const warnings = await checkRole(pool);
+				expect(warnings.some((warning) => /owns the tables: row-level security does not apply/.test(warning))).toBe(true);
+				expect(warnings.join(" ")).not.toMatch(/superuser/);
+				// The warning is true: users has row-level security and no policy, and this role reads it.
+				await seedUser(t.pool);
+				expect((await pool.query("SELECT count(*)::int AS n FROM users")).rows[0].n).toBeGreaterThan(0);
+				// And nothing is said of users having no policy: the role is not kept from its rows.
+				expect(warnings.join(" ")).not.toMatch(/without a policy/);
+			} finally {
+				await t.pool.query(`REVOKE ${owner} FROM ${role}`);
+			}
+		});
+
+		// The opposite case: row-level security applies to the role and no policy
+		// lets it through. PostgreSQL shows such a role no row and reports no
+		// error, so a service that has lost a policy looks idle, not broken.
+		it("warns about a role with a privilege on a table that has row-level security and no policy for it, and names the table", async () => {
+			await withProbe("SELECT", async () => {
+				const warnings = await checkRole(pool);
+				expect(warnings).toHaveLength(1);
+				expect(warnings[0]).toContain(`"${role}"`);
+				expect(warnings[0]).toMatch(new RegExp(`privileges on ${probe} without a policy of row-level security`));
+				expect(warnings[0]).not.toMatch(/does not apply/);
+				// A role that is not one of the two is sent to the setup wizard, like every other role that is warned.
+				expect(warnings[0]).toMatch(/Run the setup wizard/);
+
+				// The warning is true: the row is there, and the role is shown none, without an error.
+				expect(await rowsSeen(t.pool)).toBe(1);
+				expect(await rowsSeen(pool)).toBe(0);
+
+				await t.pool.query(`CREATE POLICY probe_rows ON ${probe} TO ${role} USING (true)`);
+				expect(await checkRole(pool)).toEqual([]);
+				expect(await rowsSeen(pool)).toBe(1);
+			});
+		});
+
+		it("has nothing to say about a privilege on a table without row-level security, or about row-level security on a table the role has no privilege on", async () => {
+			await withProbe("SELECT", async () => {
+				await t.pool.query(`ALTER TABLE ${probe} DISABLE ROW LEVEL SECURITY`);
+				expect(await checkRole(pool)).toEqual([]);
+				expect(await rowsSeen(pool)).toBe(1);
+
+				await t.pool.query(`ALTER TABLE ${probe} ENABLE ROW LEVEL SECURITY`);
+				await t.pool.query(`REVOKE SELECT ON ${probe} FROM ${role}`);
+				expect(await checkRole(pool)).toEqual([]);
+				// Nothing silent about this one: the role is refused.
+				await refused(pool, `SELECT * FROM ${probe}`);
+			});
+		});
+
+		it.each([
+			{ policy: "for the role", clause: `TO ${role} USING (true)`, privileges: "SELECT", reaches: true },
+			{ policy: "for every role", clause: "TO PUBLIC USING (true)", privileges: "SELECT", reaches: true },
+			{ policy: "for a role it is a member of", clause: `TO ${group} USING (true)`, privileges: "SELECT", reaches: true },
+			{ policy: "for the one command it may send", clause: `FOR SELECT TO ${role} USING (true)`, privileges: "SELECT", reaches: true },
+			{ policy: "for another role", clause: `TO ${API_ROLE} USING (true)`, privileges: "SELECT", reaches: false },
+			{ policy: "that only narrows what other policies allow", clause: `AS RESTRICTIVE TO ${role} USING (true)`, privileges: "SELECT", reaches: false },
+			{ policy: "for a command it may not send", clause: `FOR INSERT TO ${role} WITH CHECK (true)`, privileges: "SELECT", reaches: false },
+		])("takes a policy $policy to reach the rows: $reaches", async ({ clause, privileges, reaches }) => {
+			await withProbe(privileges, async () => {
+				await t.pool.query(`CREATE POLICY probe_rows ON ${probe} ${clause}`);
+
+				const warnings = await checkRole(pool);
+				expect(warnings.some((warning) => /without a policy/.test(warning))).toBe(!reaches);
+				// What the check says is what the role gets.
+				expect(await rowsSeen(pool)).toBe(reaches ? 1 : 0);
+			});
+		});
+
+		it("warns when one of the commands the role may send has no policy: it reads the rows and changes none", async () => {
+			await withProbe("SELECT, UPDATE", async () => {
+				await t.pool.query(`CREATE POLICY probe_rows ON ${probe} FOR SELECT TO ${role} USING (true)`);
+
+				const warnings = await checkRole(pool);
+				expect(warnings).toHaveLength(1);
+				expect(warnings[0]).toMatch(new RegExp(`privileges on ${probe} without a policy`));
+				expect(await rowsSeen(pool)).toBe(1);
+				expect((await pool.query(`UPDATE ${probe} SET owner_id = owner_id`)).rowCount).toBe(0);
+
+				await t.pool.query(`CREATE POLICY probe_changes ON ${probe} FOR UPDATE TO ${role} USING (true)`);
+				expect(await checkRole(pool)).toEqual([]);
+				expect((await pool.query(`UPDATE ${probe} SET owner_id = owner_id`)).rowCount).toBe(1);
+			});
+		});
+
+		it("says nothing of a missing policy to a role with BYPASSRLS, which reads the rows without one", async () => {
+			await withProbe("SELECT", async () => {
+				await t.pool.query(`ALTER ROLE ${role} BYPASSRLS`);
+				try {
+					const warnings = await checkRole(pool);
+					expect(warnings).toHaveLength(1);
+					expect(warnings[0]).toMatch(/BYPASSRLS: row-level security does not apply/);
+					expect(await rowsSeen(pool)).toBe(1);
+				} finally {
+					await t.pool.query(`ALTER ROLE ${role} NOBYPASSRLS`);
+				}
+			});
+		});
+	});
+
+	// A service whose role has lost a policy of migration 008 is told which
+	// table is closed to it. Each change is made by the owner of the tables in
+	// a transaction that is rolled back, and the check is run in it as the role.
+	describe("checkRole and the policies of migration 008", () => {
+		const WORKER_TABLES = ["workflow_versions", "draft_snapshots", "runs", "step_executions", "step_attempts", "jobs"];
+		const API_TABLES = ["workflows", "workflow_drafts", "workflow_versions", "draft_snapshots", "runs", "trigger_deliveries", "step_executions", "step_attempts", "jobs"];
+
+		/** What `checkRole` tells `role` after `change`, which is taken back. */
+		async function toldAfter(role: string, ...changes: string[]): Promise<string[]> {
+			const client = await t.pool.connect();
+			try {
+				await client.query("BEGIN");
+				for (const change of changes) await client.query(change);
+				await client.query(`SET LOCAL ROLE ${role}`);
+				return await checkRole(client);
+			} finally {
+				await client.query("ROLLBACK").catch(() => undefined);
+				client.release();
+			}
+		}
+
+		it("says the same to a role that was taken on in a transaction as to one that logged in", async () => {
+			expect(await toldAfter(API_ROLE, "SELECT 1")).toEqual([]);
+			expect(await toldAfter(WORKER_ROLE, "SELECT 1")).toEqual([]);
+		});
+
+		it.each(WORKER_TABLES)("tells the worker's role that %s is closed to it when its policy there is gone", async (table) => {
+			const warnings = await toldAfter(WORKER_ROLE, `DROP POLICY worker_all_rows ON ${table}`);
+
+			expect(warnings).toHaveLength(1);
+			expect(warnings[0]).toContain(`"${WORKER_ROLE}"`);
+			expect(warnings[0]).toMatch(new RegExp(`privileges on ${table} without a policy of row-level security`));
+			// The wizard cannot help a role that is the right one already.
+			expect(warnings[0]).toMatch(/not the ones the migrations create/);
+			expect(warnings[0]).not.toMatch(/setup wizard/);
+			// The API's role has its own policy there.
+			expect(await toldAfter(API_ROLE, `DROP POLICY worker_all_rows ON ${table}`)).toEqual([]);
+		});
+
+		it.each(API_TABLES)("tells the API's role that %s is closed to it when its policy there is gone", async (table) => {
+			const warnings = await toldAfter(API_ROLE, `DROP POLICY api_own_rows ON ${table}`);
+
+			expect(warnings).toHaveLength(1);
+			expect(warnings[0]).toContain(`"${API_ROLE}"`);
+			expect(warnings[0]).toMatch(new RegExp(`privileges on ${table} without a policy of row-level security`));
+			expect(warnings[0]).toMatch(/not the ones the migrations create/);
+			expect(await toldAfter(WORKER_ROLE, `DROP POLICY api_own_rows ON ${table}`)).toEqual([]);
+		});
+
+		it.each(["sessions", "credentials"])("has nothing to tell the API's role when the policy of %s is gone: it has no privilege there, and a statement is refused", async (table) => {
+			expect(await toldAfter(API_ROLE, `DROP POLICY api_own_rows ON ${table}`)).toEqual([]);
+			await refused(t.api.pool, `SELECT * FROM ${table}`);
+		});
+
+		it("names every closed table in one warning, in the order of their names", async () => {
+			const warnings = await toldAfter(WORKER_ROLE, "DROP POLICY worker_all_rows ON runs", "DROP POLICY worker_all_rows ON jobs", "DROP POLICY worker_all_rows ON step_executions");
+
+			expect(warnings).toHaveLength(1);
+			expect(warnings[0]).toMatch(/privileges on jobs, runs, step_executions without a policy/);
+		});
+
+		it("tells a role about a table that gets row-level security and no policy, which is what a later migration could forget", async () => {
+			const change = "ALTER TABLE login_failures ENABLE ROW LEVEL SECURITY";
+
+			const warnings = await toldAfter(API_ROLE, change);
+			expect(warnings).toHaveLength(1);
+			expect(warnings[0]).toMatch(/privileges on login_failures without a policy/);
+			// The worker has no privilege on that table.
+			expect(await toldAfter(WORKER_ROLE, change)).toEqual([]);
+		});
+
+		// What the check cannot see. A policy that is there counts, whatever it
+		// says: the catalog test compares the text, this check does not.
+		it("has nothing to say about a policy that is there and lets no row through", async () => {
+			expect(await toldAfter(WORKER_ROLE, "ALTER POLICY worker_all_rows ON jobs USING (false)")).toEqual([]);
+		});
+	});
+
+	// What the warning is for. Row-level security answers a role that has no
+	// policy with no rows and no error, and the worker takes that for a job
+	// that is no longer its own, or for an empty queue.
+	describe("a worker whose role has lost a policy", () => {
+		let broken: TestDatabase;
+
+		beforeAll(async () => {
+			broken = await createTestDatabase(url as string);
+			const versionId = await seedWorkflowVersion(broken.pool, {});
+			await seedRun(broken.pool, { workflowVersionId: versionId, triggerNodeId: "trigger", triggerPayload: {} });
+		});
+
+		afterAll(async () => {
+			await broken?.destroy();
+		});
+
+		const dueJobs = async (): Promise<number> =>
+			(await broken.pool.query("SELECT count(*)::int AS n FROM jobs WHERE available_at <= NOW() AND (lease_expires_at IS NULL OR lease_expires_at < NOW())")).rows[0].n;
+
+		it("starts from a database where the worker's role is shown every row and has nothing to be told", async () => {
+			expect(await dueJobs()).toBe(1);
+			expect(await checkRole(broken.worker.pool)).toEqual([]);
+			await expect(assertWorkerSeesEveryRow(broken)).resolves.toBeUndefined();
+		});
+
+		// A table without a row hides none. The worker is refused when it adds its first one, which is an
+		// error and is logged, and a test that waits for the run still waits.
+		it("on step_attempts, which is empty: no row is hidden, and the comparison fails for the policy that is not there", async () => {
+			await broken.pool.query("DROP POLICY worker_all_rows ON step_attempts");
+			expect((await broken.pool.query("SELECT count(*)::int AS n FROM step_attempts")).rows).toEqual([{ n: 0 }]);
+
+			const failure = await assertWorkerSeesEveryRow(broken).then(
+				() => null,
+				(error: Error) => error.message,
+			);
+			expect(failure).toMatch(/privileges on step_attempts without a policy of row-level security/);
+			expect(failure).not.toMatch(/not shown every row/);
+
+			await broken.pool.query(`CREATE POLICY worker_all_rows ON step_attempts TO ${WORKER_ROLE} USING (true) WITH CHECK (true)`);
+			await expect(assertWorkerSeesEveryRow(broken)).resolves.toBeUndefined();
+		});
+
+		it("on runs: claims the job, finds no run for it, and takes the job for one it no longer holds", async () => {
+			await broken.pool.query("DROP POLICY worker_all_rows ON runs");
+
+			const job = await broken.worker.db.claimJob("worker-a", 30);
+			expect(job).not.toBeNull();
+			const lease = { jobId: job!.id, workerId: "worker-a", leaseToken: job!.lease_token, stepExecutionId: job!.step_execution_id };
+			await expect(broken.worker.db.beginAttempt(lease)).rejects.toMatchObject({ code: "FENCING_VIOLATION", message: expect.stringContaining("no longer exists") });
+
+			// The run is where it was, and nothing was recorded about it.
+			expect((await broken.pool.query("SELECT status FROM runs")).rows).toEqual([{ status: "queued" }]);
+			expect((await broken.pool.query("SELECT count(*)::int AS n FROM step_attempts")).rows).toEqual([{ n: 0 }]);
+
+			const warnings = await checkRole(broken.worker.pool);
+			expect(warnings).toHaveLength(1);
+			expect(warnings[0]).toMatch(/privileges on runs without a policy of row-level security/);
+			// What a test that waits for a worker asks first, so that it does not wait for this one.
+			await expect(assertWorkerSeesEveryRow(broken)).rejects.toThrow(/not shown every row of runs \(0 of 1\)/);
+		});
+
+		// Goes on from the test above: the policy on runs is gone already.
+		it("on jobs as well: finds nothing to claim although a job is due", async () => {
+			await broken.pool.query("DROP POLICY worker_all_rows ON jobs");
+			await broken.pool.query("UPDATE jobs SET lease_expires_at = NOW() - INTERVAL '1 second'");
+			expect(await dueJobs()).toBe(1);
+
+			expect(await broken.worker.db.claimJob("worker-a", 30)).toBeNull();
+			expect(await dueJobs()).toBe(1);
+
+			const warnings = await checkRole(broken.worker.pool);
+			expect(warnings).toHaveLength(1);
+			expect(warnings[0]).toMatch(/privileges on jobs, runs without a policy of row-level security/);
+			await expect(assertWorkerSeesEveryRow(broken)).rejects.toThrow(/not shown every row of runs \(0 of 1\), jobs \(0 of 1\)/);
+		});
+
+		it("leaves the connection of the owner of the tables as it was after the comparison", async () => {
+			await assertWorkerSeesEveryRow(broken).catch(() => undefined);
+			for (let n = 0; n < 12; n++) {
+				expect((await broken.pool.query("SELECT current_user = session_user AS same")).rows).toEqual([{ same: true }]);
+			}
 		});
 	});
 
@@ -394,6 +748,8 @@ describe.skipIf(!url)("database roles", () => {
 				expect(warnings[0]).toContain(`"${role}"`);
 				expect(warnings[0]).toMatch(/create tables/);
 				expect(warnings[0]).not.toMatch(/superuser/);
+				// It owns no table, so row-level security applies to it.
+				expect(warnings[0]).not.toMatch(/row-level security/);
 			} finally {
 				await pool.end();
 			}

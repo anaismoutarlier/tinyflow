@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Pool } from "pg";
 import { defaultMigrationsDir, runMigrations } from "../migrator.js";
-import type { Job } from "../queries.js";
+import { USER_ID_SETTING, type Job } from "../queries.js";
 import { API_ROLE, WORKER_ROLE, setRoleLogin } from "../roles.js";
 import { TEST_ROLE_PASSWORD, createTestDatabase, seedUser, type TestDatabase } from "../testing.js";
 
@@ -237,12 +237,14 @@ describe.skipIf(!url)("the owner of a row (migration 006)", () => {
 
 	/**
 	 * Runs one statement and takes it back. Returns the error it failed with,
-	 * or null if the database accepted it.
+	 * or null if the database accepted it. With `user`, the transaction states
+	 * that user first, as the API does for every statement (migration 008).
 	 */
-	async function attempt(pool: Pool, sql: string, params: unknown[]): Promise<string | null> {
+	async function attempt(pool: Pool, sql: string, params: unknown[], user?: string): Promise<string | null> {
 		const client = await pool.connect();
 		try {
 			await client.query("BEGIN");
+			if (user) await client.query("SELECT set_config($1, $2, true)", [USER_ID_SETTING, user]);
 			await client.query(sql, params);
 			return null;
 		} catch (error) {
@@ -255,14 +257,15 @@ describe.skipIf(!url)("the owner of a row (migration 006)", () => {
 
 	/**
 	 * An insert into each of the eight tables, below one of alice's `bare`
-	 * rows: $1 is that row, $2 the owner the new row claims.
+	 * rows: $1 is that row, $2 the owner the new row claims, $3 a second row
+	 * of `bare` where the new row names two.
 	 */
-	const INSERTS: Record<OwnedTable, { below: keyof Parents; sql: string }> = {
+	const INSERTS: Record<OwnedTable, { below: keyof Parents; also?: keyof Parents; sql: string }> = {
 		workflow_drafts: { below: "workflow", sql: "INSERT INTO workflow_drafts (workflow_id, owner_id, definition_json) VALUES ($1, $2, '{}'::jsonb)" },
 		workflow_versions: { below: "workflow", sql: "INSERT INTO workflow_versions (workflow_id, owner_id, version, definition_json) VALUES ($1, $2, 2, '{}'::jsonb)" },
 		draft_snapshots: { below: "workflow", sql: "INSERT INTO draft_snapshots (workflow_id, owner_id, definition_json) VALUES ($1, $2, '{}'::jsonb)" },
 		trigger_deliveries: { below: "workflow", sql: "INSERT INTO trigger_deliveries (workflow_id, owner_id, source, delivery_id) VALUES ($1, $2, 'api', 'key-2')" },
-		runs: { below: "version", sql: "INSERT INTO runs (workflow_id, owner_id, workflow_version_id) SELECT workflow_id, $2, id FROM workflow_versions WHERE id = $1" },
+		runs: { below: "version", also: "workflow", sql: "INSERT INTO runs (workflow_id, owner_id, workflow_version_id) VALUES ($3, $2, $1)" },
 		step_executions: { below: "run", sql: "INSERT INTO step_executions (run_id, owner_id, node_id) VALUES ($1, $2, 'another-node')" },
 		step_attempts: { below: "step", sql: "INSERT INTO step_attempts (step_execution_id, owner_id, attempt_no) VALUES ($1, $2, 1)" },
 		jobs: { below: "step", sql: "INSERT INTO jobs (step_execution_id, owner_id) VALUES ($1, $2)" },
@@ -276,6 +279,10 @@ describe.skipIf(!url)("the owner of a row (migration 006)", () => {
 		{ role: "a worker", tables: ["step_executions", "step_attempts", "jobs"] },
 	];
 	const poolOf = (role: (typeof WRITERS)[number]["role"]): Pool => (role === "the API" ? t.api.pool : role === "a worker" ? t.worker.pool : t.pool);
+	const paramsOf = (table: OwnedTable, owner: string | null): unknown[] => {
+		const { below, also } = INSERTS[table];
+		return also ? [bare[below], owner, bare[also]] : [bare[below], owner];
+	};
 
 	beforeAll(async () => {
 		t = await createTestDatabase(url as string);
@@ -292,17 +299,21 @@ describe.skipIf(!url)("the owner of a row (migration 006)", () => {
 
 	describe.each(WRITERS)("written by $role", ({ role, tables }) => {
 		it.each(tables)("a row of %s is accepted with the owner of the row it hangs off, and refused with another user", async (table) => {
-			const { below, sql } = INSERTS[table];
+			const { sql } = INSERTS[table];
+			// The API states the user the row is for: the policy of migration 008
+			// lets a row of that user through, and it is the key that refuses it
+			// below a row of somebody else.
+			const statedBy = (owner: string): string | undefined => (role === "the API" ? owner : undefined);
 
-			expect(await attempt(poolOf(role), sql, [bare[below], alice])).toBeNull();
-			expect(await attempt(poolOf(role), sql, [bare[below], bob])).toMatch(new RegExp(`violates foreign key constraint "${table}_same_owner"`));
+			expect(await attempt(poolOf(role), sql, paramsOf(table, alice), statedBy(alice))).toBeNull();
+			expect(await attempt(poolOf(role), sql, paramsOf(table, bob), statedBy(bob))).toMatch(new RegExp(`violates foreign key constraint "${table}_same_owner"`));
 		});
 	});
 
 	it.each(TABLES)("a row of %s without an owner is refused", async (table) => {
-		const { below, sql } = INSERTS[table];
+		const { sql } = INSERTS[table];
 
-		expect(await attempt(t.pool, sql, [bare[below], null])).toMatch(/null value in column "owner_id"/);
+		expect(await attempt(t.pool, sql, paramsOf(table, null))).toMatch(/null value in column "owner_id"/);
 	});
 
 	it.each(OWNED)("a row of $table cannot be handed to another user", async ({ table, key }) => {

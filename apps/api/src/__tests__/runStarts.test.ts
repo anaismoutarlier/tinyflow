@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi, afterEach } from "vitest";
 import type { Express } from "express";
 import request from "supertest";
-import { createTestDatabase, type TestDatabase } from "@tinyflow/database/testing";
+import { assertWorkerSeesEveryRow, createTestDatabase, type TestDatabase } from "@tinyflow/database/testing";
 import type { NodeRegistry } from "@tinyflow/engine";
 import { ApiErrorResponseSchema, RunStartResponseSchema, type WorkflowDefinition, type WorkflowEdge, type WorkflowMetadata, type WorkflowNode } from "@tinyflow/schemas";
 import { WorkflowWorker } from "@tinyflow/worker";
@@ -340,6 +340,8 @@ describe.skipIf(!url)("run start routes", { timeout: 30_000 }, () => {
 
 	/** Lets a real worker process jobs until the run is over, and returns the status the run ended with. */
 	async function work(runId: string): Promise<string> {
+		// Without this, a worker that is shown no row is waited for until the deadline below.
+		await assertWorkerSeesEveryRow(t);
 		const worker = new WorkflowWorker({ store: t.worker.db, registry, logger: { log: () => {} }, log: () => {}, retryDelayMs: 0, pollIntervalMs: 5 });
 		const deadline = Date.now() + 20_000;
 		for (;;) {

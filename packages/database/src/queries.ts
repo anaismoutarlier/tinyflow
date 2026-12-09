@@ -379,9 +379,9 @@ export interface StepDetail extends StepRecord {
 
 /**
  * The setting in which a transaction says whose rows it works on: the id of
- * the user, for that transaction only (see `asUser`). Nothing in the database
- * reads it yet. The policies of row-level security compare `owner_id` with it
- * (PHASE_3_PLAN.md, R6).
+ * the user, for that transaction only (see `asUser`). The policies of
+ * row-level security compare `owner_id` with it (migration 008): the API's
+ * role reaches the rows of the user stated here, and no row when nobody is.
  */
 export const USER_ID_SETTING = "tinyflow.user_id";
 

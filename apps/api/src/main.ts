@@ -117,7 +117,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     }
   });
 
-  // Asked once: a role that can do more than the API needs is reported, not refused.
+  // Asked once: a role that can do more than the API needs, or that is shown no row of a table it works on, is reported, not refused.
   checkRole(db)
     .then((warnings) => warnings.forEach((warning) => console.warn(`! ${warning}`)))
     .catch((error) => console.warn(`! Could not check the database role: ${error instanceof Error ? error.message : error}`));

@@ -45,7 +45,7 @@ async function shutdown(signal: string): Promise<void> {
 process.on("SIGTERM", () => void shutdown("SIGTERM"));
 process.on("SIGINT", () => void shutdown("SIGINT"));
 
-// Asked once: a role that can do more than the worker needs is reported, not refused.
+// Asked once: a role that can do more than the worker needs, or that is shown no row of a table it works on, is reported, not refused.
 checkRole(pool)
 	.then((warnings) => warnings.forEach((message) => log({ level: "warn", message, workerId: worker.workerId })))
 	.catch((error) =>
