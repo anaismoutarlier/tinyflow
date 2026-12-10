@@ -388,6 +388,7 @@ Added on 2026-12-04, after a review of what protects the database. It comes befo
 - The paths that run without a user get their own narrow rules: login and session lookup in the API, and the worker.
 - A test that fails when a table has no policy, so a table added later cannot be forgotten.
 - Done: a query sent with the API's role and without an owner filter returns only the current user's rows, and none when no user is stated. The complete test suite passes with the policies switched on.
+- Status (2026-12-09): implemented and under review. The walk-through that shows the criterion in `psql`, with its output, is in [PHASE_3_HANDOFF.md](PHASE_3_HANDOFF.md#the-walk-through); the suite has 2,381 tests and passes as the API's and the worker's roles.
 
 ### Phase 4 — Actions and reliability (2 weekends)
 

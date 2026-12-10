@@ -26,7 +26,7 @@ TinyFlow gives you **at-least-once** execution. It does not, and cannot, guarant
 
 ## Project status
 
-TinyFlow is being built in phases. Phase 1 (the engine, without a UI) and Phase 2 (the HTTP API) are implemented and under review.
+TinyFlow is being built in phases. Phase 1 (the engine, without a UI), Phase 2 (the HTTP API), and Phase 3 (row-level security in PostgreSQL) are implemented and under review.
 
 | Area | State |
 | --- | --- |
@@ -38,15 +38,16 @@ TinyFlow is being built in phases. Phase 1 (the engine, without a UI) and Phase 
 | Worker: multi-step runs, branching, retries, recovery after a crash | ✅ Working |
 | Setup wizard, admin login, database-backed sessions | ✅ Working |
 | Separate database roles for the API and the worker, a limit on failed logins, `Secure` session cookies | ✅ Working |
+| Row-level security: PostgreSQL shows the API only the rows of the user a request is made for | ✅ Working |
 | Workflow endpoints: create, list, rename, archive, save a draft, validate, publish, versions, node catalog | ✅ Working |
 | Run endpoints: start, test-run a draft, rerun, cancel, run history, steps with their attempts | ✅ Working |
-| Docker Compose stack (Postgres, API, worker) | 🚧 Worked before the Phase 1 worker rewrite; not yet started again with the Phase 1 and Phase 2 code |
+| Docker Compose stack (Postgres, API, worker) | 🚧 Worked before the Phase 1 worker rewrite; not yet started again with the code of Phases 1 to 3 |
 | Branches that join again (Merge) | 📋 Planned; rejected by validation today |
 | HTTP Request, Delay, Webhook, and Schedule nodes | 📋 Planned |
 | Per-node retry policies with backoff (today: 3 attempts, 5 seconds apart) | 📋 Planned |
 | Visual editor and run inspector | 📋 Planned |
 
-In practice: you can create an admin, log in, write a workflow as JSON, publish it, start it, and read what every step did, all with `curl`; [Using the API](#using-the-api) shows how. This was last run for real with the API and the worker started from source against a PostgreSQL container. The Compose stack of the quick start has not been started with the current code yet, so treat the quick start as untested until that row of the table changes. What the engine guarantees, and what it does not, is listed in the [Phase 1 checkpoint](docs/PHASE_1_CHECKPOINT.md); the same for the API, with the requests and their complete output, in the [Phase 2 checkpoint](docs/PHASE_2_CHECKPOINT.md).
+In practice: you can create an admin, log in, write a workflow as JSON, publish it, start it, and read what every step did, all with `curl`; [Using the API](#using-the-api) shows how. This was last run for real with the API and the worker started from source against a PostgreSQL container. The Compose stack of the quick start has not been started with the current code yet, so treat the quick start as untested until that row of the table changes. What the engine guarantees, and what it does not, is listed in the [Phase 1 checkpoint](docs/PHASE_1_CHECKPOINT.md); the same for the API, with the requests and their complete output, in the [Phase 2 checkpoint](docs/PHASE_2_CHECKPOINT.md). What row-level security does and does not do, shown with two users in `curl` and in `psql`, is in the [Phase 3 handoff](docs/PHASE_3_HANDOFF.md#the-walk-through).
 
 ## Quick start
 
@@ -72,7 +73,7 @@ docker compose run --rm setup
 docker compose up -d api worker
 ```
 
-Step 1 needs three database passwords because TinyFlow connects to PostgreSQL as three roles. `POSTGRES_USER` owns the tables, and only the setup step connects as it. The API connects as `tinyflow_api` and the worker as `tinyflow_worker`; each may read and write the tables it needs and nothing else, and neither can change the schema. The setup step creates the two roles and sets their passwords from `.env`. A role password needs at least 8 characters and may contain only letters, digits, and `-` `.` `_` `~`, because Compose puts it into a connection string unchanged; `openssl rand -hex 24` makes a good one. Compose refuses to start anything while one of the required values is missing from `.env`, and says which.
+Step 1 needs three database passwords because TinyFlow connects to PostgreSQL as three roles. `POSTGRES_USER` owns the tables, and only the setup step connects as it. The API connects as `tinyflow_api` and the worker as `tinyflow_worker`; each may read and write the tables it needs and nothing else, and neither can change the schema. Within those tables PostgreSQL shows the API only the rows of the user a request is made for (row-level security), so a query that forgot to ask for one user's rows would still get no others. The worker runs the jobs of every user and sees every row of its tables. The setup step creates the two roles and sets their passwords from `.env`. A role password needs at least 8 characters and may contain only letters, digits, and `-` `.` `_` `~`, because Compose puts it into a connection string unchanged; `openssl rand -hex 24` makes a good one. Compose refuses to start anything while one of the required values is missing from `.env`, and says which.
 
 The API listens on <http://localhost:3000>. Check that it is up and log in:
 
@@ -97,6 +98,8 @@ docker compose build
 docker compose run --rm setup
 docker compose up -d api worker
 ```
+
+A migration can change what the services have to send, so the API and the worker of the old version do not work against the migrated database: between the second command and the third, requests fail and runs are not carried on. Run `docker compose stop api worker` first to avoid that; nothing is lost either way, and a run that was under way is carried on by the new worker. The migrations of row-level security (`006` to `008`) are of that kind. They need nothing new in `.env`, and logins from before stay valid.
 
 To change a database role's password, change it in `.env`, then run `docker compose run --rm setup` and `docker compose up -d api worker` again: the setup step sets the password in the database, and the second command restarts the service with it.
 
@@ -131,7 +134,7 @@ The quick start is set up for one machine. For anything reachable by others:
 - **Serve the API over HTTPS and remove `COOKIE_SECURE=false`.** TinyFlow does not terminate TLS itself; put a reverse proxy in front of it. Without the setting, the session cookie is marked `Secure` and never travels over plain HTTP. The API logs a warning at startup for as long as `COOKIE_SECURE=false` is set.
 - **Set `TRUST_PROXY` when there is a reverse proxy.** After 10 failed logins within 15 minutes from one client address, the API answers further logins from that address with `429` (`RATE_LIMITED`) and a `Retry-After` header, right password or not, until the oldest failure is 15 minutes old. Behind a proxy that is not named in `TRUST_PROXY`, every client has the proxy's address, and ten failures by anyone lock everyone out. The limit slows down guessing from one address; it does not stop an attacker with many addresses, so the admin password still has to be a strong one.
 - **Encrypt the connection to a PostgreSQL on another machine.** Compose keeps the database on its own network without a published port, and the services reach it unencrypted there. For a database elsewhere, add `?sslmode=verify-full` to each connection string: the connection is then encrypted and the server's certificate checked against the certificate authorities Node.js trusts (add `&sslrootcert=/path/to/ca.pem` for a private one). `sslmode=no-verify` encrypts without checking who answers and is not a substitute.
-- **Keep the three passwords apart.** A service that is given `DATABASE_URL` instead of its own connection string still works, but as the owner of the tables; the API and the worker log a warning at startup when the role they are connected as is a superuser or may create tables.
+- **Keep the three passwords apart.** A service that is given `DATABASE_URL` instead of its own connection string still works, but as the owner of the tables, and PostgreSQL does not keep the owner to one user's rows. The API and the worker log a warning at startup when the role they are connected as is a superuser, may create tables, or is one that row-level security does not apply to.
 
 What the role names mean for a shared server: `tinyflow_api` and `tinyflow_worker` are fixed names, and roles belong to a PostgreSQL server, not to a database. Two TinyFlow installations on one server share them and their passwords. The role that runs the setup step must be allowed to create roles (`CREATEROLE`, or a superuser, which the Postgres container's `POSTGRES_USER` is).
 
@@ -307,13 +310,13 @@ export WORKER_DATABASE_URL=postgresql://tinyflow_worker:<worker role password>@l
 pnpm --filter @tinyflow/worker dev
 ```
 
-A service whose own variable is not set falls back to `DATABASE_URL` and says so with a warning at startup, since it then has the owner's rights. Leaving a role's password empty in the wizard skips that role, which is only useful together with that fallback.
+A service whose own variable is not set falls back to `DATABASE_URL` and says so with warnings at startup, since it then has the owner's rights and row-level security does not apply to it. Leaving a role's password empty in the wizard skips that role, which is only useful together with that fallback.
 
 ## Roadmap
 
 1. **Engine without a canvas** *(implemented, under review)* — versioned workflow JSON, DAG validation, core nodes, Postgres-backed run state, and a worker that recovers a run after a restart.
 2. **HTTP API** *(implemented, under review)* — create, edit, validate, and publish workflows; start runs by hand and test-run a draft; run history with step-by-step attempts; cancellation; separate database roles for the API and the worker.
-3. **Row-level security** — PostgreSQL itself returns only the rows of the user a request was made for, as a second line behind the ownership checks in the API.
+3. **Row-level security** *(implemented, under review)* — PostgreSQL itself returns only the rows of the user a request was made for, as a second line behind the ownership checks in the API.
 4. **Actions and reliability** — HTTP Request node, retries with backoff, durable delays, webhook trigger, idempotency, persisted step logs.
 5. **Visual product** — React Flow editor, node palette, configuration panel, run history, and step-by-step traces.
 6. **Scheduling and polish** — cron triggers, credential management, CI, and a public demo.
@@ -328,6 +331,7 @@ Later ideas include Merge, Switch, and For Each nodes, JSON Schema validation, e
 - [Database diagram](docs/database-diagram.md) — every table, foreign key, constraint, and index
 - [Phase 1 checkpoint](docs/PHASE_1_CHECKPOINT.md) — the engine: what is implemented, guarantees and non-guarantees, how to run the tests
 - [Phase 2 checkpoint](docs/PHASE_2_CHECKPOINT.md) — the HTTP API: every route, a walk-through with its output, guarantees and non-guarantees
+- [Phase 3 handoff](docs/PHASE_3_HANDOFF.md) — row-level security: a walk-through with two users and its output, what it costs, what an existing installation has to do
 
 The design documents describe the intended system and are ahead of the code in places. The [Project status](#project-status) table above reflects what is implemented.
 

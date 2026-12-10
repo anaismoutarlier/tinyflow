@@ -4,6 +4,8 @@
 
 This document is for whoever reviews the phase, and for whoever plans the next one. It says where the phase stands, what to review, the rules the work was done under and how to run things, and what Phase 3 starts from. Section 5 is the record of what each step found and of the decisions approved before it.
 
+**Changed since, by Phase 3 (note of 2026-12-09).** This document describes the end of Phase 2 and is otherwise left as written. Three things it names no longer exist as described: a test database has no `t.db` (the owner's side is `t.pool` only; sections 3 and 4); `DatabaseClient.createRun` is the test helper `seedRun` in `packages/database/src/testing.ts` (sections 4 and 5); and the API's role no longer reads `users` or `sessions` itself (sections 4 and 5, step 8). Section 4 is where Phase 3 started from, not where things are: [PHASE_3_HANDOFF.md](PHASE_3_HANDOFF.md) has the current state.
+
 | Document                                                | Use it for                                                                                                   |
 | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
 | [PHASE_2_CHECKPOINT.md](PHASE_2_CHECKPOINT.md)          | What the code does today, guarantees and non-guarantees, test counts, and the `curl` walk-through with its output |

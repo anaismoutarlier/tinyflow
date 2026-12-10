@@ -174,6 +174,8 @@ registry.register(endNode);
 
 Separate `step_executions` from `step_attempts`: one HTTP step might need three attempts before succeeding, while the UI still shows one logical step with a three-attempt history.
 
+**Every row names its owner.** Each of these tables has an `owner_id`, and so do `draft_snapshots` and `sessions`. `workflows`, `sessions`, and `credentials` had the column from the start; migration `006` (Phase 3) added it to the other eight, `NOT NULL` and filled from the parent row. A composite foreign key ties it to the owner of the parent: a draft, a version, a snapshot, a run, and a trigger delivery to their workflow's; a step to its run's; an attempt and a job to their step's. A row therefore cannot belong to another user than the row above it, and the owner of a row below a workflow cannot be changed. The policies of row-level security compare this one column with the user a transaction has stated (section 12.1), and `runs (owner_id, created_at DESC, id DESC)` is the index behind the run list across workflows (section 11.4). Every column, key, and index is in [database-diagram.md](database-diagram.md).
+
 ### Run state machine
 
 ```text
@@ -273,9 +275,9 @@ The HTTP API is the only way to manage and start workflows. The visual editor, `
 
 ### 11.1 Role and layering
 
-- The API validates, authorizes, reads, and writes. It never executes a node, claims a job, or changes the state of a step. Starting a run means inserting the run, its trigger step, and one job in a single transaction (`DatabaseClient.createRun`); a worker does the rest.
+- The API validates, authorizes, reads, and writes. It never executes a node, claims a job, or changes the state of a step. Starting a run means inserting the run, its trigger step, and one job in a single transaction (`DatabaseClient.startRun`, `createTestRun`, or `rerunRun`); a worker does the rest.
 - Routes live in one router per resource (`workflows`, `runs`, `nodeTypes`), built like the existing `createAuthRouter`. A handler parses the request, calls one `DatabaseClient` method, and shapes the response.
-- SQL stays in `packages/database`. Every query that reads or changes a workflow or a run takes the owner's user ID as a parameter. There is no unscoped variant a route could call by mistake.
+- SQL stays in `packages/database`. Every query that reads or changes a workflow or a run takes the owner's user ID as a parameter. There is no unscoped variant a route could call by mistake. Since Phase 3 each of these methods also states that user to PostgreSQL at the start of its transaction, and the database shows the transaction no other user's rows (section 12.1).
 - Structural validation is `validateWorkflow(definition, registry)` from `packages/engine`, with the registry filled by `registerBuiltinNodes`. The API process holds a registry for validation and for the node catalog, and never calls `execute`.
 - Request and response schemas are Zod schemas in `packages/schemas`, so the web app can reuse them in Phase 5.
 
@@ -394,7 +396,7 @@ The codes are those of `GraphValidator`: `NO_TRIGGER`, `MULTIPLE_TRIGGERS`, `TRI
 - **An attempt** is `{ attemptNo, status, startedAt, finishedAt, errorCode, error }`, listed by `attemptNo`. `status` is `running`, `succeeded`, `failed_retryable`, or `failed_terminal`. A step that is waiting for a retry is `failed_retryable`, as its last attempt is; neither has ended the run.
 - **The step list is not paged**, the one exception to the collection rule: a run has at most one step per node, and a run view wants all of them. It takes no query parameter; any is a `400`.
 - **The step detail** adds `input` and `output`, `null` for none. On a run of the caller, a step ID that is unknown, is not a UUID, or belongs to another run is a `404` "Step not found". A run that does not exist or belongs to someone else is "Run not found" on all four routes, whatever the step ID.
-- **Known limit: the list across workflows has no index.** `runs (workflow_id, created_at DESC, id)` serves the list of one workflow. Without `workflowId`, the runs of the caller's workflows are read and sorted for every page. Measured on 200,000 runs of two owners: about 20 ms for a page across workflows, 0.2 ms for a page of one workflow. An index on `runs (created_at DESC, id DESC)` would help only while one owner holds most of the runs; an owner column on `runs` is what a deployment with many owners would need. Neither is part of Phase 2.
+- **Two indexes serve the list.** `runs (workflow_id, created_at DESC, id DESC)` serves the list of one workflow, `runs (owner_id, created_at DESC, id DESC)` the list across workflows. Both are read in the order of the list, so a page costs the rows of that page wherever in the list it is. Measured on 200,000 runs of two owners (2026-12-09): 0.2 to 0.3 ms for a page across workflows, 0.1 to 0.2 ms for a page of one workflow. The second index and the owner column it needs came with Phase 3 (migration `006`); at the end of Phase 2 the list across workflows was a known limit, read and sorted in full for every page, at about 20 ms on the same data.
 
 **Cancellation.** An endpoint that only set `runs.cancellation_requested_at` would promise something the system does not do, so the phase includes the other half:
 
@@ -456,7 +458,7 @@ One migration (`004`):
 
 Whether a run is a test run follows from which of the two references is set; there is no separate column that could disagree with it.
 
-New `DatabaseClient` methods, each with tests against a real PostgreSQL: `createWorkflow`, `listWorkflows`, `getWorkflow`, `updateWorkflow`, `getDraft`, `saveDraft`, `publishDraft`, `listVersions`, `getVersion`, `startRun`, `createTestRun`, `rerunRun`, `listRuns`, `getRun`, `listSteps`, `getStep`, `cancelRun`. The three start methods take the owner, the optional idempotency key, and (for a rerun) the run to repeat; `createRun` keeps its Phase 1 signature for the queue tests; the four share one insert. `loadStepContext` changes for snapshots; `beginAttempt`, `completeStep`, and `failStep` change for cancellation.
+New `DatabaseClient` methods, each with tests against a real PostgreSQL: `createWorkflow`, `listWorkflows`, `getWorkflow`, `updateWorkflow`, `getDraft`, `saveDraft`, `publishDraft`, `listVersions`, `getVersion`, `startRun`, `createTestRun`, `rerunRun`, `listRuns`, `getRun`, `listSteps`, `getStep`, `cancelRun`. The three start methods take the owner, the optional idempotency key, and (for a rerun) the run to repeat; the three share one insert. (`createRun`, the Phase 1 method that the queue tests used to seed a run, was kept through Phase 2. It names no owner, so it left `DatabaseClient` in Phase 3 and is the test helper `seedRun` in `packages/database/src/testing.ts`.) `loadStepContext` changes for snapshots; `beginAttempt`, `completeStep`, and `failStep` change for cancellation.
 
 ### 11.7 Endpoints of later phases
 
@@ -507,30 +509,30 @@ Proposed on 2026-11-29 and approved on 2026-12-01, each as recommended; none is 
 | Arbitrary code execution              | No Code node in v1                                                                                           |
 | The database reached without the API  | PostgreSQL on a private network only, a password per role, TLS when the database is not local (section 12.1) |
 | A compromised API or worker process   | Database roles of their own that cannot change the schema and reach only the tables they need (section 12.1) |
-| A query that forgets its owner filter | Row-level security (Phase 3)                                                                                 |
+| A query that forgets its owner filter | Row-level security: the API's role is shown only the rows of the user its transaction states (section 12.1)  |
 | Password guessing at the login        | bcrypt, one answer for an unknown user and a wrong password, a limit on failed logins (section 12.1)        |
 
 For a public demo, do not allow anonymous users to send arbitrary outbound HTTP requests. Use mocked endpoints or a strict allowlist.
 
 ### 12.1 Database access
 
-Reviewed on 2026-12-04, at the end of Phase 2 step 7; this section describes the state after step 8 (access hardening), built the same day. What stands between a caller and the data:
+Reviewed on 2026-12-04, at the end of Phase 2 step 7. This section describes the state after step 8 of that phase (access hardening), built the same day, and after Phase 3 (row-level security), finished on 2026-12-09. What stands between a caller and the data:
 
 | Layer      | What it does | What it does not do |
 | ---------- | ------------ | ------------------- |
 | Network    | In `docker-compose.yml` the `postgres` service publishes no port. Only the `api`, `worker`, and `setup` containers reach it, and only `api` publishes one. A connection string with `sslmode=verify-full` encrypts the connection and checks the server's certificate. | A PostgreSQL that runs on the host for development listens on `localhost:5432`; the passwords are then the only protection. TLS is not enforced: a connection string without `sslmode` connects unencrypted, also to a remote host. |
-| Credential | Three roles, each with a password of its own from `.env`, which is neither in git nor in the image. The owner of the tables is used by the setup wizard only. The API connects as `tinyflow_api`, the worker as `tinyflow_worker`: no superuser, no schema changes, and only the table privileges listed below. | A service that is given the owner's connection string runs with the owner's rights; it logs a warning at startup and is not refused. Within its tables, a role reads and writes every user's rows. |
-| API        | The session check comes before anything else under `/api`. Every `DatabaseClient` method a route calls takes the owner's ID and filters on it. All values are bound parameters. Strict schemas, size limits. | The owner filter is application code. No policy backs it: PostgreSQL would run a query written without it (Phase 3). |
+| Credential | Three roles, each with a password of its own from `.env`, which is neither in git nor in the image. The owner of the tables is used by the setup wizard only. The API connects as `tinyflow_api`, the worker as `tinyflow_worker`: no superuser, no schema changes, and only the table privileges listed below. | A service that is given the owner's connection string runs with the owner's rights; it logs warnings at startup and is not refused. A privilege names a table and a command, not rows; the rows are the next layer. |
+| Rows       | Row-level security on the twelve tables that have an `owner_id`. PostgreSQL shows the API's role the rows of the user its transaction has stated and no others, whatever the statement's `WHERE` says, and refuses a row written for another user. With no user stated it shows none. The API's role has no privilege on `users` and `sessions`; five functions hand it one user or one session at a time. | It does not check that the stated user is the right one: the API's role can state any user, and the session check is what decides. It does not limit the worker, whose policy reaches every row of its six tables, and it does not apply to the owner of the tables or to a superuser. |
+| API        | The session check comes before anything else under `/api`. Every `DatabaseClient` method a route calls takes the owner's ID, states it to PostgreSQL for its transaction, and filters on it. All values are bound parameters. Strict schemas, size limits. | The session check and the owner filter are application code. A query written without the filter now finds only the stated user's rows; a method that stated the wrong user would have nothing behind it. |
 | Login      | bcrypt (cost 12), the same answer and the same bcrypt work for an unknown user and a wrong password, a session token stored only as its SHA-256 hash, an `httpOnly`, `SameSite=Lax`, and `Secure` cookie, and a limit on failed logins per client address. | The limit does not stop an attacker with many addresses. `COOKIE_SECURE=false` takes `Secure` off for `http://localhost`, and nothing checks that it is used only there. |
 
-Two paths to the data are not routes, by design: the worker (its queue methods `claimJob`, `beginAttempt`, `loadStepContext`, `completeStep`, and `failStep` take no owner) and the setup wizard (migrations, role passwords, the admin user). Whoever holds the owner's `DATABASE_URL` has everything; whoever holds the API's or the worker's connection string has the rows of the tables below.
+Two paths to the data are not routes, by design: the worker (its queue methods `claimJob`, `beginAttempt`, `loadStepContext`, `completeStep`, and `failStep` take no owner) and the setup wizard (migrations, role passwords, the admin user). Whoever holds the owner's `DATABASE_URL` has everything. Whoever holds the worker's connection string has every user's rows in the worker's six tables. Whoever holds the API's has the rows of each user whose ID they can state, and `login_lookup` answers the ID and the password hash for a username they know; they cannot list the users, the hashes, or the sessions.
 
-**The roles.** Migration `005_access_hardening.sql` creates `tinyflow_api` and `tinyflow_worker` when they do not exist, without a login, and grants them `USAGE` on the schema and these privileges. It also revokes `CREATE` on the schema from `PUBLIC`.
+**The roles.** Migration `005_access_hardening.sql` creates `tinyflow_api` and `tinyflow_worker` when they do not exist, without a login, and grants them `USAGE` on the schema and privileges on the tables. It also revokes `CREATE` on the schema from `PUBLIC`. Migration `007_login_functions.sql` (Phase 3) takes the API's privileges on `users` and `sessions` away again. What the two roles have since:
 
 | Table | `tinyflow_api` | `tinyflow_worker` |
 | ----- | -------------- | ----------------- |
-| `users` | `SELECT` | none |
-| `sessions` | `SELECT`, `INSERT`, `UPDATE`, `DELETE` | none |
+| `users`, `sessions` | none (five functions, below) | none |
 | `login_failures` | `SELECT`, `INSERT`, `DELETE` | none |
 | `workflows`, `workflow_drafts` | `SELECT`, `INSERT`, `UPDATE` | none |
 | `workflow_versions`, `draft_snapshots` | `SELECT`, `INSERT` | `SELECT` |
@@ -541,12 +543,12 @@ Two paths to the data are not routes, by design: the worker (its queue methods `
 | `trigger_deliveries` | `SELECT`, `INSERT`, `UPDATE` | none |
 | `credentials`, `schema_migrations` | none | none |
 
-- **Each of the 46 privileges is needed.** Taken away one at a time, every one of them makes tests of the API or the worker suite fail (measured on 2026-12-04). The suites themselves connect as the two roles: `createTestDatabase` hands out a pool for each role besides the owner's, and only seeding uses the owner's. `packages/database/src/__tests__/roles.test.ts` pins the table above, privilege by privilege, and what is refused: schema changes, `TRUNCATE`, creating roles, and every table marked "none".
-- **What the grants still allow.** The API's role can cancel runs, which is why it updates `step_executions` and `step_attempts` and deletes `jobs`. Neither role can delete a workflow, a version, a run, or a step; neither can write `users`, so a compromised API cannot create an admin or change a password hash. It can read the password hashes, which the login needs.
+- **Each of the 41 privileges is needed.** Migration `005` granted 46. Taken away one at a time, every one of them made tests of the API or the worker suite fail (measured on 2026-12-04). Migration `007` revoked five from the API's role, its `SELECT` on `users` and its four on `sessions`, which leaves the API 27 and the worker 14. The suites themselves connect as the two roles: `createTestDatabase` hands out a pool for each role besides the owner's, and only seeding uses the owner's. `packages/database/src/__tests__/roles.test.ts` pins the table above, privilege by privilege, and what is refused: schema changes, `TRUNCATE`, creating roles, and every table marked "none".
+- **What the grants still allow.** The API's role can cancel runs, which is why it updates `step_executions` and `step_attempts` and deletes `jobs`. Neither role can delete a workflow, a version, a run, or a step; neither can read or write `users`, so a compromised API cannot create an admin, change a password hash, or list the users and their hashes. It gets the hash of one user at a time, for a username it names, which the login needs.
 - **Roles belong to the server, grants to the schema the migration ran in.** The role names are fixed. Two installations on one PostgreSQL server share the two roles and their passwords. A later migration that adds a table must grant on it; nothing is granted by default.
 - **How a role gets its login.** The setup wizard, after the migrations, runs `ALTER ROLE … LOGIN PASSWORD …` for each role whose password it was given (`TINYFLOW_API_DB_PASSWORD`, `TINYFLOW_WORKER_DB_PASSWORD`, or a prompt), on every run, so a second run changes a password. A role without a password is left as it is. The statement carries the password; a server that logs statements logs it. The role that runs the wizard needs `CREATEROLE` (the `postgres` image's user is a superuser). A role password has at least 8 characters from `A–Z a–z 0–9 - . _ ~`, because `docker-compose.yml` puts it into a connection string unchanged.
 - **Which connection string a process reads.** The CLI and the migrations: `DATABASE_URL`, the owner's. The API: `API_DATABASE_URL`; the worker: `WORKER_DATABASE_URL`; each falls back to `DATABASE_URL` when its own is not set. Under compose there is no fallback in practice: the file gives each service only its own string and refuses to start without the two passwords. The fallback is for a process started by hand or by another orchestration.
-- **The check at startup.** The API and the worker ask PostgreSQL once who they are (`checkRole`) and log a warning when the role is a superuser or may create tables in its schema. They start either way.
+- **The check at startup.** The API and the worker ask PostgreSQL once who they are (`checkRole`) and log a warning for each thing that is wrong with the role. A role that can do too much: a superuser, or a role that may create tables in its schema; and a role that row-level security does not apply to (a superuser, a role with `BYPASSRLS`, the owner of the tables). A process started with only `DATABASE_URL` as the `postgres` user gets both. A role that reaches too little: one with a privilege on a table that has row-level security and no policy for it. PostgreSQL shows such a role no row and reports no error, so a worker in that state would look idle; the warning names the tables. The services start either way.
 
 **TLS.** No code sets an `ssl` option; the connection string decides. With `pg` 8.23.1, `sslmode=verify-full` means an encrypted connection with the certificate checked against the certificate authorities Node.js trusts, or against `sslrootcert`. The same holds today for `prefer`, `require`, and `verify-ca`, and `pg` warns that its next major version will weaken those three to what libpq does; `verify-full` is therefore the one to write. `sslmode=no-verify` encrypts without checking the certificate. A test pins these readings. No real TLS connection has been made yet; the first is at deployment (Phase 6).
 
@@ -561,16 +563,34 @@ Two paths to the data are not routes, by design: the worker (its queue methods `
 
 **The cookie.** `Secure` unless `COOKIE_SECURE=false`; `NODE_ENV` is no longer looked at. Any other value than `true`, `false`, or empty stops the API at startup. Compose passes the variable through without a default; `.env.example` sets `false` for the quick start on `http://localhost`, and the API logs a warning while it is off.
 
-**Phase 3: row-level security.** The owner check moves into PostgreSQL as a second line behind the filters in the queries, which stay (two independent checks, and the queries remain correct for a role that policies do not apply to).
+**Row-level security (Phase 3).** PostgreSQL makes the owner check as well, as a second line behind the filters in the queries, which stay: two independent checks, and the queries remain correct for a role that policies do not apply to. Three migrations built it. The tables, the functions, and the policies are listed in full in [database-diagram.md](database-diagram.md#row-level-security), the decisions behind them (R1 to R12) are in [PHASE_3_PLAN.md](PHASE_3_PLAN.md), and [PHASE_3_HANDOFF.md](PHASE_3_HANDOFF.md) shows all of it by hand, with the output.
 
-- **Which tables.** All that hold a user's data. `workflows`, `credentials`, and `sessions` carry `owner_id`. `workflow_drafts`, `workflow_versions`, `draft_snapshots`, `runs`, and `trigger_deliveries` belong to a workflow; `step_executions`, `step_attempts`, and `jobs` belong to a run. `users` holds the password hashes.
-- **How the API says who is asking.** Once per transaction, with a transaction-local setting (`set_config(…, true)`), so that a pooled connection never carries one request's user into the next. A policy compares a row's owner with that setting. A transaction that states no user sees no rows.
-- **Paths without a user.** The login reads `users` by username and the session check reads `sessions` by token hash before any user is known; the worker has none at all. Each gets a narrow rule of its own.
-- **A table cannot be forgotten.** A test reads the catalog and fails for a table without row-level security, so the tables of later phases (webhook tokens, step logs, credentials) get their policies when they are created.
+- **An owner on every table** (migration `006`). The twelve tables that hold a user's data each have an `owner_id` (section 7). A policy is therefore a comparison of one column and looks up no parent row.
+- **Login and sessions through functions** (migration `007`). The login reads a user by name and the session check reads a session by its token hash before any user is known, so a policy keyed on a user cannot serve them. The API has no privilege on `users` and `sessions` instead, and calls five functions: `login_lookup`, `session_create`, `session_validate`, `session_destroy`, and `sessions_delete_expired`. Each is `SECURITY DEFINER` with a pinned `search_path` and may be executed by `tinyflow_api` only. Each reaches one row, for the username or the hash it is given; the last one is the exception, deletes the expired sessions of every user, and is not called yet.
+- **The policies** (migration `008`). Row-level security is on for the twelve tables and forced on none. `api_own_rows`, for `tinyflow_api` on eleven of them: `owner_id` equals the user the transaction has stated. It holds for writing too: an `INSERT` for another user and an `UPDATE` that hands a row to another user are refused. `users` has no policy, as no service role is meant to read it. `worker_all_rows`, for `tinyflow_worker` on the six tables it has privileges on: every row. The worker takes the next job, whoever it belongs to, and has no user to state.
+- **How the API says who is asking.** `DatabaseClient.asUser` begins a transaction with `SELECT set_config('tinyflow.user_id', $1, true)`, and each of the seventeen methods that take an owner's ID runs inside it. The setting lasts for that transaction, so a pooled connection never carries one request's user into the next. A statement outside such a transaction finds no row and can add none; PostgreSQL does not report the first as an error.
+- **What it does not apply to.** The role that owns the tables (the migrations, the setup wizard, and the five functions run as it), a superuser, and a role with `BYPASSRLS`. The check at startup tells a service that connects as one of them.
+- **A table cannot be forgotten.** `packages/database/src/__tests__/catalog.test.ts` has one line per table and per function and compares the whole catalog with its list. It fails for a table that is not listed, for a table of a user's data without row-level security, and for a policy or a function that differs from its line, so the tables of later phases (webhook tokens, step logs) get their policies when they are created. `rls.test.ts` shows what the policies do, table by table, as each role.
+- **The tests were tested.** Each policy was dropped in turn, each policy of the API was opened to every row, and row-level security was switched off on each table: 40 changes, with the suites run after each, and every one was noticed. A policy that is opened is noticed by these two files only. The 737 tests of the API pass on such a database, because every query still has its filter.
 
-To decide in the plan of that phase, before any code: how a table without `owner_id` gets its policy (a lookup of the parent row in the policy, or an owner column copied onto each table, which costs a migration and buys a cheaper check); whether the worker's role is exempt (`BYPASSRLS`) or gets policies of its own; how login and session lookup work before a user is known; what the methods that are a single statement today do (they run on the pool without a transaction); and what the policies cost on the list queries, measured.
+**What it costs.** Measured on 2026-12-09 on a database built by the migrations, with two users, 80 workflows, 200,000 runs, 400,000 steps, and as many attempts, on a PostgreSQL 16 on the same machine. The first table is the execution time of the statements `DatabaseClient` sends, as `tinyflow_api` with the user stated and as the owner of the tables, to whom no policy applies.
 
-What it will not do: protect against someone who holds the migration role's password, or the worker's if the worker is exempt. It turns "every query must remember the filter" into "a query that forgets it returns nothing".
+| Statement | `tinyflow_api`, user stated | Owner of the tables |
+| --------- | --------------------------- | ------------------- |
+| Run list across workflows, a page of 50 | 0.18 – 0.31 ms | 0.15 – 0.18 ms |
+| Run list of one workflow, a page of 50 | 0.12 – 0.15 ms | 0.10 – 0.13 ms |
+| Steps of one run | 0.17 – 0.23 ms | 0.18 – 0.36 ms |
+| Workflow list, 40 workflows | 0.27 – 0.38 ms | 0.21 – 0.28 ms |
+| One workflow | 0.06 – 0.10 ms | 0.05 – 0.10 ms |
+| The run list with its owner filter taken out | 0.18 – 0.28 ms, the stated user's runs | 52 – 57 ms, the runs of both users |
+| `count(*)` of `step_executions` | 46 – 48 ms, counts 200,000 | 14 – 16 ms, counts 400,000 |
+
+- **The queries of the API cost what they cost before,** within a few hundredths of a millisecond. Each reads by a key or a page of an index, and the policy's condition is one more comparison on the rows it reads.
+- **A query that forgets its filter is served by the policy,** from the same index (`idx_runs_owner_created`). As the owner of the tables the same statement reads and sorts every run.
+- **A statement that reads a whole table pays for every row:** three times as long for half the rows. No statement of the API does that.
+- **Stating the user is the cost that shows.** A method that was one statement is four round trips: `BEGIN`, the `set_config`, the statement, `COMMIT`. Through `pg` on the same machine, the median of 2,000 calls: 0.6 to 0.85 ms for one statement on the pool, 1.7 to 1.9 ms for the four, 1.7 to 2.1 ms for `getWorkflow`, 2.4 to 2.9 ms for `listRuns` across workflows. That is 1.0 to 1.2 ms per call of a method. A route that calls two methods pays twice, and a database on another host makes each of the three added round trips as long as the way there.
+
+**What it does not do.** It does not protect against someone who holds the owner's password, and whoever holds the worker's reaches every user's rows in the worker's six tables. It does not check that the API states the right user: the API's role can state any user, and the session check decides whose ID a request carries. It turns "every query must remember the filter" into "a query that forgets it finds the rows of the stated user only, and none when no user is stated".
 
 ## 13. Deployment on Render
 
@@ -610,7 +630,7 @@ The phases are the ones in [spec.md §14](spec.md#14-roadmap). An earlier versio
 
 ### Phase 3 — Row-level security
 
-Added on 2026-12-04 (section 12.1). It comes before the phases that add tables.
+Added on 2026-12-04 (section 12.1). It comes before the phases that add tables. Implemented with migrations `006` to `008` and finished on 2026-12-09; section 12.1 describes the result.
 
 - Policies on every table that holds a user's data; the API's role is subject to them.
 - The user of a request stated once per transaction; the owner filters stay in the queries.

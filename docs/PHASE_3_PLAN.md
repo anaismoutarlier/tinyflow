@@ -1,6 +1,6 @@
 # Phase 3 — Row-Level Security: Implementation Plan
 
-**Status (2026-12-08): approved; steps 1 to 5 are done (step 5 with an addition of the same day), step 6 is next and waits for a go-ahead.** All twelve decisions in [section 3](#3-decisions-needed-before-coding) (R1–R12) were approved as recommended on 2026-12-04, and with them the full phase rather than a reduced one. The steps in [section 4](#4-steps) follow the recommendation in every row; what a step would have been under another answer to R1 or R3 is kept in the text for the record.
+**Status (2026-12-09): approved and implemented; all six steps are done, and the phase waits for its review.** The proof, the measurements, and what an existing installation has to do are in [PHASE_3_HANDOFF.md](PHASE_3_HANDOFF.md). All twelve decisions in [section 3](#3-decisions-needed-before-coding) (R1–R12) were approved as recommended on 2026-12-04, and with them the full phase rather than a reduced one. The steps in [section 4](#4-steps) follow the recommendation in every row; what a step would have been under another answer to R1 or R3 is kept in the text for the record.
 
 **Scope:** [spec.md §14](spec.md#14-roadmap) (Phase 3) and the outline in [system-design.md §12.1](system-design.md#121-database-access). The five points that outline leaves open are listed in [PHASE_2_HANDOFF.md §4](PHASE_2_HANDOFF.md). This document settles them, adds the choices that only became visible when reading the code and trying the policies on a scratch database, and gives the order of work.
 
@@ -295,6 +295,29 @@ Every step is test-first: the failing tests are written before the code. Every s
 - By hand, on a database of its own on the throwaway server, with the real processes and `psql`: the API as `tinyflow_api` with two users; `psql` as `tinyflow_api` without a user, with one, and with the other; a workflow run by the worker; the API started with only `DATABASE_URL` (the new warning).
 - The measurements of section 2.2 again, on the schema of the migrations.
 - Documents: [system-design.md §12.1](system-design.md#121-database-access) describes what exists (the policies, the functions, the new table of privileges, the numbers) and §11.4 loses its known limit if the index is in; `README.md` where it speaks of roles; [spec.md §14](spec.md#14-roadmap) (status); `docs/architecture-diagram.md` if a box changes; a handoff for Phase 3 in the form of Phase 2's, with the walk-through and its output and what an existing installation has to do.
+
+**Done 2026-12-09.** No code and no test changed in this step.
+
+- **The proof by hand** is in [PHASE_3_HANDOFF.md](PHASE_3_HANDOFF.md#the-walk-through) with its output, in five parts: the setup; two users through the API, each with a workflow that the worker ran, and five requests for the other user's rows that answer `404`; `psql` as `tinyflow_api` with statements that have no owner filter (no user stated: no row, `UPDATE 0`, an `INSERT` refused; one user stated: that user's rows; the same connection afterwards: none again; the other user stated: the other rows); `psql` as `tinyflow_worker` (the runs of both); the API started with only `DATABASE_URL` (the two warnings, and the answers still right).
+- **The measurements** of section 2.2 again, in the same document, on a database built by the setup wizard and filled with the data of that section (200,000 runs, 400,000 steps and attempts).
+    - The API's queries take 0.06 to 0.38 ms as `tinyflow_api` with a user stated, and 0.05 to 0.36 ms as the owner of the tables, to whom no policy applies. The run list across workflows takes 0.18 to 0.31 ms (section 2.2: 0.15 ms).
+    - The run list with its owner filter taken out takes 0.18 to 0.28 ms as the API's role and returns the stated user's runs; as the owner it takes 52 to 57 ms and returns everyone's.
+    - A statement that reads a whole table pays for every row: `count(*)` of `step_executions` takes 45 to 48 ms as the API's role and 14 to 16 ms as the owner (section 2.2: 43 ms).
+    - Stating the user costs 1.0 to 1.2 ms per call of a method (one statement 0.6 to 0.85 ms; `BEGIN`, `set_config`, the statement, `COMMIT` 1.74 to 1.90 ms). Section 2.2 measured 0.7 ms and step 4 measured 0.8 to 0.9 ms; one statement alone was slower by the same proportion on each of the three days.
+- **Documents.** `system-design.md` §12.1 (rewritten for what exists), §7, §11.1, §11.4 (the known limit is gone), §11.6, the table of risks, and §14; `README.md` (the roles and the upgrade); `spec.md` §14 (status); `architecture-diagram.md` (two boxes and three rows of the table; no new box or arrow); `database-diagram.md` (the wording of two sections); a note at the top of `PHASE_2_HANDOFF.md`; and the new `PHASE_3_HANDOFF.md`.
+- **Result.** 2,381 tests pass with a database and none is skipped; without one, 1,311 pass and 1,070 are skipped; `pnpm typecheck` is clean. All three were run again on 2026-12-09 at `bc2d168`.
+- **Judgment calls.**
+    - *The second user was inserted by hand,* as the owner of the tables, with a hash of the wizard's cost and the wizard's shape of row. The product creates one user (section 5).
+    - *`psql` ran inside the container and came in through the container's address.* From inside the container, `localhost` and `-U` connect without a password, which would not show that the role logs in with its own.
+    - *The proof shows more than the list above:* the `404`s between the two users; an `UPDATE` that would hand a row to the other user, refused; `users` and `sessions` refused and `login_lookup` answering; the worker's role in `psql`; and the owner-connected API still answering each user with their own rows, through the owner filters.
+    - *The measurements compare two roles on one schema* instead of the three variants of section 2.2: the owner of the tables is "no policies", and variants A and C were not built. The statements are the ones `DatabaseClient` sends, taken from a pool that records them, with a page of 50. Two lines were added: `count(*)` with no user stated.
+    - *Three errors of `psql` were moved up one line in the document.* With `-a` and both streams in one file, an error is printed after the echo of the next statement. The document says so.
+    - *The IDs in the bodies are printed as the names of shell variables* once they have been seen, as in the Phase 2 walk-through.
+    - *The README advises `docker compose stop api worker` before the setup step of an upgrade.* It follows from what each migration does to the code from before it. It was not tried on the stack.
+    - *No checkpoint document for Phase 3.* Phase 2 had a checkpoint for what the API does and a handoff; no route changed, and the handoff holds the walk-through.
+    - *`PHASE_2_HANDOFF.md` got a note at its top* that names the three things it describes that no longer exist, and was otherwise left as written.
+    - *The scripts that drove the walk-through and the measurements are not in the repository.* The handoff gives the commands and describes what was measured.
+- **Left open.** The Docker stack was not touched, so the upgrade steps of the README were written and not run. No database with data was upgraded by hand: the two migration tests do that, the walk-through started empty. How long migration `006` takes on a large database was not measured.
 
 ---
 
