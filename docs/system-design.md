@@ -267,6 +267,8 @@ Use a restricted expression parser, **not JavaScript `eval`**. Distinguish missi
 
 In v1, references may only target earlier nodes on the active execution path. Store bounded, redactable input/output snapshots for debugging.
 
+A fourth scope is decided and not built: `{{ credentials.<name> }}`. Unlike the three above it does not yield a value. It is a reference to a credential by its name, which only a field a node declares for secrets accepts, and which the worker resolves when the request is made (section 12.2). A credential's name is fixed when it is created, for that reason.
+
 ## 11. API surface
 
 The HTTP API is the only way to manage and start workflows. The visual editor, `curl`, and the end-to-end tests are all clients of it. It is built in Phase 2, before the nodes and the editor that depend on it. The endpoint list with one line per route is in [spec.md §8](spec.md#http-api); this section describes how the routes behave and what they need from the rest of the system.
@@ -469,10 +471,10 @@ New `DatabaseClient` methods, each with tests against a real PostgreSQL: `create
 | 4     | `PATCH /api/workflows/:id` with `active`            | A webhook or schedule trigger fires without a user present, so there must be a way to stop it that is not archiving. Not needed while every start is manual.                                                                               |
 | 4     | `GET /api/runs/:runId/logs`                         | A `step_logs` table written by the worker's `NodeLogger`; today log records only go to stdout.                                                                                                                                             |
 | 4     | `POST /api/runs/:runId/steps/:stepId/retry`         | A decision on reopening failed runs (see 11.4).                                                                                                                                                                                            |
+| 4     | `/api/credentials` (list, create, update, delete)   | Moved here from Phase 6 on 2026-12-10, with the storage of credentials (section 12.2, C6). Create takes a name, the API key, and the hosts the credential may be sent to. Update replaces the key, or the hosts together with the key; the name cannot be changed (C9). Delete is refused with a `409` that lists the workflows whose latest published version names the credential (C11). Responses carry metadata only. |
 | 5     | `POST /api/workflows/:id/versions/:version/restore` | Copies a version into the draft and increments the revision.                                                                                                                                                                               |
 | 5     | A way to read the definition a test run executed    | A run of a published version names its version, which can be read. A test run references a `draft_snapshots` row that no route returns, and the draft may have changed since. The editor will want to show what a test run ran.            |
 | 5     | `GET /api/runs/:runId/events`                       | Server-Sent Events; only if polling is not enough.                                                                                                                                                                                         |
-| 6     | `/api/credentials` (list, create, update, delete)   | Encryption key handling; responses carry metadata only. Deleting a credential that a published version references needs a rule.                                                                                                            |
 | 6     | `POST /auth/password`, `GET /ready`, `GET /metrics` | Password change; readiness that checks the database; queue depth, lease expirations, and retry counts for a deployment.                                                                                                                    |
 
 Scheduling adds no CRUD: a schedule is the configuration of a `scheduleTrigger` node in a published version, switched on and off with `active`.
@@ -502,7 +504,9 @@ Proposed on 2026-11-29 and approved on 2026-12-01, each as recommended; none is 
 | Risk                                  | Mitigation                                                                                                   |
 | ------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
 | SSRF from HTTP nodes                  | Network egress restrictions, URL validation, deny internal/metadata endpoints                                |
-| Leaked secrets in run logs            | Encrypted credentials, structured redaction                                                                  |
+| Leaked secrets in run logs            | Encrypted credentials, structured redaction; a credential is a reference in expressions, not a value (section 12.2) |
+| A credential sent to the wrong place  | Each credential names the hosts it may be sent to; the worker refuses any other, redirects included (section 12.2) |
+| Stored secrets read through the API   | The API holds only the key that encrypts; the worker holds the one that decrypts (section 12.2)              |
 | Unauthenticated webhooks              | Unguessable tokens, optional signatures and replay protection                                                |
 | Unbounded execution                   | Timeouts, concurrency and payload caps                                                                       |
 | Malicious expressions                 | Restricted grammar, no `eval`                                                                                |
@@ -592,6 +596,87 @@ Two paths to the data are not routes, by design: the worker (its queue methods `
 
 **What it does not do.** It does not protect against someone who holds the owner's password, and whoever holds the worker's reaches every user's rows in the worker's six tables. It does not check that the API states the right user: the API's role can state any user, and the session check decides whose ID a request carries. It turns "every query must remember the filter" into "a query that forgets it finds the rows of the stated user only, and none when no user is stated".
 
+### 12.2 Credentials
+
+> **Status (2026-12-10): decided, not built.** The first five decisions below (C1 to C5) were discussed and agreed on 2026-12-10; C6 to C11 were decided the same day. On the name of a credential the decision changed during that day: it was first a label that could be renamed, with references by ID, and was then taken back. What stands is C9: the name is fixed when the credential is created, and it is what an expression uses. Nothing of this section exists in the code: the `credentials` table of migration `001` is empty, no role has a privilege on it, and the expression language has no `credentials` scope. It is built in Phase 4 (C6), whose plan settles the details and is approved before any code. What is still open is at the end of the section.
+
+A credential is a user's access to an external service. A node inside a workflow uses it for a request it makes, in the first place the HTTP Request node. It is not part of what a trigger receives, and no node hands it to another node.
+
+**Runs without a user present.** A run started by a webhook or a schedule uses its owner's credentials although no one is logged in. Nothing more is needed for that than what Phase 3 built: every run carries its `owner_id`, and the worker finds a credential by its name among those of the run's owner. Publishing a version that names a credential is the owner's consent to its use by the runs of that version. Two things follow from it, and they shape the rest:
+
+- The key that decrypts cannot depend on anything the user knows or holds (a password, a session). The server holds it.
+- The secret is used in a run whose input an outsider may control. A webhook's body is whatever its caller sends.
+
+| #   | Decision | What it means |
+| --- | -------- | ------------- |
+| C1  | Secrets are encrypted in the application, with a key that never enters the database | Authenticated encryption (AES-256-GCM) with a fresh nonce for every write. The credential's ID, its owner, its name (C9), its kind (C7), and its allowed hosts (C4) are part of what is authenticated, so a stored secret cannot be moved to another row, another user, another name, or other hosts. A key ID is stored with the ciphertext, so that the key can be replaced. Not `pgcrypto`: the key would travel inside SQL and reach the server's logs. |
+| C2  | The API can store a secret and cannot read one back; only the worker can | A key pair. The API holds the public key and seals a secret with it; the worker holds the private key. In the database the API's role may write a credential and read everything but the secret; the worker's role reads through a function in the manner of `login_lookup`, which hands out a credential only when its owner is the owner of the run it is asked for. |
+| C3  | In an expression a credential is a reference, not a value | `{{ credentials.<name> }}` is allowed only in a field that a node declares as one that takes a secret, such as a header or the authentication of the HTTP Request node. Anywhere else it is a validation error at publish and at a test run. The name is written out: it cannot be computed from other data. The worker resolves the reference when the request is made, and `input_json` keeps the unresolved text. |
+| C4  | A credential names the hosts it may be sent to | Chosen by the user when the credential is created. The worker attaches a credential only to a request for one of its hosts and does not carry it across a redirect to another host. Changing the hosts means entering the secret again. |
+| C5  | A credential is found when a step runs, by its name | The worker looks the name up among the credentials of the run's owner. The secret is never copied into a version, a draft, or a snapshot. Replacing a secret needs no new version. A step whose credential no longer exists fails with an error that says so and gives the name (C11). |
+| C6  | Built in Phase 4, with the HTTP Request node | The table's new columns, the keys, the worker's side, the `credentials` scope of the expressions, and the endpoints that create and change a credential. The endpoints come along because nothing else can seal a secret: the API holds the public key, and the API is the only way in. The page for managing credentials stays with the later phases. |
+| C7  | One kind of credential for now, the API key, and room for others | An API key is one secret string. A credential records its kind, and what is sealed is a small document whose fields belong to the kind. Another kind (a username with a password, a header with its name) is then a new entry with its own fields and its own way of being attached to a request; the table, the encryption, and the credentials that exist do not change. |
+| C8  | A host is an exact name, and a credential travels over `https` only | No patterns for subdomains: `api.example.com` does not cover `eu.api.example.com`. A request over plain `http` gets no credential. |
+| C9  | The name of a credential is fixed when it is created, and it is what an expression uses | It has the shape of a node's name (a letter or an underscore, then letters, digits, and underscores; decision D3 of Phase 1), so that it stands in a path: `credentials.stripe_live`. It is unique among the credentials of its owner. It cannot be changed afterwards: definitions contain it, and published versions and snapshots never change. The row keeps its ID, which the API's paths use and no definition contains. |
+| C10 | OAuth with refresh tokens is outside the scope of the project | The worker never writes a secret. A token that a user obtained elsewhere can be stored as an API key, and is replaced by hand when it expires. |
+| C11 | A credential cannot be deleted while the latest published version of a workflow that is not archived names it | The delete is refused, and the answer lists those workflows. Nothing else holds a credential back: older versions, drafts, snapshots of test runs, and runs that are under way do not. What still needs the credential after the delete fails when its step runs (C5). Replacing the secret is always allowed. |
+
+**C1 and C2 together: what is stored.** The secret is encrypted with a key made for that one write, and that key is encrypted for the worker's public key. The database holds the result, the key ID, and the metadata (name, kind, hosts, timestamps) in the clear. Three properties are wanted:
+
+- **A copy of the database gives no secret.** That covers a backup, a dump, a replica, and whoever holds a database password, including the owner's.
+- **A compromised API gives none either.** The API is the process that is reachable from outside. Row-level security does not check that it states the right user (section 12.1), so with a key that decrypts it could read every user's credentials. It holds only what encrypts.
+- **Losing the private key loses the credentials.** They are entered again. A backup of the database without the key is of no use, which is the point; the key needs a backup of its own, kept elsewhere.
+
+**C3: why a reference.** `trigger` and `nodes` values are data: a Set node copies them, a Log node prints them, `output_json` stores them, and the API returns them in the run inspection. A credential that resolved to a plain string in that scope would follow the same ways and end up in the database and the logs unencrypted, one careless node configuration away. As a reference it has one place it can go.
+
+- Only the worker ever holds the value, in memory, for the time of the step.
+- The name is literal, so that the definition says which credentials a version uses, validation can check that each exists, and a webhook's caller cannot choose one through the body.
+- The reference is by name, as it is for nodes (`nodes.<name>`, decision D3 of Phase 1). A definition reads `{{ credentials.stripe_live }}`, and someone who writes one by hand needs no ID. The price is C9. A node's name belongs to one workflow and changes with its draft; a credential is named by many definitions, some of which can no longer change, so its name cannot change either.
+- As a second line: the worker removes the secrets a step used from that step's output, error messages, and log records before they are stored. Some services repeat the request's headers in their answer. This is a net under C3, not a replacement for it.
+
+**C4: why hosts, and what the user sees.** This decision changes how credentials are presented, which the others do not.
+
+- **The risk.** A request's URL may come from an expression. If any part of it comes from `trigger`, as in `{{ trigger.body.callbackUrl }}`, whoever calls the webhook decides where the request goes, and a credential attached to it goes there too. The same holds for a redirect that the called service answers with. With C4 the worker refuses the request instead, and the step fails with an error that names the credential and the host, never the secret.
+- **Creating a credential asks for three things:** a name, the API key, and the host or hosts of the service it belongs to (for example `api.stripe.com`). The hosts are required. The question to the user is "which API is this for", not a setting to find later. A host is written as an exact name, without a scheme and without a pattern (C8). The form says that the name is what workflows will use and that it cannot be changed later (C9).
+- **The list and the detail show** the name, the kind, the hosts, and the dates. The secret is never shown again (spec.md §8).
+- **Wherever a credential is chosen,** in the editor's inspector of a node (Phase 5), its hosts are shown with it. A request whose URL is written out and whose host is not among them is a validation error at publish. A URL that comes from an expression can only be checked when the step runs.
+- **Editing the hosts is possible and asks for the secret again.** The form is the host list and a field for the secret.
+    - A list that could be changed alone would protect nothing against someone who acts as the user (a stolen session, a compromised API): they would add a host of their own, point a workflow at it, and have the secret. With the secret asked for, they can only bind a secret they already hold.
+    - It is not a rule the API could forget. The hosts are sealed in with the secret (C1), and the API cannot open what it sealed (C2), so it has no way to put the same secret under other hosts. The worker refuses a credential whose hosts in the row are not the ones it was sealed with.
+    - Taking a host away is harmless and could be allowed without the secret. One rule for every change is simpler to explain and to build.
+- **The name cannot be edited** (C9). The edit form shows it and has no field for it. A credential under another name is a new credential, created with the secret; the old one is deleted once no workflow's latest version names it (C11).
+
+**C9 and C11: the name, and deleting.**
+
+- **Why the name is fixed.** A rename would have to change every definition that contains the name. Drafts could be rewritten; published versions and the snapshots of test runs cannot. They would name a credential that is no longer there and fail at their next run, with nothing said at the time of the rename.
+- **Why a delete is refused at all.** The latest published version of a workflow is what its next run executes, and for a webhook or a schedule nobody is there to see it fail. So the delete answers with the list of those workflows, and the user publishes a version without the credential, or archives the workflow, and deletes then.
+- **Why nothing else holds it back.** A published version never changes. If any version counted, a credential that was published once could never be deleted. An older version runs only when someone asks for it (a rerun on the same version, or a restore into the draft in Phase 5), a draft is checked again when it is published or test-run, and an archived workflow starts nothing. In each case someone is there to read the error.
+- **How the references are found.** The delete reads the latest version of each of the owner's workflows that is not archived and collects the credential names from its expressions, the way validation does at publish. No table of references is kept: a reference is text inside a definition, not a foreign key.
+- **A secret can always be taken out of use.** Replacing the secret is never refused, so a refused delete does not keep a leaked key alive.
+- **A name is free again once its credential is deleted.** A new credential created under it is the one that definitions with that name find from then on, with its own secret and its own hosts.
+
+**What it needs.**
+
+- **Data model.** `credentials` has `id`, `owner_id`, `provider`, `encrypted_secret`, and `created_at`. It needs a name that is unique for its owner, a kind, the hosts, the key ID, and a time of the last change; `provider` either becomes the kind or goes. The table already has row-level security and `api_own_rows` (R10 of Phase 3), and no role has a privilege on it. New: the API's privileges without the secret column, the worker's function, and their lines in `catalog.test.ts`, `rls.test.ts`, and `roles.test.ts`.
+- **Keys.** A key pair made by the setup wizard or supplied from outside, the public key in the API's environment and the private key in the worker's, neither in the database nor in the image. A command that seals every credential again for a new key.
+- **Kinds.** A registry with one entry, the API key: the fields of what is sealed, and how a node attaches it. It is the place where another kind would be added (C7).
+- **Expressions and validation.** A `credentials` scope in `packages/expressions` that yields a reference. A way for a node's config schema to mark a field as one that takes a secret, which the node catalog passes on to the editor. Publish and test run check that every referenced credential exists, belongs to the owner, and stands in such a field.
+- **The HTTP Request node.** Resolves the reference last, checks the scheme and the host of every request it makes, redirects included, and takes part in the removal of secrets from what is stored. This is next to the SSRF rules of section 12, not instead of them.
+- **Endpoints.** The four of section 11.7, in Phase 4. Create takes the name, the hosts, and the secret, and refuses a name the owner already uses. Update takes the secret, or the hosts with the secret, and never the name. Delete follows C11. No response carries a secret.
+
+**What it does not do.**
+
+- Whoever holds the worker's environment holds the private key, and with the worker's database password every secret.
+- Whoever can edit a workflow as the user can use a credential against its own hosts. C4 limits where a secret can go, not what is done with it there.
+- The service that is called sees the secret, as it must.
+- The secret is in the worker's memory while the step runs.
+
+**Open, for the plan of Phase 4.**
+
+- **"Connection status"** (spec.md §8): the API cannot test a credential, since it cannot read one. A test is a job for the worker.
+- **A port** other than the default of `https`: whether it is written with the host.
+- **A publish and a delete at the same moment.** C11 checks the latest versions when the delete is asked for. How the check and a publish that names the credential are kept from passing each other is a detail of the implementation.
+
 ## 13. Deployment on Render
 
 ```mermaid
@@ -642,6 +727,7 @@ Added on 2026-12-04 (section 12.1). It comes before the phases that add tables. 
 - HTTP Request, retries with backoff, delays, lease renewal, idempotency.
 - Webhook trigger with its receiver endpoint; persisted step logs.
 - Fault-injection tests for crash scenarios.
+- Credentials for the HTTP Request node, moved here on 2026-12-10 (section 12.2): encrypted storage, the key pair, the worker's use of them, the `credentials` scope of the expressions, and the credential endpoints. API keys only.
 
 ### Phase 5 — Visual editor and debugging
 
@@ -651,7 +737,7 @@ Added on 2026-12-04 (section 12.1). It comes before the phases that add tables. 
 
 ### Phase 6 — Scheduling and operations
 
-- Cron triggers and credentials, with the credential endpoints.
+- Cron triggers, and the page for managing credentials. Their storage and endpoints are built in Phase 4 (section 12.2); the page asks for the hosts a credential may be sent to when one is created.
 - Metrics, readiness, graceful shutdown, deployment.
 - Documentation and architectural decision records.
 

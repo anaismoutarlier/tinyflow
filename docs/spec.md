@@ -27,6 +27,7 @@ TinyFlow is a compact, self-hostable workflow automation application. Users asse
 - Exactly-once delivery for external side effects (cannot generally be guaranteed).
 - Loops, cycles, nested workflows, or unlimited parallel fan-out in v1.
 - Multi-tenant billing or complex team management.
+- OAuth flows and refresh tokens for external services (decided on 2026-12-10). A credential is a secret the user enters, in the first place an API key.
 
 ## 3. Core use cases
 
@@ -199,6 +200,7 @@ Support safe references such as:
 - Distinguish missing, null, and empty string.
 - Provide editor autocomplete and static validation for known output schemas.
 - Avoid accidental secret interpolation into logs or publicly visible outputs.
+- Credentials (decided on 2026-12-10, not built): `{{ credentials.<name> }}` is a reference to a credential by its name, not a value. It is accepted only in a node field that is declared for secrets, such as a header of the HTTP node, and the name is written out, not computed. A credential's name has the shape of a node's name, is unique for its owner, and cannot be changed after the credential is created. Details in [system-design.md §12.2](system-design.md#122-credentials).
 
 ## 8. API and UI
 
@@ -209,6 +211,12 @@ Support safe references such as:
 - **Run history:** searchable runs, status, trigger, duration, version.
 - **Run inspector:** highlighted execution path, per-step attempts, input/output previews, retry timeline, sanitized errors.
 - **Credentials:** create/update secrets, connection status, never reveal saved secret values.
+    - Creating a credential asks for a name, the API key, and the host or hosts of the service it is for (for example `api.stripe.com`). The hosts are required: a credential is only ever attached to a request for one of them, over `https`. A host is an exact name; there are no patterns for subdomains.
+    - The name is what a workflow uses to refer to the credential (`{{ credentials.stripe_live }}`). It is made of letters, digits, and underscores, is unique for its owner, and cannot be changed after creation; the form says so.
+    - The list shows name, hosts, and dates. Where a node's configuration offers a credential, its hosts are shown with it.
+    - The hosts can be edited, and the form asks for the secret again. The reasons are in [system-design.md §12.2](system-design.md#122-credentials) (decided on 2026-12-10).
+    - A credential cannot be deleted while the latest published version of a workflow that is not archived names it. The refusal lists those workflows. Older versions, drafts, and runs under way do not hold a credential back; a step that needs a deleted credential fails with an error that says so. Replacing the secret is always possible.
+    - API keys are the one kind of credential for now; the design leaves room for other kinds.
 
 ### HTTP API
 
@@ -267,9 +275,9 @@ Every route under `/api` requires a session, except the webhook receiver. A user
 | 4     | `PATCH /api/workflows/:id` with `active`                                                                     | Switch the workflow's webhook or schedule trigger off and on again without archiving the workflow.                                   |
 | 4     | `GET /api/runs/:runId/logs`                                                                                  | Log records written by the steps of a run, once they are persisted.                                                                  |
 | 4     | `POST /api/runs/:runId/steps/:stepId/retry`                                                                  | "Retry step": continue a failed run from the failed step. Needs its own design first (see system design).                            |
+| 4     | `GET /api/credentials`, `POST /api/credentials`, `PATCH /api/credentials/:id`, `DELETE /api/credentials/:id` | Credential management, moved here from Phase 6 on 2026-12-10. Create takes a name, the API key, and the allowed hosts; the name cannot be changed afterwards, and changing the hosts takes the key again. Delete is refused while the latest published version of an unarchived workflow names the credential. Responses never contain a secret value. |
 | 5     | `POST /api/workflows/:id/versions/:version/restore`                                                          | Copy a published version back into the draft.                                                                                        |
 | 5     | `GET /api/runs/:runId/events`                                                                                | Server-Sent Events for run progress. Only if polling turns out to be too slow for the inspector.                                     |
-| 6     | `GET /api/credentials`, `POST /api/credentials`, `PATCH /api/credentials/:id`, `DELETE /api/credentials/:id` | Credential management. Responses never contain a secret value.                                                                       |
 | 6     | `POST /auth/password`                                                                                        | Change the admin password.                                                                                                           |
 | 6     | `GET /ready`, `GET /metrics`                                                                                 | Readiness (database reachable) and operational metrics for a deployment.                                                             |
 
@@ -325,7 +333,7 @@ Suggested tables:
 
 Indexes: runnable jobs by `(available_at, lease_expires_at)`, run steps by `(run_id, node_id)`, workflow versions unique `(workflow_id, version)`, webhook delivery dedupe unique key.
 
-The HTTP API (Phase 2) added what [system-design.md §11.6](system-design.md#116-what-phase-2-needs-from-the-data-model) lists: a revision counter on `workflow_drafts` for conflict detection, `archived_at` on `workflows`, a table for the draft snapshot a test run executes (which is also what marks a run as a test), and indexes for run history. Its access hardening added a table of failed logins. The tables as they are today are drawn in [database-diagram.md](database-diagram.md).
+The HTTP API (Phase 2) added what [system-design.md §11.6](system-design.md#116-what-phase-2-needs-from-the-data-model) lists: a revision counter on `workflow_drafts` for conflict detection, `archived_at` on `workflows`, a table for the draft snapshot a test run executes (which is also what marks a run as a test), and indexes for run history. Its access hardening added a table of failed logins. The tables as they are today are drawn in [database-diagram.md](database-diagram.md). `credentials` exists since the first migration and is not used yet; what it still needs (a name that is unique for its owner, a kind, the allowed hosts, a key ID) is in [system-design.md §12.2](system-design.md#122-credentials).
 
 For durable dispatch, claim rows with `FOR UPDATE SKIP LOCKED` or equivalent, in short transactions. Use DB time for lease calculations. Avoid holding a transaction open during HTTP calls.
 
@@ -334,6 +342,7 @@ For durable dispatch, claim rows with `FOR UPDATE SKIP LOCKED` or equivalent, in
 - SSRF protection for HTTP nodes: deny loopback, link-local, cloud metadata IPs, and private networks by default; revalidate DNS resolution and redirects; consider network-level egress restrictions. A string-only URL allowlist is insufficient.
 - Limit request and response size, redirects, timeout, and allowed methods.
 - Encrypt credentials at rest using an externally supplied encryption key; never expose in exports or logs.
+- Credentials, as decided on 2026-12-10 ([system-design.md §12.2](system-design.md#122-credentials)): the key is never in the database; the API can store a secret and cannot read one back, only the worker can; a credential names the hosts it may be sent to, as exact names, and is attached to no request for another host or over plain `http`, redirects included; a run without a user present (webhook, schedule) uses the credentials of its owner.
 - Redact authorization headers, cookies, tokens, and configured sensitive fields.
 - Validate webhooks; rate-limit triggers; cap workflow runs and concurrency.
 - Sanitize HTML/Markdown displayed in run inspector.
@@ -394,6 +403,7 @@ Added on 2026-12-04, after a review of what protects the database. It comes befo
 
 - HTTP node, retries with backoff, delay, lease renewal, webhook trigger with its receiver endpoint, idempotency, persisted step logs.
 - Done: simulated transient failures recover; duplicates are controlled/documented.
+- Credentials for the HTTP node, moved here from Phase 6 on 2026-12-10 so that the node does not ship without authentication: encrypted storage, the worker's use of them, and the credential endpoints. API keys only ([system-design.md §12.2](system-design.md#122-credentials)).
 
 ### Phase 5 — Visual product (1–2 weekends)
 
@@ -402,7 +412,7 @@ Added on 2026-12-04, after a review of what protects the database. It comes befo
 
 ### Phase 6 — Scheduling and polish (1–2 weekends)
 
-- Schedule trigger, timezone handling, credential management with its endpoints, public demo restrictions, CI, documentation, screenshots.
+- Schedule trigger, timezone handling, the page for managing credentials, public demo restrictions, CI, documentation, screenshots. The storage and the endpoints of credentials are built in Phase 4; the page follows [system-design.md §12.2](system-design.md#122-credentials): the user chooses the hosts a credential may be sent to when creating it.
 - Done: deployed example workflows run reliably with restart recovery.
 
 ### Stretch
