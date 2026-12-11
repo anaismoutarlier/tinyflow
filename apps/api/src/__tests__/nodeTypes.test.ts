@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import request from "supertest";
 import { NodeRegistry } from "@tinyflow/engine";
 import { builtinNodes } from "@tinyflow/nodes";
-import { NodeKindSchema, NodeTypesResponseSchema, type NodeType } from "@tinyflow/schemas";
+import { DEFAULT_RETRY_POLICY, NodeKindSchema, NodeTypesResponseSchema, type NodeType } from "@tinyflow/schemas";
 import { createApp } from "../main.js";
 import { SESSION, allowEveryLogin, makeTestApp } from "./test-helpers.js";
 
@@ -33,7 +33,7 @@ describe("GET /api/node-types", () => {
 		expect(Object.keys(res.body)).toEqual(["nodeTypes"]);
 		expect(NodeTypesResponseSchema.strict().safeParse(res.body).success).toBe(true);
 		for (const type of res.body.nodeTypes) {
-			expect(Object.keys(type).sort()).toEqual(["category", "configSchema", "kind", "ports"]);
+			expect(Object.keys(type).sort()).toEqual(["category", "configSchema", "defaultRetry", "kind", "ports"]);
 		}
 	});
 
@@ -72,6 +72,27 @@ describe("GET /api/node-types", () => {
 			{ kind: "log", category: "utility", ports: { inputs: ["default"], outputs: ["default"] } },
 			{ kind: "end", category: "control", ports: { inputs: ["default"], outputs: [] } },
 		]);
+	});
+
+	describe("defaultRetry (decision F42)", () => {
+		it("is one attempt for every node there is today: none of them is retried", async () => {
+			for (const type of await catalog()) {
+				expect(type.defaultRetry).toEqual(DEFAULT_RETRY_POLICY);
+				expect(type.defaultRetry.maxAttempts).toBe(1);
+			}
+		});
+
+		it("is the policy a node kind states", async () => {
+			const defaultRetry = { maxAttempts: 3, initialDelayMs: 1000, multiplier: 2, maxDelayMs: 60_000, jitter: "full" as const, retryOn: ["timeout" as const, "network" as const] };
+			const registry = new NodeRegistry();
+			registry.register({ ...builtinNodes[0], defaultRetry });
+			const sessions = { create: async () => ({ token: "t", expiresAt: new Date() }), validate: async () => "user-1", destroy: async () => {} };
+			const app = createApp({ db: {} as never, store: {} as never, sessions, registry, loginLimiter: allowEveryLogin });
+
+			const res = await request(app).get("/api/node-types").set("Cookie", "tinyflow_session=t");
+
+			expect(res.body.nodeTypes[0].defaultRetry).toEqual(defaultRetry);
+		});
 	});
 
 	describe("configSchema", () => {

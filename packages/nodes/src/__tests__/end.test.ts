@@ -67,7 +67,7 @@ describe("end", () => {
 		const error = await runError(endNode, { output: { id: "{{ input.id }}" } }, {});
 		expect(error).toBeInstanceOf(ExpressionError);
 		expect((error as ExpressionError).code).toBe("EXPR_MISSING_REFERENCE");
-		expect((error as ExpressionError).retryable).toBe(false);
+		expect((error as ExpressionError).category).toBe("validation");
 	});
 
 	it("rejects a final output that is larger than the limit", async () => {

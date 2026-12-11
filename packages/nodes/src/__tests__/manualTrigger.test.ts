@@ -50,7 +50,7 @@ describe("manualTrigger", () => {
 	])("rejects a payload that is not JSON-safe: %s", async (_label, payload) => {
 		const error = await runError(manualTriggerNode, {}, payload);
 		expect(error).toBeInstanceOf(NodeInputError);
-		expect((error as NodeInputError).retryable).toBe(false);
+		expect((error as NodeInputError).category).toBe("validation");
 	});
 
 	it("rejects a payload larger than the limit", async () => {

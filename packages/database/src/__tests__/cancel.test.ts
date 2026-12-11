@@ -62,8 +62,10 @@ interface AttemptRow {
 	attempt_no: number;
 	status: string;
 	error_code: string | null;
+	error_category: string | null;
 	error: string | null;
 	finished_at: Date | null;
+	retry_at: Date | null;
 }
 
 const UNFINISHED = ["pending", "running", "failed_retryable"];
@@ -98,7 +100,7 @@ describe.skipIf(!url)("DatabaseClient canceling runs", () => {
 	const attemptRows = (runId: string, node: string) =>
 		rows<AttemptRow>(
 			`
-			SELECT a.attempt_no, a.status, a.error_code, a.error, a.finished_at
+			SELECT a.attempt_no, a.status, a.error_code, a.error_category, a.error, a.finished_at, a.retry_at
 			FROM step_attempts a JOIN step_executions s ON s.id = a.step_execution_id
 			WHERE s.run_id = $1 AND s.node_id = $2
 			ORDER BY a.attempt_no
@@ -176,7 +178,8 @@ describe.skipIf(!url)("DatabaseClient canceling runs", () => {
 			...held,
 			error: "Connection reset",
 			errorCode: "UNKNOWN_ERROR",
-			retryAt: failure.retryInMs === undefined ? undefined : new Date(Date.now() + failure.retryInMs),
+			errorCategory: "unknown",
+			retryDelayMs: failure.retryInMs,
 		});
 
 	/** A run whose trigger step succeeded and was followed by these nodes. */
@@ -240,13 +243,15 @@ describe.skipIf(!url)("DatabaseClient canceling runs", () => {
 		])("ends a step whose retry %s: it is not tried again", async (_label, retryInMs) => {
 			const runId = await runAfterTrigger([NODE.yes]);
 			await fail(await begin(runId, NODE.yes), { retryInMs });
+			const [before] = await attemptRows(runId, NODE.yes);
 
 			const run = await cancel(runId);
 
 			expect(run.status).toBe("canceled");
 			expect(await stepStatuses(runId)).toEqual({ [NODE.trigger]: "succeeded", [NODE.yes]: "failed_terminal" });
-			// The attempt keeps what it recorded.
-			expect(await attemptRows(runId, NODE.yes)).toEqual([expect.objectContaining({ attempt_no: 1, status: "failed_retryable", error_code: "UNKNOWN_ERROR", error: "Connection reset" })]);
+			// The attempt keeps what it recorded, the time of the retry that will not come included.
+			expect(before).toMatchObject({ attempt_no: 1, status: "failed_retryable", error_code: "UNKNOWN_ERROR", error_category: "unknown", error: "Connection reset", retry_at: expect.any(Date) });
+			expect(await attemptRows(runId, NODE.yes)).toEqual([before]);
 			expect(await jobCount(runId)).toBe(0);
 			expect(await t.worker.db.claimJob("late-worker", 30)).toBeNull();
 		});
@@ -278,12 +283,19 @@ describe.skipIf(!url)("DatabaseClient canceling runs", () => {
 			expect((await t.api.db.listRuns(alice, { limit: 10, status: "canceled" })).runs.map((listed) => listed.id)).toEqual([runId]);
 		});
 
-		it("treats a waiting run like a running one", async () => {
-			const runId = await runAfterTrigger([NODE.check]);
-			await t.pool.query("UPDATE runs SET status = 'waiting' WHERE id = $1", [runId]);
+		it("cancels a run that waits for a retry at once: nobody is working on it (decision F16)", async () => {
+			const runId = await runAfterTrigger([NODE.yes]);
+			await fail(await begin(runId, NODE.yes), { retryInMs: 60_000 });
+			const waiting = await runRow(runId);
+			expect((await t.api.db.listRuns(alice, { limit: 10, status: "waiting" })).runs.map((listed) => listed.id)).toEqual([runId]);
 
-			expect((await cancel(runId)).status).toBe("canceled");
-			expect(await stepStatuses(runId)).toEqual({ [NODE.trigger]: "succeeded", [NODE.check]: "skipped" });
+			const run = await cancel(runId);
+
+			expect(waiting).toMatchObject({ status: "waiting", finished_at: null });
+			expect(run).toMatchObject({ status: "canceled", startedAt: waiting.started_at, finishedAt: expect.any(Date) });
+			expect(await stepStatuses(runId)).toEqual({ [NODE.trigger]: "succeeded", [NODE.yes]: "failed_terminal" });
+			expect(await jobCount(runId)).toBe(0);
+			expect((await t.api.db.listRuns(alice, { limit: 10, status: "waiting" })).runs).toEqual([]);
 		});
 
 		it("cancels a test run", async () => {
@@ -386,7 +398,7 @@ describe.skipIf(!url)("DatabaseClient canceling runs", () => {
 			expect(await runRow(runId)).toMatchObject({ status: "canceled", cancellation_requested_at: requested.cancellationRequestedAt, finished_at: expect.any(Date) });
 			expect(await stepStatuses(runId)).toEqual({ [NODE.trigger]: "succeeded", [NODE.yes]: "failed_terminal" });
 			expect(await attemptRows(runId, NODE.yes)).toEqual([
-				expect.objectContaining({ attempt_no: 1, status: "failed_terminal", error_code: "UNKNOWN_ERROR", error: "Connection reset" }),
+				expect.objectContaining({ attempt_no: 1, status: "failed_terminal", error_code: "UNKNOWN_ERROR", error_category: "unknown", error: "Connection reset", retry_at: null }),
 			]);
 			expect(await jobCount(runId)).toBe(0);
 			// The step list shows the error; the run names no failed step, because that failure did not end it.
@@ -421,6 +433,23 @@ describe.skipIf(!url)("DatabaseClient canceling runs", () => {
 			expect((await runRow(runId)).status).toBe("canceled");
 			expect(await stepStatuses(runId)).toEqual({ [NODE.trigger]: "succeeded", [NODE.yes]: "failed_terminal" });
 			expect(await attemptRows(runId, NODE.yes)).toEqual([expect.objectContaining({ attempt_no: 1, status: "failed_retryable", error_code: "UNKNOWN_ERROR" })]);
+			expect(await jobCount(runId)).toBe(0);
+		});
+
+		it("cancels a waiting run whose retry a worker has just taken, once that worker asks to begin", async () => {
+			const runId = await runAfterTrigger([NODE.yes]);
+			await fail(await begin(runId, NODE.yes), { retryInMs: 60_000 });
+			await t.pool.query("UPDATE jobs SET available_at = NOW()");
+			const lease = await claim(runId, NODE.yes);
+
+			const requested = await cancel(runId);
+			const attempt = await t.worker.db.beginAttempt(lease);
+
+			// The run was never running again: the worker was told to stop before it began.
+			expect(requested).toMatchObject({ status: "waiting", finishedAt: null });
+			expect(attempt).toBeNull();
+			expect((await runRow(runId)).status).toBe("canceled");
+			expect(await stepStatuses(runId)).toEqual({ [NODE.trigger]: "succeeded", [NODE.yes]: "failed_terminal" });
 			expect(await jobCount(runId)).toBe(0);
 		});
 
@@ -481,7 +510,7 @@ describe.skipIf(!url)("DatabaseClient canceling runs", () => {
 			expect(run.status).toBe("canceled");
 			expect(await stepStatuses(runId)).toEqual({ [NODE.trigger]: "succeeded", [NODE.check]: "failed_terminal" });
 			expect(await attemptRows(runId, NODE.check)).toEqual([
-				expect.objectContaining({ attempt_no: 1, status: "failed_terminal", error_code: "ATTEMPT_ABANDONED", finished_at: expect.any(Date) }),
+				expect.objectContaining({ attempt_no: 1, status: "failed_terminal", error_code: "ATTEMPT_ABANDONED", error_category: "abandoned", finished_at: expect.any(Date) }),
 			]);
 			expect(await jobCount(runId)).toBe(0);
 		});

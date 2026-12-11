@@ -69,7 +69,7 @@ describe("NodeExecutor", () => {
 		const error = await executor.execute("set", { limits: { max: "ten" } }, {}, context).catch((e: unknown) => e);
 
 		expect(error).toBeInstanceOf(NodeConfigError);
-		expect((error as NodeConfigError).retryable).toBe(false);
+		expect((error as NodeConfigError).category).toBe("configuration");
 		expect((error as NodeConfigError).message).toContain("limits.max");
 	});
 

@@ -398,7 +398,7 @@ describe.skipIf(!url)("DatabaseClient stating its user", () => {
 			const f = await fixture();
 
 			const held = await begin();
-			await workerDb.failStep({ ...held, error: "boom", errorCode: "NODE_FAILED" });
+			await workerDb.failStep({ ...held, error: "boom", errorCode: "NODE_FAILED", errorCategory: "unknown" });
 
 			expect((await t.api.db.getRun(f.owner, f.runId))?.status).toBe("failed");
 			await expectNoUserStated();

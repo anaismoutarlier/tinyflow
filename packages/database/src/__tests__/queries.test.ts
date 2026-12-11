@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
-import { FencingError, type Job, type Lease } from "../queries.js";
+import { FencingError, type BegunAttempt, type Job, type Lease } from "../queries.js";
 import { createTestDatabase, expireLease, seedRun, seedWorkflowVersion, type TestDatabase } from "../testing.js";
 
 // Integration tests: need a real PostgreSQL. Skipped unless TEST_DATABASE_URL
@@ -10,8 +10,13 @@ const NODE = {
 	trigger: "00000000-0000-4000-8000-000000000001",
 	a: "00000000-0000-4000-8000-000000000002",
 	b: "00000000-0000-4000-8000-000000000003",
+	c: "00000000-0000-4000-8000-000000000004",
 };
 const definition = { schemaVersion: 1, nodes: [NODE.trigger, NODE.a, NODE.b] };
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+/** The life the worker gives a run unless it is told another (decision F19). */
+const THIRTY_DAYS_MS = 30 * DAY_MS;
 
 describe.skipIf(!url)("DatabaseClient job queue", () => {
 	let t: TestDatabase;
@@ -42,14 +47,25 @@ describe.skipIf(!url)("DatabaseClient job queue", () => {
 	});
 
 	/** Claims the next job and starts an attempt on it. */
-	async function begin(workerId = "w1"): Promise<{ lease: Lease; attemptNo: number }> {
+	async function begin(workerId = "w1", options: { runLifetimeMs?: number } = {}): Promise<BegunAttempt & { lease: Lease }> {
 		const job = await t.worker.db.claimJob(workerId, 30);
 		if (!job) throw new Error("Expected a job to claim");
 		const lease = leaseOf(job, workerId);
-		const attempt = await t.worker.db.beginAttempt(lease);
+		const attempt = await t.worker.db.beginAttempt(lease, options);
 		if (!attempt) throw new Error("Expected the attempt to start");
-		return { lease, attemptNo: attempt.attemptNo };
+		return { lease, ...attempt };
 	}
+
+	/** Fails the attempt with an error its policy retries, after the delay. */
+	const failForNow = (held: { lease: Lease; attemptNo: number }, retryDelayMs: number, runLifetimeMs?: number) =>
+		t.worker.db.failStep({ ...held.lease, attemptNo: held.attemptNo, error: "connection reset", errorCode: "HTTP_503", errorCategory: "server_error", retryDelayMs, runLifetimeMs });
+
+	/** Fails the attempt with an error that is not retried. */
+	const failForGood = (held: { lease: Lease; attemptNo: number }) =>
+		t.worker.db.failStep({ ...held.lease, attemptNo: held.attemptNo, error: "bad input", errorCode: "NODE_INPUT_INVALID", errorCategory: "validation" });
+
+	/** Makes every retry that is waiting due, as the passing of time would. */
+	const makeDue = () => t.pool.query("UPDATE jobs SET available_at = NOW() WHERE available_at > NOW()");
 
 	/** Runs the trigger step to completion, fanning out to nodes a and b. */
 	async function completeTrigger(next: string[] = [NODE.a, NODE.b]): Promise<void> {
@@ -62,7 +78,7 @@ describe.skipIf(!url)("DatabaseClient job queue", () => {
 	const step = (runId: string, nodeId: string) =>
 		one<{ id: string; status: string; input_json: unknown; output_json: unknown } | undefined>("SELECT * FROM step_executions WHERE run_id = $1 AND node_id = $2", [runId, nodeId]);
 	const attempts = async (stepExecutionId: string) =>
-		(await t.pool.query("SELECT attempt_no, status, error, error_code, finished_at FROM step_attempts WHERE step_execution_id = $1 ORDER BY attempt_no", [stepExecutionId])).rows;
+		(await t.pool.query("SELECT attempt_no, status, error, error_code, error_category, finished_at, retry_at FROM step_attempts WHERE step_execution_id = $1 ORDER BY attempt_no", [stepExecutionId])).rows;
 	const jobCount = async () => (await one<{ n: number }>("SELECT count(*)::int AS n FROM jobs")).n;
 	const workflowOf = async (version: string) => (await one<{ workflow_id: string }>("SELECT workflow_id FROM workflow_versions WHERE id = $1", [version])).workflow_id;
 	/** Stores the copy of a draft that a test run executes. */
@@ -158,10 +174,10 @@ describe.skipIf(!url)("DatabaseClient job queue", () => {
 	describe("beginAttempt", () => {
 		it("records attempt 1 as running and marks the step and the run as running", async () => {
 			const { runId, stepExecutionId } = await startRun();
-			const { attemptNo } = await begin();
+			const job = (await t.worker.db.claimJob("w1", 30)) as Job;
 
-			expect(attemptNo).toBe(1);
-			expect(await attempts(stepExecutionId)).toMatchObject([{ attempt_no: 1, status: "running", finished_at: null }]);
+			expect(await t.worker.db.beginAttempt(leaseOf(job, "w1"))).toEqual({ attemptNo: 1, abandonedAttempts: 0, runExpired: false });
+			expect(await attempts(stepExecutionId)).toMatchObject([{ attempt_no: 1, status: "running", finished_at: null, error_category: null, retry_at: null }]);
 			expect((await step(runId, NODE.trigger))?.status).toBe("running");
 			const current = await run(runId);
 			expect(current.status).toBe("running");
@@ -185,12 +201,28 @@ describe.skipIf(!url)("DatabaseClient job queue", () => {
 
 			const recovered = await begin("w2");
 
-			expect(recovered.attemptNo).toBe(2);
+			expect(recovered).toMatchObject({ attemptNo: 2, abandonedAttempts: 1 });
 			expect(await attempts(stepExecutionId)).toMatchObject([
-				{ attempt_no: 1, status: "failed_retryable", error_code: "ATTEMPT_ABANDONED" },
-				{ attempt_no: 2, status: "running", error_code: null },
+				{ attempt_no: 1, status: "failed_retryable", error_code: "ATTEMPT_ABANDONED", error_category: "abandoned", retry_at: null },
+				{ attempt_no: 2, status: "running", error_code: null, error_category: null },
 			]);
 			expect((await attempts(stepExecutionId))[0].finished_at).toBeInstanceOf(Date);
+		});
+
+		it("counts the attempts that were lost with their worker apart from the ones that failed (decision F18)", async () => {
+			await startRun();
+			await failForNow(await begin("w1"), 0);
+			expect(await begin("w1")).toMatchObject({ attemptNo: 2, abandonedAttempts: 0 });
+
+			await t.pool.query("UPDATE jobs SET lease_expires_at = NOW() - INTERVAL '1 second'");
+			const third = await begin("w2");
+			expect(third).toMatchObject({ attemptNo: 3, abandonedAttempts: 1 });
+
+			await failForNow(third, 0);
+			expect(await begin("w2")).toMatchObject({ attemptNo: 4, abandonedAttempts: 1 });
+
+			await t.pool.query("UPDATE jobs SET lease_expires_at = NOW() - INTERVAL '1 second'");
+			expect(await begin("w3")).toMatchObject({ attemptNo: 5, abandonedAttempts: 2 });
 		});
 
 		it("does not start work for a run that has already finished", async () => {
@@ -318,27 +350,77 @@ describe.skipIf(!url)("DatabaseClient job queue", () => {
 	});
 
 	describe("failStep", () => {
-		it("schedules a retry: the job is released for later and the run stays open", async () => {
+		it("schedules a retry: the attempt keeps its category, and the job is released until the time of the retry", async () => {
 			const { runId, stepExecutionId } = await startRun();
 			const { lease, attemptNo } = await begin();
-			const retryAt = new Date(Date.now() + 60_000);
 
-			await t.worker.db.failStep({ ...lease, attemptNo, error: "connection reset", errorCode: "UNKNOWN_ERROR", retryAt });
+			const result = await t.worker.db.failStep({ ...lease, attemptNo, error: "connection reset", errorCode: "HTTP_503", errorCategory: "server_error", retryDelayMs: 60_000 });
 
-			expect(await attempts(stepExecutionId)).toMatchObject([{ attempt_no: 1, status: "failed_retryable", error: "connection reset", error_code: "UNKNOWN_ERROR" }]);
+			const [attempt] = await attempts(stepExecutionId);
+			expect(attempt).toMatchObject({ attempt_no: 1, status: "failed_retryable", error: "connection reset", error_code: "HTTP_503", error_category: "server_error" });
+			expect(result).toEqual({ retryAt: attempt.retry_at });
 			expect((await step(runId, NODE.trigger))?.status).toBe("failed_retryable");
-			expect((await run(runId)).status).toBe("running");
 
 			const job = await one<Job>("SELECT * FROM jobs");
 			expect(job).toMatchObject({ claimed_by: null, lease_expires_at: null });
-			expect(job.available_at.getTime()).toBe(retryAt.getTime());
 			expect(await t.worker.db.claimJob("w2", 30)).toBeNull();
+		});
+
+		it("sets the time of the retry itself: the end of the attempt on its own clock, and the delay (decision F19)", async () => {
+			const { stepExecutionId } = await startRun();
+			const before = await one<{ now: Date }>("SELECT clock_timestamp() AS now");
+
+			await failForNow(await begin(), 60_000);
+
+			// Compared in the database, to the microsecond: the worker handed over a delay and no time.
+			const times = await one<{ exact: boolean; same: boolean; finished_at: Date; retry_at: Date }>(
+				`
+				SELECT a.retry_at - a.finished_at = INTERVAL '60 seconds' AS exact, j.available_at = a.retry_at AS same, a.finished_at, a.retry_at
+				FROM step_attempts a JOIN jobs j ON j.step_execution_id = a.step_execution_id
+				WHERE a.step_execution_id = $1
+				`,
+				[stepExecutionId],
+			);
+			const after = await one<{ now: Date }>("SELECT clock_timestamp() AS now");
+			expect(times).toMatchObject({ exact: true, same: true });
+			expect(times.finished_at.getTime()).toBeGreaterThanOrEqual(before.now.getTime());
+			expect(times.finished_at.getTime()).toBeLessThanOrEqual(after.now.getTime());
+			expect(times.retry_at.getTime() - times.finished_at.getTime()).toBe(60_000);
+		});
+
+		it("keeps a part of a millisecond of a delay", async () => {
+			const { stepExecutionId } = await startRun();
+
+			await failForNow(await begin(), 1500.5);
+
+			expect(await one("SELECT retry_at - finished_at = INTERVAL '1.5005 seconds' AS exact FROM step_attempts WHERE step_execution_id = $1", [stepExecutionId])).toEqual({ exact: true });
+		});
+
+		it("releases the job at once for a delay of nothing", async () => {
+			const { runId, stepExecutionId } = await startRun();
+
+			const result = await failForNow(await begin(), 0);
+
+			const [attempt] = await attempts(stepExecutionId);
+			expect(attempt).toMatchObject({ status: "failed_retryable", retry_at: attempt.finished_at });
+			expect(result).toEqual({ retryAt: attempt.finished_at });
+			expect((await run(runId)).status).toBe("running");
+			expect(await t.worker.db.claimJob("w2", 30)).toMatchObject({ step_execution_id: stepExecutionId, lease_token: 2 });
+		});
+
+		it.each([-1, Number.NaN, Number.POSITIVE_INFINITY])("refuses a delay of %s, and changes nothing", async (retryDelayMs) => {
+			const { runId, stepExecutionId } = await startRun();
+
+			await expect(failForNow(await begin(), retryDelayMs)).rejects.toBeInstanceOf(RangeError);
+
+			expect(await attempts(stepExecutionId)).toMatchObject([{ status: "running", error_category: null }]);
+			expect((await run(runId)).status).toBe("running");
+			expect(await one<Job>("SELECT * FROM jobs")).toMatchObject({ claimed_by: "w1" });
 		});
 
 		it("numbers the retry as the next attempt", async () => {
 			const { stepExecutionId } = await startRun();
-			const first = await begin();
-			await t.worker.db.failStep({ ...first.lease, attemptNo: first.attemptNo, error: "flaky", errorCode: "UNKNOWN_ERROR", retryAt: new Date() });
+			await failForNow(await begin(), 0);
 
 			const second = await begin();
 			expect(second.attemptNo).toBe(2);
@@ -357,8 +439,12 @@ describe.skipIf(!url)("DatabaseClient job queue", () => {
 			const failedStep = await one<{ node_id: string }>("SELECT node_id FROM step_executions WHERE id = $1", [lease.stepExecutionId]);
 			const sibling = failedStep.node_id === NODE.a ? NODE.b : NODE.a;
 
-			await t.worker.db.failStep({ ...lease, attemptNo, error: "bad config", errorCode: "NODE_CONFIG_INVALID" });
+			const result = await t.worker.db.failStep({ ...lease, attemptNo, error: "bad config", errorCode: "NODE_CONFIG_INVALID", errorCategory: "configuration" });
 
+			expect(result).toEqual({ retryAt: null });
+			expect(await attempts(lease.stepExecutionId)).toMatchObject([
+				{ attempt_no: 1, status: "failed_terminal", error: "bad config", error_code: "NODE_CONFIG_INVALID", error_category: "configuration", retry_at: null },
+			]);
 			expect((await step(runId, failedStep.node_id))?.status).toBe("failed_terminal");
 			expect((await step(runId, sibling))?.status).toBe("skipped");
 			expect(await jobCount()).toBe(0);
@@ -373,7 +459,7 @@ describe.skipIf(!url)("DatabaseClient job queue", () => {
 
 			const failing = await begin("w1");
 			const siblingJob = (await t.worker.db.claimJob("w2", 30)) as Job;
-			await t.worker.db.failStep({ ...failing.lease, attemptNo: failing.attemptNo, error: "boom", errorCode: "NODE_INPUT_INVALID" });
+			await failForGood(failing);
 
 			expect(await jobCount()).toBe(1);
 			expect(await t.worker.db.beginAttempt(leaseOf(siblingJob, "w2"))).toBeNull();
@@ -386,10 +472,8 @@ describe.skipIf(!url)("DatabaseClient job queue", () => {
 			const { runId } = await startRun();
 			await completeTrigger([NODE.a, NODE.b]);
 
-			const first = await begin("w1");
-			await t.worker.db.failStep({ ...first.lease, attemptNo: first.attemptNo, error: "flaky", errorCode: "UNKNOWN_ERROR", retryAt: new Date(Date.now() + 60_000) });
-			const second = await begin("w1");
-			await t.worker.db.failStep({ ...second.lease, attemptNo: second.attemptNo, error: "bad", errorCode: "NODE_INPUT_INVALID" });
+			await failForNow(await begin("w1"), 60_000);
+			await failForGood(await begin("w1"));
 
 			const statuses = (await t.pool.query("SELECT status FROM step_executions WHERE run_id = $1 AND node_id IN ($2, $3)", [runId, NODE.a, NODE.b])).rows;
 			expect(statuses).toEqual([{ status: "failed_terminal" }, { status: "failed_terminal" }]);
@@ -400,7 +484,7 @@ describe.skipIf(!url)("DatabaseClient job queue", () => {
 		it("truncates an error that is longer than the column", async () => {
 			const { stepExecutionId } = await startRun();
 			const { lease, attemptNo } = await begin();
-			await t.worker.db.failStep({ ...lease, attemptNo, error: "x".repeat(5000), errorCode: "UNKNOWN_ERROR" });
+			await t.worker.db.failStep({ ...lease, attemptNo, error: "x".repeat(5000), errorCode: "UNKNOWN_ERROR", errorCategory: "unknown" });
 
 			expect((await attempts(stepExecutionId))[0].error).toHaveLength(1000);
 		});
@@ -411,11 +495,210 @@ describe.skipIf(!url)("DatabaseClient job queue", () => {
 			await expireLease(t.pool, stale.lease.jobId);
 			await begin("w2");
 
-			await expect(t.worker.db.failStep({ ...stale.lease, attemptNo: stale.attemptNo, error: "late", errorCode: "UNKNOWN_ERROR" })).rejects.toBeInstanceOf(FencingError);
+			await expect(failForGood(stale)).rejects.toBeInstanceOf(FencingError);
+			await expect(failForNow(stale, 60_000)).rejects.toBeInstanceOf(FencingError);
 
 			expect((await run(runId)).status).toBe("running");
 			expect((await step(runId, NODE.trigger))?.status).toBe("running");
 			expect((await attempts(stepExecutionId)).map((attempt) => attempt.status)).toEqual(["failed_retryable", "running"]);
+		});
+	});
+
+	describe("a run that waits (decision F16)", () => {
+		it("waits when its only unfinished step is to be tried again later", async () => {
+			const { runId } = await startRun();
+
+			await failForNow(await begin(), 60_000);
+
+			expect(await run(runId)).toMatchObject({ status: "waiting", finished_at: null });
+		});
+
+		it("is running again when a worker begins the next attempt, and keeps the time it first started", async () => {
+			const { runId } = await startRun();
+			await failForNow(await begin(), 60_000);
+			const { started_at: startedAt } = await run(runId);
+			await makeDue();
+
+			// A retry that is due and not taken yet does not change the run: nothing wrote to it.
+			expect((await run(runId)).status).toBe("waiting");
+			await begin("w2");
+
+			expect(await run(runId)).toEqual(expect.objectContaining({ status: "running", started_at: startedAt }));
+		});
+
+		it("stays running while another step is running, and waits once that step is done", async () => {
+			const { runId } = await startRun();
+			await completeTrigger([NODE.a, NODE.b]);
+			const first = await begin("w1");
+			const second = await begin("w2");
+
+			await failForNow(first, 60_000);
+
+			expect((await run(runId)).status).toBe("running");
+
+			// Nothing follows the other step, so only the retry is left.
+			await t.worker.db.completeStep({ ...second.lease, attemptNo: second.attemptNo, output: 1, next: [], skippedNodeIds: [] });
+			expect(await run(runId)).toMatchObject({ status: "waiting", finished_at: null });
+		});
+
+		it("stays running while another step is due and not taken yet", async () => {
+			const { runId } = await startRun();
+			await completeTrigger([NODE.a, NODE.b]);
+
+			await failForNow(await begin("w1"), 60_000);
+
+			expect((await run(runId)).status).toBe("running");
+		});
+
+		it("stays running when the step that completes next to a waiting retry schedules another step", async () => {
+			const { runId } = await startRun();
+			await completeTrigger([NODE.a, NODE.b]);
+			const first = await begin("w1");
+			const second = await begin("w2");
+			await failForNow(first, 60_000);
+
+			await t.worker.db.completeStep({ ...second.lease, attemptNo: second.attemptNo, output: 1, next: [{ nodeId: NODE.c, input: 1 }], skippedNodeIds: [] });
+
+			expect((await run(runId)).status).toBe("running");
+		});
+
+		it("waits again when the next attempt fails and is to be tried again later", async () => {
+			const { runId } = await startRun();
+			await failForNow(await begin(), 60_000);
+			await makeDue();
+
+			await failForNow(await begin(), 120_000);
+
+			expect((await run(runId)).status).toBe("waiting");
+		});
+
+		it("fails when the next attempt fails for good", async () => {
+			const { runId } = await startRun();
+			await failForNow(await begin(), 60_000);
+			await makeDue();
+
+			await failForGood(await begin());
+
+			expect(await run(runId)).toMatchObject({ status: "failed", finished_at: expect.any(Date) });
+			expect(await jobCount()).toBe(0);
+		});
+
+		it("succeeds when the next attempt is the last thing it had to do", async () => {
+			const { runId } = await startRun();
+			await failForNow(await begin(), 60_000);
+			await makeDue();
+
+			const { lease, attemptNo } = await begin();
+			await t.worker.db.completeStep({ ...lease, attemptNo, output: "done", next: [], skippedNodeIds: [] });
+
+			expect(await run(runId)).toMatchObject({ status: "succeeded", finished_at: expect.any(Date) });
+		});
+
+		it("schedules no retry for a run that is over", async () => {
+			const { runId } = await startRun();
+			const held = await begin();
+			await t.pool.query("UPDATE runs SET status = 'failed', finished_at = NOW() WHERE id = $1", [runId]);
+
+			expect(await failForNow(held, 60_000)).toEqual({ retryAt: null });
+
+			expect((await run(runId)).status).toBe("failed");
+			expect((await step(runId, NODE.trigger))?.status).toBe("failed_terminal");
+			expect(await attempts(held.lease.stepExecutionId)).toMatchObject([{ status: "failed_terminal", error_code: "HTTP_503", error_category: "server_error", retry_at: null }]);
+			expect(await jobCount()).toBe(0);
+		});
+	});
+
+	describe("the life of a run (decision F19)", () => {
+		/** Makes the run as old as the interval says, on the database's clock. */
+		const age = (runId: string, interval: string) => t.pool.query("UPDATE runs SET created_at = NOW() - $2::interval WHERE id = $1", [runId, interval]);
+
+		it("tells the worker that begins an attempt that the run has outlived its life", async () => {
+			const { runId, stepExecutionId } = await startRun();
+			await age(runId, "30 days 1 second");
+
+			const begun = await begin("w1", { runLifetimeMs: THIRTY_DAYS_MS });
+
+			// The attempt is on record as running: the worker closes it with the code of the refusal.
+			expect(begun).toMatchObject({ attemptNo: 1, abandonedAttempts: 0, runExpired: true });
+			expect(await attempts(stepExecutionId)).toMatchObject([{ attempt_no: 1, status: "running" }]);
+		});
+
+		it("lets an attempt begin within the life of the run", async () => {
+			const { runId } = await startRun();
+			await age(runId, "29 days 23 hours");
+
+			expect(await begin("w1", { runLifetimeMs: THIRTY_DAYS_MS })).toMatchObject({ runExpired: false });
+		});
+
+		it("measures the life from the creation of the run, not from its start", async () => {
+			const { runId } = await startRun();
+			await age(runId, "2 days");
+			await t.pool.query("UPDATE runs SET started_at = NOW() WHERE id = $1", [runId]);
+
+			expect(await begin("w1", { runLifetimeMs: DAY_MS })).toMatchObject({ runExpired: true });
+		});
+
+		it("knows no end of a run when it is told no lifetime", async () => {
+			const { runId } = await startRun();
+			await age(runId, "10 years");
+
+			const begun = await begin();
+			expect(begun).toMatchObject({ runExpired: false });
+			expect(await failForNow(begun, 3_600_000)).toEqual({ retryAt: expect.any(Date) });
+			expect((await run(runId)).status).toBe("waiting");
+		});
+
+		it("does not schedule a retry whose wait would end after the life of the run: the step fails with RUN_LIFETIME_EXCEEDED", async () => {
+			const { runId, stepExecutionId } = await startRun();
+			const begun = await begin("w1", { runLifetimeMs: THIRTY_DAYS_MS });
+			await age(runId, "29 days 23 hours 59 minutes 30 seconds");
+
+			const result = await failForNow(begun, 60_000, THIRTY_DAYS_MS);
+
+			expect(result).toEqual({ retryAt: null });
+			const [attempt] = await attempts(stepExecutionId);
+			expect(attempt).toMatchObject({ status: "failed_terminal", error_code: "RUN_LIFETIME_EXCEEDED", error_category: "expired", retry_at: null });
+			// What the attempt itself failed with stays readable (decision F43).
+			expect(attempt.error).toContain("HTTP_503");
+			expect(attempt.error).toContain("connection reset");
+			expect((await step(runId, NODE.trigger))?.status).toBe("failed_terminal");
+			expect(await run(runId)).toMatchObject({ status: "failed", finished_at: expect.any(Date) });
+			expect(await jobCount()).toBe(0);
+		});
+
+		it("schedules a retry whose wait ends within the life of the run", async () => {
+			const { runId, stepExecutionId } = await startRun();
+			const begun = await begin("w1", { runLifetimeMs: THIRTY_DAYS_MS });
+			await age(runId, "29 days 23 hours 59 minutes 30 seconds");
+
+			const result = await failForNow(begun, 10_000, THIRTY_DAYS_MS);
+
+			expect(result).toEqual({ retryAt: expect.any(Date) });
+			expect(await attempts(stepExecutionId)).toMatchObject([{ status: "failed_retryable", error_code: "HTTP_503", error_category: "server_error" }]);
+			expect((await run(runId)).status).toBe("waiting");
+		});
+
+		it("does not look at the life of the run for a failure that is not retried", async () => {
+			const { runId, stepExecutionId } = await startRun();
+			const begun = await begin();
+			await age(runId, "31 days");
+
+			await t.worker.db.failStep({ ...begun.lease, attemptNo: begun.attemptNo, error: "bad input", errorCode: "NODE_INPUT_INVALID", errorCategory: "validation", runLifetimeMs: THIRTY_DAYS_MS });
+
+			expect(await attempts(stepExecutionId)).toMatchObject([{ status: "failed_terminal", error_code: "NODE_INPUT_INVALID", error_category: "validation" }]);
+		});
+
+		it("keeps the message of a retry it refuses within the column", async () => {
+			const { runId, stepExecutionId } = await startRun();
+			const { lease, attemptNo } = await begin();
+			await age(runId, "30 days");
+
+			await t.worker.db.failStep({ ...lease, attemptNo, error: "x".repeat(5000), errorCode: "HTTP_503", errorCategory: "server_error", retryDelayMs: 1000, runLifetimeMs: THIRTY_DAYS_MS });
+
+			const [attempt] = await attempts(stepExecutionId);
+			expect(attempt.error_code).toBe("RUN_LIFETIME_EXCEEDED");
+			expect(attempt.error).toHaveLength(1000);
+			expect(attempt.error).toContain("HTTP_503");
 		});
 	});
 

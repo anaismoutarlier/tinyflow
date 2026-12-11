@@ -1,9 +1,19 @@
 import { describe, it, expect } from "vitest";
-import { FencingError, type CompleteStepParams, type FailStepParams, type Job, type Lease, type StepContext } from "@tinyflow/database";
+import {
+	FencingError,
+	type BeginAttemptOptions,
+	type BegunAttempt,
+	type CompleteStepParams,
+	type FailStepParams,
+	type FailStepResult,
+	type Job,
+	type Lease,
+	type StepContext,
+} from "@tinyflow/database";
 import { NodeRegistry } from "@tinyflow/engine";
 import { registerBuiltinNodes } from "@tinyflow/nodes";
-import type { NodeDefinition, NodeExecutionContext, NodeLogRecord, WorkflowDefinition } from "@tinyflow/schemas";
-import { fakeNode, id, workflow } from "./test-helpers.js";
+import type { NodeDefinition, NodeExecutionContext, NodeLogRecord, RetryPolicy, WorkflowDefinition, WorkflowNode } from "@tinyflow/schemas";
+import { RETRYING, failure, fakeNode, id, workflow } from "./test-helpers.js";
 import { WorkflowWorker, type WorkerLogEntry, type WorkerOptions, type WorkerStore } from "../worker.js";
 
 // start -> shape -> check -+- true --> audit -> done
@@ -29,11 +39,16 @@ const orderFlow = workflow(
 /** A store that hands out one job and records what the worker does with it. */
 class FakeStore implements WorkerStore {
 	queue: Job[] = [];
-	attempt: { attemptNo: number } | null = { attemptNo: 1 };
+	attempt: BegunAttempt | null = { attemptNo: 1, abandonedAttempts: 0, runExpired: false };
+	/** What `failStep` answers when it is asked for a retry. Null: the database did not schedule it. */
+	retryAt: Date | null = new Date("2026-12-10T12:00:00.000Z");
 	/** An error to throw from the method of that name. */
 	errors: Partial<Record<keyof WorkerStore, unknown>> = {};
 
 	began: Lease[] = [];
+	beganWith: BeginAttemptOptions[] = [];
+	/** How often the step's data was loaded. */
+	loaded = 0;
 	completed: CompleteStepParams[] = [];
 	failed: FailStepParams[] = [];
 
@@ -44,14 +59,16 @@ class FakeStore implements WorkerStore {
 		return this.queue.shift() ?? null;
 	}
 
-	async beginAttempt(lease: Lease): Promise<{ attemptNo: number } | null> {
+	async beginAttempt(lease: Lease, options: BeginAttemptOptions = {}): Promise<BegunAttempt | null> {
 		if (this.errors.beginAttempt) throw this.errors.beginAttempt;
 		this.began.push(lease);
+		this.beganWith.push(options);
 		return this.attempt;
 	}
 
 	async loadStepContext(): Promise<StepContext> {
 		if (this.errors.loadStepContext) throw this.errors.loadStepContext;
+		this.loaded++;
 		return this.context;
 	}
 
@@ -60,9 +77,10 @@ class FakeStore implements WorkerStore {
 		this.completed.push(params);
 	}
 
-	async failStep(params: FailStepParams): Promise<void> {
+	async failStep(params: FailStepParams): Promise<FailStepResult> {
 		if (this.errors.failStep) throw this.errors.failStep;
 		this.failed.push(params);
+		return { retryAt: params.retryDelayMs === undefined ? null : this.retryAt };
 	}
 }
 
@@ -79,6 +97,8 @@ const job = (): Job => ({
 
 const LEASE: Lease = { jobId: "job-1", workerId: "w1", leaseToken: 7, stepExecutionId: "step-1" };
 
+const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
+
 interface SetupOptions {
 	definition?: unknown;
 	/** Number of the node the claimed step belongs to. */
@@ -87,7 +107,12 @@ interface SetupOptions {
 	/** Outputs of steps that already succeeded, as [node number, output]. */
 	outputs?: Array<[n: number, output: unknown]>;
 	triggerPayload?: unknown;
+	/** The number of the attempt in the trace of the step. */
 	attemptNo?: number;
+	/** How many of the attempts before it were lost with their worker. */
+	abandonedAttempts?: number;
+	/** The run has outlived its life. */
+	runExpired?: boolean;
 	extraNodes?: NodeDefinition[];
 	worker?: Partial<WorkerOptions>;
 }
@@ -103,7 +128,7 @@ function setup(options: SetupOptions) {
 		outputs: (options.outputs ?? []).map(([n, output]) => ({ nodeId: id(n), output })),
 	});
 	store.queue.push(job());
-	store.attempt = { attemptNo: options.attemptNo ?? 1 };
+	store.attempt = { attemptNo: options.attemptNo ?? 1, abandonedAttempts: options.abandonedAttempts ?? 0, runExpired: options.runExpired ?? false };
 
 	const registry = registerBuiltinNodes(new NodeRegistry());
 	for (const node of options.extraNodes ?? []) registry.register(node);
@@ -122,22 +147,36 @@ function setup(options: SetupOptions) {
 	return { store, worker, nodeLogs, workerLogs };
 }
 
-/** A one-node-after-the-trigger workflow around a fake node. */
-const fakeFlow: WorkflowDefinition = workflow(
-	[
-		{ n: 1, kind: "manualTrigger" },
-		{ n: 2, kind: "httpRequest" },
-		{ n: 3, kind: "end" },
-	],
-	[
-		[1, "default", 2],
-		[2, "default", 3],
-	],
-);
+/** A one-node-after-the-trigger workflow around a fake node, which may state a retry policy of its own. */
+const fakeFlow = (retry?: WorkflowNode["retry"]): WorkflowDefinition =>
+	workflow(
+		[
+			{ n: 1, kind: "manualTrigger" },
+			{ n: 2, kind: "httpRequest", retry },
+			{ n: 3, kind: "end" },
+		],
+		[
+			[1, "default", 2],
+			[2, "default", 3],
+		],
+	);
 
-function setupFake(execute: NodeDefinition["execute"], options: Partial<SetupOptions> = {}) {
-	return setup({ definition: fakeFlow, node: 2, input: { n: 1 }, outputs: [[1, {}]], extraNodes: [fakeNode(execute)], ...options });
+interface FakeOptions extends Partial<SetupOptions> {
+	/** The retry policy of the fake node's kind. Without it the kind has one attempt. */
+	defaultRetry?: RetryPolicy;
+	/** What the node itself states over that policy. */
+	retry?: WorkflowNode["retry"];
 }
+
+function setupFake(execute: NodeDefinition["execute"], options: FakeOptions = {}) {
+	const { defaultRetry, retry, ...rest } = options;
+	return setup({ definition: fakeFlow(retry), node: 2, input: { n: 1 }, outputs: [[1, {}]], extraNodes: [fakeNode(execute, { defaultRetry })], ...rest });
+}
+
+/** A node whose remote system is down: an error that trying again can fix. */
+const down: NodeDefinition["execute"] = async () => {
+	throw failure("HTTP_503", "server_error", "Service unavailable");
+};
 
 describe("WorkflowWorker — executing a step", () => {
 	it("does nothing when there is no job", async () => {
@@ -256,7 +295,7 @@ describe("WorkflowWorker — what a node can see", () => {
 		await worker.runOnce();
 
 		expect(store.completed).toEqual([]);
-		expect(store.failed[0]).toMatchObject({ errorCode: "EXPR_MISSING_REFERENCE", retryAt: undefined });
+		expect(store.failed[0]).toMatchObject({ errorCode: "EXPR_MISSING_REFERENCE", errorCategory: "validation", retryDelayMs: undefined });
 	});
 
 	it("passes the attempt number, a key that is stable across attempts, and the logger", async () => {
@@ -296,7 +335,7 @@ describe("WorkflowWorker — what a node can see", () => {
 		await worker.runOnce();
 
 		expect(aborted).toBe(true);
-		expect(store.failed[0]).toMatchObject({ errorCode: "UNKNOWN_ERROR" });
+		expect(store.failed[0]).toMatchObject({ errorCode: "UNKNOWN_ERROR", errorCategory: "unknown" });
 	});
 });
 
@@ -314,66 +353,89 @@ describe("WorkflowWorker — failures", () => {
 
 		expect(store.completed).toEqual([]);
 		expect(store.failed).toHaveLength(1);
-		expect(store.failed[0]).toMatchObject({ ...LEASE, attemptNo: 1, errorCode: "NODE_CONFIG_INVALID", retryAt: undefined });
+		expect(store.failed[0]).toMatchObject({ ...LEASE, attemptNo: 1, errorCode: "NODE_CONFIG_INVALID", errorCategory: "configuration", retryDelayMs: undefined });
 		expect(store.failed[0].error).toContain("fields");
 	});
 
-	it("schedules a retry for an error it cannot classify", async () => {
+	it("fails a step of a kind without a retry policy at its first error, whatever the error (decision F17)", async () => {
+		const { store, worker } = setupFake(down);
+		await worker.runOnce();
+
+		expect(store.failed).toEqual([
+			{ ...LEASE, attemptNo: 1, error: "Service unavailable", errorCode: "HTTP_503", errorCategory: "server_error", retryDelayMs: undefined, runLifetimeMs: THIRTY_DAYS_MS },
+		]);
+	});
+
+	it("asks for a retry of an error that the policy of its node names, after the first delay of the policy", async () => {
+		const { store, worker } = setupFake(down, { defaultRetry: RETRYING, worker: { random: () => 0.5 } });
+		await worker.runOnce();
+
+		// Full jitter: a random part, here half, of the first delay of one second.
+		expect(store.failed).toEqual([
+			{ ...LEASE, attemptNo: 1, error: "Service unavailable", errorCode: "HTTP_503", errorCategory: "server_error", retryDelayMs: 500, runLifetimeMs: THIRTY_DAYS_MS },
+		]);
+		// A delay and never a time: the time is the database's to compute (decision F19).
+		expect(store.failed[0]).not.toHaveProperty("retryAt");
+	});
+
+	it("waits longer after each failure, and asks for no retry after the last attempt of the policy", async () => {
+		const delays: Array<number | undefined> = [];
+		for (const attemptNo of [1, 2, 3]) {
+			const { store, worker } = setupFake(down, { defaultRetry: RETRYING, retry: { jitter: "none" }, attemptNo });
+			await worker.runOnce();
+			delays.push(store.failed[0].retryDelayMs);
+		}
+
+		expect(delays).toEqual([1000, 2000, undefined]);
+	});
+
+	it.each([
+		["an error without a category", new Error("socket hang up"), "UNKNOWN_ERROR", "unknown"],
+		["a request that the remote system refused", failure("HTTP_404", "client_error", "Not found"), "HTTP_404", "client_error"],
+	] as const)("does not retry %s: the policy does not name its category", async (_name, error, errorCode, errorCategory) => {
 		const { store, worker } = setupFake(
+			async () => {
+				throw error;
+			},
+			{ defaultRetry: RETRYING },
+		);
+		await worker.runOnce();
+
+		expect(store.failed[0]).toMatchObject({ ...LEASE, attemptNo: 1, errorCode, errorCategory, retryDelayMs: undefined });
+	});
+
+	it("follows what the node states over the policy of its kind (decision F5)", async () => {
+		// One attempt by default. The node asks for two, and for a retry of an error without a category.
+		const eager = setupFake(
 			async () => {
 				throw new Error("socket hang up");
 			},
-			{ worker: { retryDelayMs: 5000 } },
+			{ retry: { maxAttempts: 2, retryOn: ["unknown"], jitter: "none", initialDelayMs: 250 } },
 		);
-		const before = Date.now();
-		await worker.runOnce();
+		await eager.worker.runOnce();
+		expect(eager.store.failed[0]).toMatchObject({ errorCategory: "unknown", retryDelayMs: 250 });
 
-		expect(store.failed[0]).toMatchObject({ ...LEASE, attemptNo: 1, errorCode: "UNKNOWN_ERROR", error: "socket hang up" });
-		const retryIn = (store.failed[0].retryAt as Date).getTime() - before;
-		expect(retryIn).toBeGreaterThanOrEqual(5000);
-		expect(retryIn).toBeLessThan(6000);
+		// Three attempts by default. The node asks for one.
+		const once = setupFake(down, { defaultRetry: RETRYING, retry: { maxAttempts: 1 } });
+		await once.worker.runOnce();
+		expect(once.store.failed[0]).toMatchObject({ errorCategory: "server_error", retryDelayMs: undefined });
 	});
 
-	it("stops retrying at the attempt limit", async () => {
-		const failing: NodeDefinition["execute"] = async () => {
-			throw new Error("still down");
-		};
-
-		const second = setupFake(failing, { attemptNo: 2 });
-		await second.worker.runOnce();
-		expect(second.store.failed[0].retryAt).toBeInstanceOf(Date);
-
-		const third = setupFake(failing, { attemptNo: 3 });
-		await third.worker.runOnce();
-		expect(third.store.failed[0]).toMatchObject({ attemptNo: 3, errorCode: "UNKNOWN_ERROR", retryAt: undefined });
-	});
-
-	it("honors a configured attempt limit", async () => {
-		const { store, worker } = setupFake(
-			async () => {
-				throw new Error("down");
-			},
-			{ attemptNo: 1, worker: { maxAttempts: 1 } },
-		);
-		await worker.runOnce();
-
-		expect(store.failed[0].retryAt).toBeUndefined();
-	});
-
-	it("does not execute a step that has already used up its attempts by crashing workers", async () => {
+	it("fails the step for good, without executing it, when its stored retry policy is out of bounds", async () => {
 		let executed = false;
 		const { store, worker } = setupFake(
 			async (_config, input) => {
 				executed = true;
 				return { type: "success", output: input, selectedPort: "default" };
 			},
-			{ attemptNo: 4 },
+			{ retry: { maxAttempts: 99 } },
 		);
 		await worker.runOnce();
 
 		expect(executed).toBe(false);
 		expect(store.completed).toEqual([]);
-		expect(store.failed[0]).toMatchObject({ attemptNo: 4, errorCode: "MAX_ATTEMPTS_EXCEEDED", retryAt: undefined });
+		expect(store.failed[0]).toMatchObject({ errorCode: "WORKFLOW_INVALID", errorCategory: "configuration", retryDelayMs: undefined });
+		expect(store.failed[0].error).toContain("maxAttempts");
 	});
 
 	it("removes credentials and control characters from the error it stores", async () => {
@@ -389,25 +451,152 @@ describe("WorkflowWorker — failures", () => {
 		const { store, worker } = setup({ definition: { nodes: "nope" }, node: 1 });
 		await worker.runOnce();
 
-		expect(store.failed[0]).toMatchObject({ errorCode: "WORKFLOW_INVALID", retryAt: undefined });
+		expect(store.failed[0]).toMatchObject({ errorCode: "WORKFLOW_INVALID", errorCategory: "configuration", retryDelayMs: undefined });
 	});
 
 	it("fails the step for good when its node is not in the workflow", async () => {
 		const { store, worker } = setup({ node: 42 });
 		await worker.runOnce();
 
-		expect(store.failed[0]).toMatchObject({ errorCode: "WORKFLOW_INVALID", retryAt: undefined });
+		expect(store.failed[0]).toMatchObject({ errorCode: "WORKFLOW_INVALID", errorCategory: "configuration", retryDelayMs: undefined });
 		expect(store.failed[0].error).toContain(id(42));
 	});
 
-	it("retries when the step's data cannot be loaded", async () => {
+	it("does not turn a storage error while the step's data is loaded into a failure of the step (decision F40)", async () => {
 		const { store, worker } = setup({ node: 1 });
 		store.errors.loadStepContext = new Error("connection terminated");
+
+		await expect(worker.runOnce()).rejects.toThrow("connection terminated");
+		// Nothing is stored. The lease runs out, and the worker that takes the job next closes this attempt as abandoned.
+		expect(store.failed).toEqual([]);
+		expect(store.completed).toEqual([]);
+	});
+
+	it("says in its log whether the step is tried again, and when", async () => {
+		const retried = setupFake(down, { defaultRetry: RETRYING });
+		await retried.worker.runOnce();
+		expect(retried.workerLogs).toEqual([
+			{
+				level: "warn",
+				message: "Step failed; it will be retried",
+				workerId: "w1",
+				stepExecutionId: "step-1",
+				attempt: 1,
+				errorCode: "HTTP_503",
+				errorCategory: "server_error",
+				error: "Service unavailable",
+				retryAt: "2026-12-10T12:00:00.000Z",
+			},
+		]);
+
+		const final = setupFake(down);
+		await final.worker.runOnce();
+		expect(final.workerLogs).toEqual([
+			{ level: "error", message: "Step failed", workerId: "w1", stepExecutionId: "step-1", attempt: 1, errorCode: "HTTP_503", errorCategory: "server_error", error: "Service unavailable" },
+		]);
+	});
+
+	it("logs the failure as final when the database does not schedule the retry it was asked for", async () => {
+		const { store, worker, workerLogs } = setupFake(down, { defaultRetry: RETRYING });
+		// The run would be over by then, or a cancel was requested in the meantime.
+		store.retryAt = null;
 		await worker.runOnce();
 
-		expect(store.failed[0]).toMatchObject({ errorCode: "UNKNOWN_ERROR" });
-		expect(store.failed[0].retryAt).toBeInstanceOf(Date);
+		expect(store.failed[0].retryDelayMs).toEqual(expect.any(Number));
+		expect(workerLogs).toMatchObject([{ level: "error", message: "Step failed" }]);
 	});
+});
+
+describe("WorkflowWorker — attempts lost with their worker (decision F18)", () => {
+	it("does not count a lost attempt against the policy", async () => {
+		// The third attempt in the trace, but the second that the policy has seen: one was lost.
+		const third = setupFake(down, { defaultRetry: RETRYING, retry: { jitter: "none" }, attemptNo: 3, abandonedAttempts: 1 });
+		await third.worker.runOnce();
+		expect(third.store.failed[0]).toMatchObject({ attemptNo: 3, retryDelayMs: 2000 });
+
+		const fourth = setupFake(down, { defaultRetry: RETRYING, retry: { jitter: "none" }, attemptNo: 4, abandonedAttempts: 1 });
+		await fourth.worker.runOnce();
+		expect(fourth.store.failed[0]).toMatchObject({ attemptNo: 4, retryDelayMs: undefined });
+	});
+
+	it("executes a step of a kind with one attempt again after its worker was lost", async () => {
+		const seen: number[] = [];
+		const { store, worker } = setupFake(
+			async (_config, input, context) => {
+				seen.push(context.attempt);
+				return { type: "success", output: input, selectedPort: "default" };
+			},
+			{ attemptNo: 3, abandonedAttempts: 2 },
+		);
+		await worker.runOnce();
+
+		expect(store.failed).toEqual([]);
+		expect(store.completed).toHaveLength(1);
+		// The node is told the number in the trace, lost attempts included.
+		expect(seen).toEqual([3]);
+	});
+
+	it("does not execute a step whose worker was lost three times", async () => {
+		let executed = false;
+		const { store, worker } = setupFake(
+			async (_config, input) => {
+				executed = true;
+				return { type: "success", output: input, selectedPort: "default" };
+			},
+			{ defaultRetry: RETRYING, attemptNo: 4, abandonedAttempts: 3 },
+		);
+		await worker.runOnce();
+
+		expect(executed).toBe(false);
+		// Refused before anything is read: the step's data may be what takes the worker down.
+		expect(store.loaded).toBe(0);
+		expect(store.completed).toEqual([]);
+		expect(store.failed).toEqual([
+			{ ...LEASE, attemptNo: 4, error: expect.stringContaining("3 times"), errorCode: "MAX_ATTEMPTS_EXCEEDED", errorCategory: "abandoned", retryDelayMs: undefined, runLifetimeMs: THIRTY_DAYS_MS },
+		]);
+	});
+
+	it("honors a configured limit of lost attempts", async () => {
+		const { store, worker } = setupFake(down, { attemptNo: 2, abandonedAttempts: 1, worker: { maxAbandonedAttempts: 1 } });
+		await worker.runOnce();
+
+		expect(store.failed[0]).toMatchObject({ attemptNo: 2, errorCode: "MAX_ATTEMPTS_EXCEEDED", errorCategory: "abandoned" });
+	});
+});
+
+describe("WorkflowWorker — the life of a run (decision F19)", () => {
+	it("tells the store how long a run may live: 30 days unless configured otherwise", async () => {
+		const usual = setupFake(down, { defaultRetry: RETRYING });
+		await usual.worker.runOnce();
+		expect(usual.store.beganWith).toEqual([{ runLifetimeMs: THIRTY_DAYS_MS }]);
+		expect(usual.store.failed[0].runLifetimeMs).toBe(THIRTY_DAYS_MS);
+
+		const short = setupFake(down, { defaultRetry: RETRYING, worker: { runLifetimeMs: 60_000 } });
+		await short.worker.runOnce();
+		expect(short.store.beganWith).toEqual([{ runLifetimeMs: 60_000 }]);
+		expect(short.store.failed[0].runLifetimeMs).toBe(60_000);
+	});
+
+	it("does not execute a step of a run that has outlived its life", async () => {
+		let executed = false;
+		const { store, worker } = setupFake(
+			async (_config, input) => {
+				executed = true;
+				return { type: "success", output: input, selectedPort: "default" };
+			},
+			// Lost three times as well: the end of the run is the reason that is stored.
+			{ defaultRetry: RETRYING, runExpired: true, attemptNo: 4, abandonedAttempts: 3 },
+		);
+		await worker.runOnce();
+
+		expect(executed).toBe(false);
+		expect(store.loaded).toBe(0);
+		expect(store.completed).toEqual([]);
+		expect(store.failed).toEqual([
+			{ ...LEASE, attemptNo: 4, error: expect.any(String), errorCode: "RUN_LIFETIME_EXCEEDED", errorCategory: "expired", retryDelayMs: undefined, runLifetimeMs: THIRTY_DAYS_MS },
+		]);
+	});
+
 });
 
 describe("WorkflowWorker — other node results", () => {
@@ -418,12 +607,12 @@ describe("WorkflowWorker — other node results", () => {
 		expect(store.completed).toEqual([{ ...LEASE, attemptNo: 1, status: "skipped", output: null, next: [], skippedNodeIds: [id(3)] }]);
 	});
 
-	it("fails a node that asks to wait, which Phase 1 does not support", async () => {
+	it("fails a node that asks to wait, which is not supported yet", async () => {
 		const { store, worker } = setupFake(async () => ({ type: "wait", resumeAt: new Date() }));
 		await worker.runOnce();
 
 		expect(store.completed).toEqual([]);
-		expect(store.failed[0]).toMatchObject({ errorCode: "WAIT_UNSUPPORTED", retryAt: undefined });
+		expect(store.failed[0]).toMatchObject({ errorCode: "WAIT_UNSUPPORTED", errorCategory: "configuration", retryDelayMs: undefined });
 	});
 });
 

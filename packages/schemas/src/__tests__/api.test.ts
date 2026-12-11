@@ -5,6 +5,7 @@ import {
 	DraftResponseSchema,
 	EmptyRequestSchema,
 	IdempotencyKeySchema,
+	NodeTypeSchema,
 	PublishRequestSchema,
 	RerunRequestSchema,
 	RunListResponseSchema,
@@ -425,7 +426,7 @@ describe("response schemas", () => {
 		expect(issuePaths(RunResponseSchema, { ...run, payload: null, outputs: [{ nodeId: NODE_ID, output: 1 }], failedStep: null })).toEqual(["outputs.0.nodeName"]);
 	});
 
-	const attempt = { attemptNo: 1, status: "failed_retryable", startedAt: at, finishedAt: at, errorCode: "UNKNOWN_ERROR", error: "Connection reset" };
+	const attempt = { attemptNo: 1, status: "failed_retryable", startedAt: at, finishedAt: at, errorCode: "HTTP_503", error: "Service unavailable", errorCategory: "server_error", retryAt: at };
 	const step = {
 		id: NODE_ID,
 		nodeId: NODE_ID,
@@ -435,12 +436,12 @@ describe("response schemas", () => {
 		createdAt: at,
 		startedAt: at,
 		finishedAt: at,
-		attempts: [attempt, { attemptNo: 2, status: "succeeded", startedAt: at, finishedAt: at, errorCode: null, error: null }],
+		attempts: [attempt, { attemptNo: 2, status: "succeeded", startedAt: at, finishedAt: at, errorCode: null, error: null, errorCategory: null, retryAt: null }],
 	};
 	const skipped = { ...step, nodeName: null, status: "skipped", startedAt: null, attempts: [] };
 
 	it("StepSummarySchema describes a step with its attempts", () => {
-		const running = { ...step, status: "running", finishedAt: null, attempts: [{ ...attempt, status: "running", finishedAt: null, errorCode: null, error: null }] };
+		const running = { ...step, status: "running", finishedAt: null, attempts: [{ ...attempt, status: "running", finishedAt: null, errorCode: null, error: null, errorCategory: null, retryAt: null }] };
 
 		expect(StepSummarySchema.strict().safeParse(step).success).toBe(true);
 		expect(StepSummarySchema.strict().safeParse(skipped).success).toBe(true);
@@ -449,6 +450,28 @@ describe("response schemas", () => {
 		expect(issuePaths(StepSummarySchema, { ...step, attempts: [{ ...attempt, attemptNo: 0 }] })).toEqual(["attempts.0.attemptNo"]);
 		expect(issuePaths(StepSummarySchema, { ...step, attempts: [{ ...attempt, status: "skipped" }] })).toEqual(["attempts.0.status"]);
 		expect(issuePaths(StepSummarySchema, { ...step, attempts: undefined })).toEqual(["attempts"]);
+	});
+
+	it("StepSummarySchema has the category of a failed attempt and the time of its retry (decision F19)", () => {
+		const last = { ...attempt, status: "failed_terminal", errorCategory: "expired", retryAt: null };
+		const { errorCategory: _errorCategory, ...withoutCategory } = attempt;
+		const { retryAt: _retryAt, ...withoutRetryAt } = attempt;
+
+		expect(StepSummarySchema.strict().safeParse({ ...step, attempts: [attempt, last] }).success).toBe(true);
+		expect(issuePaths(StepSummarySchema, { ...step, attempts: [{ ...attempt, errorCategory: "flaky" }] })).toEqual(["attempts.0.errorCategory"]);
+		expect(issuePaths(StepSummarySchema, { ...step, attempts: [{ ...attempt, retryAt: "soon" }] })).toEqual(["attempts.0.retryAt"]);
+		expect(issuePaths(StepSummarySchema, { ...step, attempts: [withoutCategory] })).toEqual(["attempts.0.errorCategory"]);
+		expect(issuePaths(StepSummarySchema, { ...step, attempts: [withoutRetryAt] })).toEqual(["attempts.0.retryAt"]);
+	});
+
+	it("NodeTypeSchema has the retry policy of the kind (decision F42)", () => {
+		const defaultRetry = { maxAttempts: 3, initialDelayMs: 1000, multiplier: 2, maxDelayMs: 60_000, jitter: "full", retryOn: ["timeout", "network", "rate_limited", "server_error"] };
+		const type = { kind: "log", category: "utility", ports: { inputs: ["default"], outputs: ["default"] }, configSchema: { type: "object" }, defaultRetry };
+		const { defaultRetry: _defaultRetry, ...withoutPolicy } = type;
+
+		expect(NodeTypeSchema.strict().safeParse(type).success).toBe(true);
+		expect(issuePaths(NodeTypeSchema, withoutPolicy)).toEqual(["defaultRetry"]);
+		expect(issuePaths(NodeTypeSchema, { ...type, defaultRetry: { ...defaultRetry, maxAttempts: 11 } })).toEqual(["defaultRetry.maxAttempts"]);
 	});
 
 	it("StepListResponseSchema is all the steps of a run: it has no cursor", () => {

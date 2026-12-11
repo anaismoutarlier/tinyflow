@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { NodeCategorySchema, NodeKindSchema, RunStatusSchema, StepStatusSchema, WorkflowDefinitionSchema } from "./workflow.js";
+import { ErrorCategorySchema, NodeCategorySchema, NodeKindSchema, RetryPolicySchema, RunStatusSchema, StepStatusSchema, WorkflowDefinitionSchema } from "./workflow.js";
 
 // Request and response bodies of the HTTP API (system-design §11). They live
 // here rather than in apps/api so that the web app can parse the same shapes.
@@ -297,9 +297,12 @@ export const StepAttemptSummarySchema = z.object({
 	startedAt: TimestampSchema,
 	// Null while the attempt is running.
 	finishedAt: TimestampSchema.nullable(),
-	// Both null unless the attempt failed.
+	// All three null unless the attempt failed.
 	errorCode: z.string().nullable(),
 	error: z.string().nullable(),
+	errorCategory: ErrorCategorySchema.nullable(),
+	// When the step is tried again, on the database's clock. Null for an attempt that was not followed by a wait.
+	retryAt: TimestampSchema.nullable(),
 });
 
 export type StepAttemptSummary = z.infer<typeof StepAttemptSummarySchema>;
@@ -372,6 +375,8 @@ export const NodeTypeSchema = z.object({
 	// JSON Schema generated from the node's config schema. A hint for building
 	// forms: rules it cannot express are only enforced by the validator.
 	configSchema: z.record(z.unknown()),
+	// When a failed step of this kind is tried again, unless its node states a `retry` of its own.
+	defaultRetry: RetryPolicySchema,
 });
 
 export type NodeType = z.infer<typeof NodeTypeSchema>;

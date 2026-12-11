@@ -1,5 +1,15 @@
 import { describe, it, expect } from 'vitest';
-import { WorkflowDefinitionSchema, WorkflowNodeSchema, WorkflowEdgeSchema } from '../workflow.js';
+import {
+  DEFAULT_RETRY_POLICY,
+  ErrorCategorySchema,
+  RetryableCategorySchema,
+  RetryOverrideSchema,
+  RetryPolicySchema,
+  TRANSIENT_ERROR_CATEGORIES,
+  WorkflowDefinitionSchema,
+  WorkflowNodeSchema,
+  WorkflowEdgeSchema
+} from '../workflow.js';
 
 describe('Workflow Schemas', () => {
   it('should validate a simple workflow definition', () => {
@@ -136,6 +146,140 @@ describe('Workflow Schemas', () => {
 
     it('rejects a non-string name', () => {
       expect(WorkflowNodeSchema.safeParse({ ...base, name: 5 }).success).toBe(false);
+    });
+  });
+
+  describe('error categories (decisions F17, F37)', () => {
+    it('names the thirteen categories an attempt can fail with', () => {
+      expect(ErrorCategorySchema.options).toEqual([
+        'timeout',
+        'network',
+        'rate_limited',
+        'server_error',
+        'client_error',
+        'validation',
+        'configuration',
+        'refused',
+        'too_large',
+        'canceled',
+        'unknown',
+        'abandoned',
+        'expired'
+      ]);
+    });
+
+    it('counts four of them as transient', () => {
+      expect(TRANSIENT_ERROR_CATEGORIES).toEqual(['timeout', 'network', 'rate_limited', 'server_error']);
+    });
+
+    it('lets a policy retry on every category but canceled, abandoned, and expired (decision F39)', () => {
+      expect(RetryableCategorySchema.options).toEqual(ErrorCategorySchema.options.filter((c) => !['canceled', 'abandoned', 'expired'].includes(c)));
+    });
+  });
+
+  describe('retry policy (decision F17)', () => {
+    const policy = { maxAttempts: 3, initialDelayMs: 1000, multiplier: 2, maxDelayMs: 60_000, jitter: 'full', retryOn: ['timeout', 'network'] };
+    const HOUR = 3_600_000;
+
+    it('accepts a complete policy', () => {
+      expect(RetryPolicySchema.safeParse(policy).success).toBe(true);
+      expect(RetryPolicySchema.safeParse({ ...policy, jitter: 'none', retryOn: [] }).success).toBe(true);
+    });
+
+    it('accepts the bounds themselves', () => {
+      expect(RetryPolicySchema.safeParse({ ...policy, maxAttempts: 1, initialDelayMs: 100, multiplier: 1, maxDelayMs: 100 }).success).toBe(true);
+      expect(RetryPolicySchema.safeParse({ ...policy, maxAttempts: 10, initialDelayMs: HOUR, multiplier: 10, maxDelayMs: HOUR }).success).toBe(true);
+    });
+
+    it.each([
+      ['no attempt', { maxAttempts: 0 }],
+      ['more than ten attempts', { maxAttempts: 11 }],
+      ['a fraction of an attempt', { maxAttempts: 2.5 }],
+      ['a first delay under 100 ms', { initialDelayMs: 99 }],
+      ['a first delay over an hour', { initialDelayMs: HOUR + 1, maxDelayMs: HOUR }],
+      ['a fraction of a millisecond', { initialDelayMs: 100.5 }],
+      ['a factor under 1', { multiplier: 0.5 }],
+      ['a factor over 10', { multiplier: 10.5 }],
+      ['a longest delay over an hour', { maxDelayMs: HOUR + 1 }],
+      ['a first delay above the longest delay', { initialDelayMs: 5000, maxDelayMs: 4000 }],
+      ['a jitter it does not know', { jitter: 'equal' }],
+      ['a category it does not know', { retryOn: ['flaky'] }],
+      ['the category canceled', { retryOn: ['canceled'] }],
+      ['the category abandoned', { retryOn: ['abandoned'] }],
+      ['the category expired', { retryOn: ['expired'] }]
+    ])('rejects %s', (_name, change) => {
+      expect(RetryPolicySchema.safeParse({ ...policy, ...change }).success).toBe(false);
+    });
+
+    it('rejects a policy with a field missing', () => {
+      const { retryOn: _retryOn, ...rest } = policy;
+      expect(RetryPolicySchema.safeParse(rest).success).toBe(false);
+    });
+
+    it('has a default for the kinds that state none: one attempt, so no retry', () => {
+      expect(DEFAULT_RETRY_POLICY).toEqual({
+        maxAttempts: 1,
+        initialDelayMs: 1000,
+        multiplier: 2,
+        maxDelayMs: 60_000,
+        jitter: 'full',
+        retryOn: ['timeout', 'network', 'rate_limited', 'server_error']
+      });
+      expect(RetryPolicySchema.safeParse(DEFAULT_RETRY_POLICY).success).toBe(true);
+    });
+
+    describe('what a node states over the default of its kind', () => {
+      it('may be any part of a policy', () => {
+        expect(RetryOverrideSchema.safeParse({}).success).toBe(true);
+        expect(RetryOverrideSchema.safeParse({ maxAttempts: 5 }).success).toBe(true);
+        expect(RetryOverrideSchema.safeParse({ retryOn: ['unknown'], jitter: 'none' }).success).toBe(true);
+        expect(RetryOverrideSchema.safeParse(policy).success).toBe(true);
+      });
+
+      it.each([
+        ['more than ten attempts', { maxAttempts: 11 }],
+        ['a first delay under 100 ms', { initialDelayMs: 50 }],
+        ['a factor over 10', { multiplier: 11 }],
+        ['a longest delay over an hour', { maxDelayMs: HOUR + 1 }],
+        ['the category abandoned', { retryOn: ['abandoned'] }],
+        ['a field it does not know', { maxAttempt: 2 }]
+      ])('is held to the bounds: rejects %s', (_name, override) => {
+        expect(RetryOverrideSchema.safeParse(override).success).toBe(false);
+      });
+    });
+  });
+
+  describe('retry of a node (decisions F5, F41)', () => {
+    const base = {
+      id: '550e8400-e29b-41d4-a716-446655440001',
+      kind: 'set' as const,
+      config: {},
+      position: { x: 0, y: 0 }
+    };
+
+    it('is optional, and kept when given', () => {
+      const retry = { maxAttempts: 4, retryOn: ['timeout'] };
+
+      expect(WorkflowNodeSchema.parse(base)).not.toHaveProperty('retry');
+      expect(WorkflowNodeSchema.parse({ ...base, retry }).retry).toEqual(retry);
+      expect(WorkflowNodeSchema.parse({ ...base, retry: {} }).retry).toEqual({});
+    });
+
+    it('is checked for its shape only: a draft out of bounds can be saved', () => {
+      const retry = { maxAttempts: 500, initialDelayMs: 1, multiplier: 0, maxDelayMs: -1, jitter: 'equal', retryOn: ['flaky'] };
+
+      expect(WorkflowNodeSchema.safeParse({ ...base, retry }).success).toBe(true);
+    });
+
+    it.each([
+      ['a retry that is no object', 'always'],
+      ['a count that is no number', { maxAttempts: 'three' }],
+      ['a jitter that is no string', { jitter: true }],
+      ['categories that are no list', { retryOn: 'timeout' }],
+      ['a category that is no string', { retryOn: [5] }],
+      ['a field it does not know', { maxAttempt: 2 }]
+    ])('rejects %s', (_name, retry) => {
+      expect(WorkflowNodeSchema.safeParse({ ...base, retry }).success).toBe(false);
     });
   });
 });

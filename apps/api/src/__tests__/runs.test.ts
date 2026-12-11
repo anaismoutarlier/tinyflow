@@ -9,6 +9,7 @@ import {
 	RunResponseSchema,
 	StepListResponseSchema,
 	StepResponseSchema,
+	TinyFlowError,
 	type RunListResponse,
 	type StepSummary,
 	type WorkflowDefinition,
@@ -49,6 +50,8 @@ const OTHER = 6;
  * A draft with two branches: `trigger.ok` decides which one is taken, and a
  * payload whose `ok` is not a boolean fails the run at the `ifElse` node.
  * The `ifElse` node and the End node of the `false` branch have no name.
+ * The `log` node of the `true` branch states a retry policy of its own
+ * (decision F5): three attempts, the first retry up to a minute later.
  */
 function branchDraftOf(workflowId: string): WorkflowDefinition {
 	return {
@@ -56,7 +59,7 @@ function branchDraftOf(workflowId: string): WorkflowDefinition {
 			[
 				node(TRIGGER, "manualTrigger", { name: "start" }),
 				node(CHECK, "ifElse", { config: { condition: "{{ trigger.ok }}" } }),
-				node(YES, "log", { name: "yes" }),
+				node(YES, "log", { name: "yes", retry: { maxAttempts: 3, initialDelayMs: 60_000 } }),
 				node(NO, "log", { name: "no" }),
 				node(DONE, "end", { name: "done", config: { output: { answer: "yes", user: "{{ trigger.user }}" } } }),
 				node(OTHER, "end"),
@@ -66,6 +69,9 @@ function branchDraftOf(workflowId: string): WorkflowDefinition {
 		id: workflowId,
 	};
 }
+
+/** An error a retry policy takes for transient: the connection was lost. */
+const reset = (message: string) => new TinyFlowError("ECONNRESET", message, { category: "network" });
 
 function send(app: Express, cookie: string | null, method: Method, path: string, body?: unknown): request.Test {
 	const req = request(app)[method](path);
@@ -263,7 +269,8 @@ describe.skipIf(!url)("run inspection routes", { timeout: 30_000 }, () => {
 	async function work(runId: string): Promise<string> {
 		// Without this, a worker that is shown no row is waited for until the deadline below.
 		await assertWorkerSeesEveryRow(t);
-		const worker = new WorkflowWorker({ store: t.worker.db, registry, logger: { log: () => {} }, log: () => {}, retryDelayMs: 0, pollIntervalMs: 5 });
+		// `random` is the jitter of a retry: at 0 a step is tried again at once.
+		const worker = new WorkflowWorker({ store: t.worker.db, registry, logger: { log: () => {} }, log: () => {}, random: () => 0, pollIntervalMs: 5 });
 		const deadline = Date.now() + 20_000;
 		for (;;) {
 			const worked = await worker.runOnce();
@@ -736,16 +743,26 @@ describe.skipIf(!url)("run inspection routes", { timeout: 30_000 }, () => {
 
 		it("names the step that failed after it was retried, with the error of its last attempt", async () => {
 			const runId = await newRun(alice);
-			failLogNodeWith(new Error("first"), new Error("second"), new Error("third"));
+			failLogNodeWith(reset("first"), reset("second"), reset("third"));
 
 			expect(await work(runId)).toBe("failed");
 
-			expect((await getRun(alice, runId)).body.failedStep).toMatchObject({ nodeId: id(YES), nodeName: "yes", nodeKind: "log", errorCode: "UNKNOWN_ERROR", error: "third" });
+			expect((await getRun(alice, runId)).body.failedStep).toMatchObject({ nodeId: id(YES), nodeName: "yes", nodeKind: "log", errorCode: "ECONNRESET", error: "third" });
+		});
+
+		it("names the step that failed with an error its retry policy does not retry", async () => {
+			const runId = await newRun(alice);
+			failLogNodeWith(new Error("first"));
+
+			expect(await work(runId)).toBe("failed");
+
+			expect((await getRun(alice, runId)).body.failedStep).toMatchObject({ nodeId: id(YES), errorCode: "UNKNOWN_ERROR", error: "first" });
+			expect((await stepsOf(alice, runId)).find((entry) => numberOf(entry) === YES)!.attempts).toMatchObject([{ attemptNo: 1, status: "failed_terminal", errorCategory: "unknown", retryAt: null }]);
 		});
 
 		it("shows the error as the worker stored it: without the secrets that were in it", async () => {
 			const runId = await newRun(alice);
-			failLogNodeWith(Object.assign(new Error("Login refused for https://ada:s3cret@example.com/ with password=hunter2"), { code: "UPSTREAM_REFUSED", retryable: false }));
+			failLogNodeWith(new TinyFlowError("UPSTREAM_REFUSED", "Login refused for https://ada:s3cret@example.com/ with password=hunter2", { category: "refused" }));
 
 			expect(await work(runId)).toBe("failed");
 			const { failedStep } = (await getRun(alice, runId)).body;
@@ -756,15 +773,17 @@ describe.skipIf(!url)("run inspection routes", { timeout: 30_000 }, () => {
 			expect(failedStep.error).not.toContain("hunter2");
 		});
 
-		it("has no failed step while a step is waiting to be tried again", async () => {
+		it("is waiting, with no failed step, while a step is waiting to be tried again", async () => {
 			const runId = await newRun(alice);
-			failLogNodeWith(new Error("first"));
-			const worker = new WorkflowWorker({ store: t.worker.db, registry, logger: { log: () => {} }, log: () => {}, retryDelayMs: 60_000, pollIntervalMs: 5 });
+			failLogNodeWith(reset("first"));
+			// Half of the minute the node's policy allows before its first retry.
+			const worker = new WorkflowWorker({ store: t.worker.db, registry, logger: { log: () => {} }, log: () => {}, random: () => 0.5, pollIntervalMs: 5 });
 			while (await worker.runOnce());
 
 			const res = await getRun(alice, runId);
 
-			expect(res.body).toMatchObject({ status: "running", finishedAt: null, failedStep: null });
+			expect(RunResponseSchema.strict().safeParse(res.body).success).toBe(true);
+			expect(res.body).toMatchObject({ status: "waiting", finishedAt: null, failedStep: null });
 			expect((await stepRow(runId, YES)).status).toBe("failed_retryable");
 		});
 
@@ -829,7 +848,7 @@ describe.skipIf(!url)("run inspection routes", { timeout: 30_000 }, () => {
 
 			for (const n of [TRIGGER, CHECK, YES, DONE]) {
 				const step = byNode[n];
-				expect(step.attempts).toEqual([{ attemptNo: 1, status: "succeeded", startedAt: expect.any(String), finishedAt: expect.any(String), errorCode: null, error: null }]);
+				expect(step.attempts).toEqual([{ attemptNo: 1, status: "succeeded", startedAt: expect.any(String), finishedAt: expect.any(String), errorCode: null, errorCategory: null, error: null, retryAt: null }]);
 				expect(step.startedAt).toBe(step.attempts[0].startedAt);
 				expect(step.finishedAt).toBe((await stepRow(runId, n)).updated_at.toISOString());
 			}
@@ -841,20 +860,34 @@ describe.skipIf(!url)("run inspection routes", { timeout: 30_000 }, () => {
 			expect(position(YES)).toBeLessThan(position(DONE));
 		});
 
-		it("lists every attempt of a step that was retried, with the error of each", async () => {
+		it("lists every attempt of a step that was retried, with the error of each, its category, and when the retry was due", async () => {
 			const runId = await newRun(alice);
-			failLogNodeWith(new Error("Connection reset"), Object.assign(new Error("Service unavailable"), { code: "HTTP_503" }));
+			failLogNodeWith(reset("Connection reset"), new TinyFlowError("HTTP_503", "Service unavailable", { category: "server_error" }));
 
 			expect(await work(runId)).toBe("succeeded");
 			const step = (await stepsOf(alice, runId)).find((entry) => numberOf(entry) === YES)!;
 
 			expect(step.status).toBe("succeeded");
 			expect(step.attempts).toEqual([
-				{ attemptNo: 1, status: "failed_retryable", startedAt: expect.any(String), finishedAt: expect.any(String), errorCode: "UNKNOWN_ERROR", error: "Connection reset" },
-				{ attemptNo: 2, status: "failed_retryable", startedAt: expect.any(String), finishedAt: expect.any(String), errorCode: "HTTP_503", error: "Service unavailable" },
-				{ attemptNo: 3, status: "succeeded", startedAt: expect.any(String), finishedAt: expect.any(String), errorCode: null, error: null },
+				{ attemptNo: 1, status: "failed_retryable", startedAt: expect.any(String), finishedAt: expect.any(String), errorCode: "ECONNRESET", errorCategory: "network", error: "Connection reset", retryAt: expect.any(String) },
+				{ attemptNo: 2, status: "failed_retryable", startedAt: expect.any(String), finishedAt: expect.any(String), errorCode: "HTTP_503", errorCategory: "server_error", error: "Service unavailable", retryAt: expect.any(String) },
+				{ attemptNo: 3, status: "succeeded", startedAt: expect.any(String), finishedAt: expect.any(String), errorCode: null, errorCategory: null, error: null, retryAt: null },
 			]);
 			expect(step.startedAt).toBe(step.attempts[0].startedAt);
+		});
+
+		it("gives the time a retry is due as the database set it: the end of the attempt plus the delay", async () => {
+			const runId = await newRun(alice);
+			failLogNodeWith(reset("Connection reset"));
+			const worker = new WorkflowWorker({ store: t.worker.db, registry, logger: { log: () => {} }, log: () => {}, random: () => 0.5, pollIntervalMs: 5 });
+			while (await worker.runOnce());
+
+			const [attempt] = (await stepsOf(alice, runId)).find((entry) => numberOf(entry) === YES)!.attempts;
+
+			expect(attempt).toMatchObject({ status: "failed_retryable", errorCategory: "network" });
+			expect(Date.parse(attempt.retryAt!) - Date.parse(attempt.finishedAt!)).toBe(30_000);
+			const stored = await t.pool.query<{ retry_at: Date }>("SELECT a.retry_at FROM step_attempts a JOIN step_executions s ON s.id = a.step_execution_id WHERE s.run_id = $1 AND a.retry_at IS NOT NULL", [runId]);
+			expect(stored.rows.map((row) => row.retry_at.toISOString())).toEqual([attempt.retryAt]);
 		});
 
 		it("shows where a failed run stopped", async () => {
@@ -875,7 +908,9 @@ describe.skipIf(!url)("run inspection routes", { timeout: 30_000 }, () => {
 					startedAt: expect.any(String),
 					finishedAt: expect.any(String),
 					errorCode: "EXPR_TYPE_MISMATCH",
+					errorCategory: "validation",
 					error: "Condition must evaluate to a boolean but got a number",
+					retryAt: null,
 				},
 			]);
 		});

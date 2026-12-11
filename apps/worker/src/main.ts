@@ -2,12 +2,13 @@ import { Pool } from "pg";
 import { DatabaseClient, checkRole, resolveConnectionString } from "@tinyflow/database";
 import { NodeRegistry } from "@tinyflow/engine";
 import { registerBuiltinNodes } from "@tinyflow/nodes";
+import { maxAbandonedAttemptsFrom, runLifetimeMsFrom } from "./config.js";
 import { createNodeLogger, createWorkerLog } from "./logger.js";
-import { WorkflowWorker } from "./worker.js";
+import { WorkflowWorker, type WorkerOptions } from "./worker.js";
 
 // Entry point of the worker process. Everything worth testing lives in
-// worker.ts; this file only wires the real database, the built-in nodes and
-// the stdout log sinks together and handles shutdown.
+// worker.ts and config.ts; this file only wires the real database, the
+// built-in nodes and the stdout log sinks together and handles shutdown.
 
 const log = createWorkerLog();
 
@@ -19,6 +20,15 @@ if (!connectionString) {
 	process.exit(1);
 }
 
+// A setting that cannot be read stops the worker here, before it takes a job.
+let settings: Pick<WorkerOptions, "maxAbandonedAttempts" | "runLifetimeMs">;
+try {
+	settings = { maxAbandonedAttempts: maxAbandonedAttemptsFrom(process.env), runLifetimeMs: runLifetimeMsFrom(process.env) };
+} catch (error) {
+	log({ level: "error", message: error instanceof Error ? error.message : String(error) });
+	process.exit(1);
+}
+
 const pool = new Pool({ connectionString });
 const db = new DatabaseClient(pool);
 const worker = new WorkflowWorker({
@@ -26,6 +36,7 @@ const worker = new WorkflowWorker({
 	registry: registerBuiltinNodes(new NodeRegistry()),
 	logger: createNodeLogger(),
 	log,
+	...settings,
 });
 
 let shuttingDown = false;

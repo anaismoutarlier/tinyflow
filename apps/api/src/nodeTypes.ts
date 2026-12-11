@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { zodToJsonSchema } from "zod-to-json-schema";
 import type { NodeRegistry } from "@tinyflow/engine";
-import type { NodeDefinition, NodeType, NodeTypesResponse } from "@tinyflow/schemas";
+import { DEFAULT_RETRY_POLICY, type NodeDefinition, type NodeType, type NodeTypesResponse } from "@tinyflow/schemas";
 
 function describeNode(node: NodeDefinition): NodeType {
 	// Inlined (no $ref), so an entry can be used without the rest of the document.
@@ -12,6 +12,8 @@ function describeNode(node: NodeDefinition): NodeType {
 		category: node.category,
 		ports: { inputs: [...node.ports.inputs], outputs: [...node.ports.outputs] },
 		configSchema,
+		// What the worker applies to a node of this kind that states no policy of its own (decision F42).
+		defaultRetry: node.defaultRetry ?? DEFAULT_RETRY_POLICY,
 	};
 }
 

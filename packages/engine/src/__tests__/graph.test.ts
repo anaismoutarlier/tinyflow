@@ -610,6 +610,78 @@ describe('GraphValidator with a node registry', () => {
     expect(result.errors).toEqual([expect.objectContaining({ code: 'INVALID_REFERENCE', nodeId: 'end' })]);
   });
 
+  describe('retry of a node (decision F41)', () => {
+    const http = { maxAttempts: 3, initialDelayMs: 1000, multiplier: 2, maxDelayMs: 60_000, jitter: 'full' as const, retryOn: ['timeout' as const, 'network' as const] };
+    const retrying = new NodeRegistry();
+    retrying.register(templated('manualTrigger', [], ['default']));
+    retrying.register({ ...templated('httpRequest', ['default'], ['default']), defaultRetry: http });
+    retrying.register(templated('end', ['default'], []));
+
+    const withRetry = (retry: WorkflowNode['retry'], kind: NodeKind = 'httpRequest', config: Record<string, unknown> = {}) =>
+      workflow(
+        [node('trigger', 'manualTrigger'), node('call', kind, { retry, config }), node('end', 'end')],
+        [edge('e1', 'trigger', 'call'), edge('e2', 'call', 'end')]
+      );
+
+    it('should accept a node without one, and one within the bounds', () => {
+      expect(validator.validate(withRetry(undefined), retrying).errors).toEqual([]);
+      expect(validator.validate(withRetry({}), retrying).errors).toEqual([]);
+      expect(validator.validate(withRetry({ maxAttempts: 10, initialDelayMs: 100, multiplier: 1, maxDelayMs: 3_600_000, jitter: 'none', retryOn: ['unknown'] }), retrying).errors).toEqual([]);
+    });
+
+    it.each([
+      ['more than ten attempts', { maxAttempts: 11 }, 'maxAttempts'],
+      ['no attempt', { maxAttempts: 0 }, 'maxAttempts'],
+      ['a first delay under 100 ms', { initialDelayMs: 10 }, 'initialDelayMs'],
+      ['a first delay over an hour', { initialDelayMs: 3_600_001, maxDelayMs: 3_600_000 }, 'initialDelayMs'],
+      ['a factor under 1', { multiplier: 0.5 }, 'multiplier'],
+      ['a factor over 10', { multiplier: 11 }, 'multiplier'],
+      ['a longest delay over an hour', { maxDelayMs: 3_600_001 }, 'maxDelayMs'],
+      ['a jitter that does not exist', { jitter: 'equal' }, 'jitter'],
+      ['a category that does not exist', { retryOn: ['flaky'] }, 'retryOn'],
+      ['a category that no policy may retry on', { retryOn: ['abandoned'] }, 'retryOn']
+    ])('should reject %s and name the node and the field', (_name, retry, field) => {
+      const result = validator.validate(withRetry(retry), retrying);
+
+      expect(result.valid).toBe(false);
+      expect(result.errors).toEqual([expect.objectContaining({ code: 'INVALID_RETRY_POLICY', nodeId: 'call' })]);
+      expect(result.errors[0].message).toContain(field);
+      expect(result.errors[0].message).toContain('httpRequest');
+    });
+
+    it('should reject a first delay above the longest delay of the kind', () => {
+      // 90 s is within the bounds; the longest delay of the kind is 60 s.
+      const result = validator.validate(withRetry({ initialDelayMs: 90_000 }), retrying);
+
+      expect(result.errors).toEqual([expect.objectContaining({ code: 'INVALID_RETRY_POLICY', nodeId: 'call' })]);
+      expect(result.errors[0].message).toContain('initialDelayMs');
+    });
+
+    it('should hold a node of a kind without a policy of its own to the default policy', () => {
+      const first = validator.validate(withRetry({ initialDelayMs: 90_000 }, 'set'), registry);
+      const attempts = validator.validate(withRetry({ maxAttempts: 3, retryOn: ['unknown'] }, 'set'), registry);
+
+      expect(first.errors).toEqual([expect.objectContaining({ code: 'INVALID_RETRY_POLICY', nodeId: 'call' })]);
+      expect(attempts.errors).toEqual([]);
+    });
+
+    it('should report it next to a config that is invalid as well', () => {
+      const result = validator.validate(withRetry({ maxAttempts: 11 }, 'httpRequest', { valeu: 'typo' }), retrying);
+
+      expect(result.errors.map((error) => error.code).sort()).toEqual(['INVALID_NODE_CONFIG', 'INVALID_RETRY_POLICY']);
+    });
+
+    it('should say nothing about the retry of a kind that has no implementation', () => {
+      const result = validator.validate(withRetry({ maxAttempts: 11 }), registry);
+
+      expect(result.errors).toEqual([expect.objectContaining({ code: 'UNKNOWN_NODE_KIND', nodeId: 'call' })]);
+    });
+
+    it('should not check it without a registry', () => {
+      expect(validator.validate(withRetry({ maxAttempts: 11 })).errors).toEqual([]);
+    });
+  });
+
   it('should be reachable through validateWorkflow', () => {
     const definition = workflow([node('trigger', 'manualTrigger'), node('call', 'httpRequest')], [edge('e1', 'trigger', 'call')]);
 

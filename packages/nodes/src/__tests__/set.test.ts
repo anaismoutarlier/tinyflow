@@ -159,7 +159,7 @@ describe("set — references", () => {
 		const error = await runError(setNode, { fields: [{ name: "x", value: "{{ input.nope }}" }] }, { other: 1 });
 		expect(error).toBeInstanceOf(ExpressionError);
 		expect((error as ExpressionError).code).toBe("EXPR_MISSING_REFERENCE");
-		expect((error as ExpressionError).retryable).toBe(false);
+		expect((error as ExpressionError).category).toBe("validation");
 		expect((error as Error).message).toContain("input.nope");
 	});
 
@@ -231,7 +231,7 @@ describe("set — input handling", () => {
 	])("rejects %s as input in merge mode", async (_label, input) => {
 		const error = await runError(setNode, { fields: [{ name: "a", value: 1 }] }, input);
 		expect(error).toBeInstanceOf(NodeInputError);
-		expect((error as NodeInputError).retryable).toBe(false);
+		expect((error as NodeInputError).category).toBe("validation");
 	});
 
 	it("does not spread an array into index keys", async () => {

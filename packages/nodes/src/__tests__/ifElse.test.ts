@@ -192,7 +192,7 @@ describe("ifElse — strict failures", () => {
 
 	it("marks these failures as terminal", async () => {
 		const error = await runError(ifElseNode, { condition: "{{ input.value }}" }, { value: 1 });
-		expect((error as ExpressionError).retryable).toBe(false);
+		expect((error as ExpressionError).category).toBe("validation");
 	});
 
 	it("does not put the offending value in the error message", async () => {

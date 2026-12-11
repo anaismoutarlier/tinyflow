@@ -34,12 +34,105 @@ export const NodeNameSchema = z
 	.regex(/^[A-Za-z_][A-Za-z0-9_]*$/, "Node name must start with a letter or underscore and contain only letters, digits, and underscores")
 	.refine((name) => !RESERVED_NODE_NAMES.has(name), "Node name is reserved");
 
+// What went wrong in a failed attempt, as far as trying again is concerned
+// (decisions F17, F37). A node states the category on the error it throws; an
+// error that states none is `unknown`. The last two are never stated by a
+// node: `abandoned` is an attempt that was lost with its worker, `expired` one
+// that the life of its run ended.
+export const ErrorCategorySchema = z.enum([
+	"timeout",
+	"network",
+	"rate_limited",
+	"server_error",
+	"client_error",
+	"validation",
+	"configuration",
+	"refused",
+	"too_large",
+	"canceled",
+	"unknown",
+	"abandoned",
+	"expired",
+]);
+
+export type ErrorCategory = z.infer<typeof ErrorCategorySchema>;
+
+// The categories that trying again can fix. The default policy retries on these.
+export const TRANSIENT_ERROR_CATEGORIES = ["timeout", "network", "rate_limited", "server_error"] as const satisfies readonly ErrorCategory[];
+
+// What a policy may retry on: every category but the three that end a step whatever the policy says (decision F39).
+export const RetryableCategorySchema = z.enum(["timeout", "network", "rate_limited", "server_error", "client_error", "validation", "configuration", "refused", "too_large", "unknown"]);
+
+export type RetryableCategory = z.infer<typeof RetryableCategorySchema>;
+
+// The bounds of a retry policy (decision F17).
+export const RETRY_LIMITS = {
+	maxAttempts: 10,
+	minInitialDelayMs: 100,
+	maxMultiplier: 10,
+	maxDelayMs: 60 * 60 * 1000,
+} as const;
+
+const retryPolicyFields = {
+	// Executions of the step in all, the first one included. 1 means no retry.
+	maxAttempts: z.number().int().min(1).max(RETRY_LIMITS.maxAttempts),
+	// The wait before the second attempt. Every later wait is the one before it times `multiplier`, up to `maxDelayMs`.
+	initialDelayMs: z.number().int().min(RETRY_LIMITS.minInitialDelayMs).max(RETRY_LIMITS.maxDelayMs),
+	multiplier: z.number().min(1).max(RETRY_LIMITS.maxMultiplier),
+	maxDelayMs: z.number().int().min(0).max(RETRY_LIMITS.maxDelayMs),
+	// `full`: the wait is a random time between zero and the computed one.
+	jitter: z.enum(["none", "full"]),
+	retryOn: z.array(RetryableCategorySchema),
+};
+
+// Retry policy: complete and within its bounds. A node kind states one as its default.
+export const RetryPolicySchema = z
+	.object(retryPolicyFields)
+	.refine((policy) => policy.initialDelayMs <= policy.maxDelayMs, { message: "The first delay must not be longer than the longest delay", path: ["initialDelayMs"] });
+
+export type RetryPolicy = z.infer<typeof RetryPolicySchema>;
+
+// What a node states over the default of its kind: any of the fields, each
+// within its bounds. Checked when a workflow is validated, not when it is saved.
+export const RetryOverrideSchema = z.object(retryPolicyFields).partial().strict();
+
+export type RetryOverride = z.infer<typeof RetryOverrideSchema>;
+
+// The policy of a kind that states none: one attempt (decision F17).
+export const DEFAULT_RETRY_POLICY: RetryPolicy = {
+	maxAttempts: 1,
+	initialDelayMs: 1000,
+	multiplier: 2,
+	maxDelayMs: 60_000,
+	jitter: "full",
+	retryOn: [...TRANSIENT_ERROR_CATEGORIES],
+};
+
+// The `retry` of a node as a definition stores it: the shape only, so that a
+// draft with a value out of bounds can be saved. The graph validator holds it
+// to RetryOverrideSchema (INVALID_RETRY_POLICY, decision F41).
+export const NodeRetrySchema = z
+	.object({
+		maxAttempts: z.number(),
+		initialDelayMs: z.number(),
+		multiplier: z.number(),
+		maxDelayMs: z.number(),
+		jitter: z.string(),
+		retryOn: z.array(z.string()),
+	})
+	.partial()
+	.strict();
+
+export type NodeRetry = z.infer<typeof NodeRetrySchema>;
+
 // Workflow node definition
 export const WorkflowNodeSchema = z.object({
 	id: z.string().uuid(),
 	name: NodeNameSchema.optional(),
 	kind: NodeKindSchema,
 	config: z.record(z.unknown()),
+	// Fields of the retry policy that differ from the default of the node's kind (decision F5)
+	retry: NodeRetrySchema.optional(),
 	position: z.object({
 		x: z.number(),
 		y: z.number(),
@@ -82,18 +175,6 @@ export type RunStatus = z.infer<typeof RunStatusSchema>;
 export const StepStatusSchema = z.enum(["pending", "running", "succeeded", "failed_retryable", "failed_terminal", "skipped"]);
 export type StepStatus = z.infer<typeof StepStatusSchema>;
 
-// Retry policy
-export const RetryPolicySchema = z.object({
-	maxAttempts: z.number().int().min(1),
-	initialDelayMs: z.number().nonnegative(),
-	multiplier: z.number().positive(),
-	maxDelayMs: z.number().nonnegative(),
-	jitter: z.enum(["none", "full"]),
-	retryOn: z.array(z.string()),
-});
-
-export type RetryPolicy = z.infer<typeof RetryPolicySchema>;
-
 // Structured log record emitted by nodes (the log node today)
 export const LogLevelSchema = z.enum(["debug", "info", "warn", "error"]);
 export type LogLevel = z.infer<typeof LogLevelSchema>;
@@ -117,7 +198,7 @@ export interface NodeLogger {
 export interface NodeExecutionContext {
 	runId: string;
 	nodeId: string;
-	// 1 for the first execution of this step, +1 for every later one (retry or crash recovery)
+	// 1 for the first execution of this step, +1 for every later one (retry or crash recovery): the attempt's number in the trace
 	attempt: number;
 	// Stable across attempts of the same step: a side-effecting node hands it to
 	// the remote system so that a retried call can be recognized as a duplicate.
@@ -155,5 +236,8 @@ export interface NodeDefinition<TConfig = unknown> {
 	// Paths the node's {{ expressions }} read, for static validation
 	// (a nodes.<name> reference must point at an upstream node). Omit if the config has no templates.
 	references?(config: TConfig): PathReference[];
+	// When a failed step of this kind is tried again. Omit for DEFAULT_RETRY_POLICY: one attempt.
+	// A node of the kind may state its own `retry` over it.
+	defaultRetry?: RetryPolicy;
 	execute(config: TConfig, input: unknown, context: NodeExecutionContext): Promise<NodeResult>;
 }

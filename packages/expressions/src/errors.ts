@@ -11,12 +11,12 @@ export type ExpressionErrorCode =
  * Every failure in this package is an ExpressionError.
  *
  * Expressions are deterministic: the same template against the same data
- * fails the same way every time, so `retryable` is always false. The engine
- * classifies errors by that flag (duck-typed), which keeps this package free
- * of dependencies.
+ * fails the same way every time, so the category is always `validation`,
+ * which no default retry policy retries. The engine reads the category from
+ * the error (duck-typed), which keeps this package free of dependencies.
  */
 export class ExpressionError extends Error {
-	readonly retryable = false;
+	readonly category = "validation";
 
 	constructor(
 		readonly code: ExpressionErrorCode,

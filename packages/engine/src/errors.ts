@@ -1,42 +1,47 @@
+import { ErrorCategorySchema, type ErrorCategory } from "@tinyflow/schemas";
 import { sanitizeErrorMessage } from "./sanitize.js";
 
 export interface ErrorClassification {
 	/** Stable identifier persisted with the attempt. */
 	code: string;
-	/** Whether running the same step again could succeed. */
-	retryable: boolean;
+	/** What kind of failure it is. The retry policy of the step decides from it whether the step is tried again. */
+	category: ErrorCategory;
 	/** Sanitized, length-bounded text that is safe to persist. */
 	message: string;
 }
 
+const CATEGORIES: ReadonlySet<unknown> = new Set(ErrorCategorySchema.options);
+
 /**
- * Decides what a thrown value means for the step that threw it (decision D9).
+ * Decides what a thrown value means for the step that threw it (decisions
+ * F17 and F37, which replace D9).
  *
- * - An error that says so itself (`retryable: boolean`, i.e. TinyFlowError
- *   and ExpressionError) is believed. Those are deterministic failures —
- *   bad config, bad input, bad expression — and are terminal.
- * - A ZodError is a validation failure and terminal.
- * - Anything else is unknown: it may be a transient fault (network, database)
- *   or a bug. It is retried; the worker's attempt cap keeps a deterministic
- *   bug from retrying forever.
+ * - An error that states its category (TinyFlowError, ExpressionError, and
+ *   whatever a node throws) is believed.
+ * - A ZodError is a validation failure.
+ * - Anything else is `unknown`: it may be a transient fault or a bug. No
+ *   default policy retries it; a node that knows better states a category.
+ *
+ * It does not say whether the step is retried: that is the policy's answer
+ * (see shouldRetry), not the error's.
  *
  * Detection is structural rather than `instanceof` so that it keeps working
  * when two copies of a package are loaded.
  */
 export function classifyError(error: unknown): ErrorClassification {
 	const message = sanitizeErrorMessage(error);
-	const fields = typeof error === "object" && error !== null ? (error as { code?: unknown; retryable?: unknown; name?: unknown }) : {};
+	const fields = typeof error === "object" && error !== null ? (error as { code?: unknown; category?: unknown; name?: unknown }) : {};
 	const code = typeof fields.code === "string" && fields.code !== "" ? fields.code : undefined;
 
-	if (typeof fields.retryable === "boolean") {
-		return { code: code ?? "UNKNOWN_ERROR", retryable: fields.retryable, message };
+	if (CATEGORIES.has(fields.category)) {
+		return { code: code ?? "UNKNOWN_ERROR", category: fields.category as ErrorCategory, message };
 	}
 
 	if (fields.name === "ZodError") {
-		return { code: "VALIDATION_FAILED", retryable: false, message };
+		return { code: "VALIDATION_FAILED", category: "validation", message };
 	}
 
-	return { code: code ?? "UNKNOWN_ERROR", retryable: true, message };
+	return { code: code ?? "UNKNOWN_ERROR", category: "unknown", message };
 }
 
 /**

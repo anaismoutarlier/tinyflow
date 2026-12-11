@@ -1,8 +1,28 @@
 import { randomUUID } from "node:crypto";
-import type { CompleteStepParams, FailStepParams, Job, Lease, StepContext } from "@tinyflow/database";
-import { GraphPlanner, NodeExecutor, classifyError, formatConfigIssues, sanitizeErrorMessage, type NodeRegistry } from "@tinyflow/engine";
+import type { BeginAttemptOptions, BegunAttempt, CompleteStepParams, FailStepParams, FailStepResult, Job, Lease, StepContext } from "@tinyflow/database";
+import {
+	GraphPlanner,
+	NodeExecutor,
+	classifyError,
+	formatConfigIssues,
+	resolveRetryPolicy,
+	retryDelayMs,
+	sanitizeErrorMessage,
+	shouldRetry,
+	type NodeRegistry,
+} from "@tinyflow/engine";
 import type { ExpressionScope } from "@tinyflow/expressions";
-import { TinyFlowError, WorkflowDefinitionSchema, type NodeLogger, type NodeResult, type WorkflowDefinition, type WorkflowNode } from "@tinyflow/schemas";
+import {
+	DEFAULT_RETRY_POLICY,
+	TinyFlowError,
+	WorkflowDefinitionSchema,
+	type ErrorCategory,
+	type NodeLogger,
+	type NodeResult,
+	type RetryPolicy,
+	type WorkflowDefinition,
+	type WorkflowNode,
+} from "@tinyflow/schemas";
 import { createWorkerLog, type WorkerLog } from "./logger.js";
 
 export type { WorkerLog, WorkerLogEntry } from "./logger.js";
@@ -13,11 +33,17 @@ export type { WorkerLog, WorkerLogEntry } from "./logger.js";
  */
 export interface WorkerStore {
 	claimJob(workerId: string, leaseSeconds: number): Promise<Job | null>;
-	beginAttempt(lease: Lease): Promise<{ attemptNo: number } | null>;
+	beginAttempt(lease: Lease, options?: BeginAttemptOptions): Promise<BegunAttempt | null>;
 	loadStepContext(stepExecutionId: string): Promise<StepContext>;
 	completeStep(params: CompleteStepParams): Promise<void>;
-	failStep(params: FailStepParams): Promise<void>;
+	failStep(params: FailStepParams): Promise<FailStepResult>;
 }
+
+/** How many attempts of one step may be lost with their worker before the step fails (decision F18). */
+export const DEFAULT_MAX_ABANDONED_ATTEMPTS = 3;
+
+/** How long a run may live, counted from its creation: 30 days (decision F19). */
+export const DEFAULT_RUN_LIFETIME_MS = 30 * 24 * 60 * 60 * 1000;
 
 export interface WorkerOptions {
 	store: WorkerStore;
@@ -30,10 +56,15 @@ export interface WorkerOptions {
 	workerId?: string;
 	/** How long a claimed job is protected from other workers. Default: 30. */
 	leaseSeconds?: number;
-	/** How many times a step is executed before its failure is final. Default: 3. */
-	maxAttempts?: number;
-	/** How long a failed step waits before its next attempt. Default: 5000. */
-	retryDelayMs?: number;
+	/**
+	 * How many attempts of one step may be lost with their worker. The step
+	 * fails when it is begun after that many. Default: 3.
+	 */
+	maxAbandonedAttempts?: number;
+	/** How long a run may live, in milliseconds from its creation. Default: 30 days. */
+	runLifetimeMs?: number;
+	/** The source of the jitter of a retry: a number in [0, 1), like Math.random, which is the default. */
+	random?: () => number;
 	/** How long to wait when the queue is empty. Default: 100. */
 	pollIntervalMs?: number;
 	/** How long to wait after a storage error. Default: 1000. */
@@ -42,7 +73,7 @@ export interface WorkerOptions {
 
 type StepOutcome =
 	| ({ type: "complete" } & Pick<CompleteStepParams, "status" | "output" | "next" | "skippedNodeIds">)
-	| { type: "fail"; error: string; errorCode: string; retry: boolean };
+	| { type: "fail"; error: string; errorCode: string; errorCategory: ErrorCategory; retryDelayMs: number | undefined };
 
 /**
  * Claims jobs from the queue and executes the workflow steps they stand for.
@@ -55,6 +86,13 @@ type StepOutcome =
  *   completeStep  store the result and schedule what follows, or
  *   failStep      store the failure and schedule a retry or fail the run
  *
+ * Whether a failed step is tried again is the answer of its retry policy to
+ * the category of the error: the policy of the node's kind, with what the
+ * node states over it. The worker hands the database a delay and not a time,
+ * so the retry is scheduled on the database's clock whatever this machine's
+ * clock says. An attempt that was lost with its worker is not counted against
+ * the policy; such attempts have a limit of their own.
+ *
  * The worker holds no state of its own between those calls, so it can die
  * at any point: the job is still in the queue and becomes claimable again
  * when the lease expires. The cost is that a step may execute more than
@@ -63,8 +101,7 @@ type StepOutcome =
  * Non-guarantees: the lease is not renewed, so a node that runs longer than
  * `leaseSeconds` can be started a second time by another worker while the
  * first is still running (its signal is aborted at that point, but a node
- * may ignore the signal). And the retry time is computed on this machine's
- * clock, while the queue compares it with the database's.
+ * may ignore the signal).
  */
 export class WorkflowWorker {
 	readonly workerId: string;
@@ -72,12 +109,14 @@ export class WorkflowWorker {
 	private readonly store: WorkerStore;
 	private readonly logger: NodeLogger;
 	private readonly log: WorkerLog;
+	private readonly registry: NodeRegistry;
 	private readonly executor: NodeExecutor;
 	private readonly planner = new GraphPlanner();
 
 	private readonly leaseSeconds: number;
-	private readonly maxAttempts: number;
-	private readonly retryDelayMs: number;
+	private readonly maxAbandonedAttempts: number;
+	private readonly runLifetimeMs: number;
+	private readonly random: () => number;
 	private readonly pollIntervalMs: number;
 	private readonly errorBackoffMs: number;
 
@@ -89,11 +128,13 @@ export class WorkflowWorker {
 		this.store = options.store;
 		this.logger = options.logger;
 		this.log = options.log ?? createWorkerLog();
+		this.registry = options.registry;
 		this.executor = new NodeExecutor(options.registry);
 		this.workerId = options.workerId ?? `worker-${randomUUID()}`;
 		this.leaseSeconds = options.leaseSeconds ?? 30;
-		this.maxAttempts = options.maxAttempts ?? 3;
-		this.retryDelayMs = options.retryDelayMs ?? 5000;
+		this.maxAbandonedAttempts = options.maxAbandonedAttempts ?? DEFAULT_MAX_ABANDONED_ATTEMPTS;
+		this.runLifetimeMs = options.runLifetimeMs ?? DEFAULT_RUN_LIFETIME_MS;
+		this.random = options.random ?? Math.random;
 		this.pollIntervalMs = options.pollIntervalMs ?? 100;
 		this.errorBackoffMs = options.errorBackoffMs ?? 1000;
 	}
@@ -170,13 +211,14 @@ export class WorkflowWorker {
 	}
 
 	private async process(lease: Lease, leaseEndsAt: number): Promise<void> {
-		const attempt = await this.store.beginAttempt(lease);
+		const attempt = await this.store.beginAttempt(lease, { runLifetimeMs: this.runLifetimeMs });
 		if (!attempt) return; // The run finished, or a cancel was requested, in the meantime; the job is gone.
 		const { attemptNo } = attempt;
 
 		// Storage errors from here on are deliberately not caught by `execute`:
-		// a result that could not be written must not be turned into a failure of the step.
-		const outcome = await this.execute(lease, attemptNo, leaseEndsAt);
+		// neither a step whose data could not be read nor a result that could
+		// not be written must be turned into a failure of the step.
+		const outcome = await this.execute(lease, attempt, leaseEndsAt);
 
 		if (outcome.type === "complete") {
 			const { type: _type, ...result } = outcome;
@@ -184,48 +226,89 @@ export class WorkflowWorker {
 			return;
 		}
 
-		await this.store.failStep({
+		const { retryAt } = await this.store.failStep({
 			...lease,
 			attemptNo,
 			error: outcome.error,
 			errorCode: outcome.errorCode,
-			retryAt: outcome.retry ? new Date(Date.now() + this.retryDelayMs) : undefined,
+			errorCategory: outcome.errorCategory,
+			retryDelayMs: outcome.retryDelayMs,
+			runLifetimeMs: this.runLifetimeMs,
+		});
+
+		// After the write: whether the step is tried again is the database's
+		// answer. It schedules no retry that would come after the end of the
+		// run, and none for a run that is being canceled.
+		this.log({
+			level: retryAt ? "warn" : "error",
+			message: retryAt ? "Step failed; it will be retried" : "Step failed",
+			workerId: this.workerId,
+			stepExecutionId: lease.stepExecutionId,
+			attempt: attemptNo,
+			errorCode: outcome.errorCode,
+			errorCategory: outcome.errorCategory,
+			error: outcome.error,
+			...(retryAt ? { retryAt: retryAt.toISOString() } : {}),
 		});
 	}
 
-	/** Runs the step's node and decides what to record. Never throws: every failure becomes an outcome. */
-	private async execute(lease: Lease, attemptNo: number, leaseEndsAt: number): Promise<StepOutcome> {
-		try {
-			// Attempts abandoned by crashed workers count. A step that takes its
-			// worker down with it must not be handed to the next worker forever.
-			if (attemptNo > this.maxAttempts) {
-				throw new TinyFlowError("MAX_ATTEMPTS_EXCEEDED", `Step was started ${attemptNo - 1} times without finishing (limit: ${this.maxAttempts})`);
-			}
+	/**
+	 * Runs the step's node and decides what to record. Every failure of the
+	 * step becomes an outcome. It throws only when the step's data cannot be
+	 * read: that is a failure of storage, and nothing is recorded for it
+	 * (decision F40).
+	 */
+	private async execute(lease: Lease, attempt: BegunAttempt, leaseEndsAt: number): Promise<StepOutcome> {
+		const { attemptNo, abandonedAttempts } = attempt;
 
-			const step = await this.store.loadStepContext(lease.stepExecutionId);
+		// Two refusals that come before anything of the step is read.
+		if (attempt.runExpired) {
+			return toFailure(new TinyFlowError("RUN_LIFETIME_EXCEEDED", "The run reached the end of its lifetime before this step could begin", { category: "expired" }));
+		}
+		// A step that takes its worker down with it must not be handed to the next worker forever.
+		if (abandonedAttempts >= this.maxAbandonedAttempts) {
+			return toFailure(
+				new TinyFlowError("MAX_ATTEMPTS_EXCEEDED", `The worker was lost ${abandonedAttempts} times while it executed this step (limit: ${this.maxAbandonedAttempts}); the step is not started again`, {
+					category: "abandoned",
+				}),
+			);
+		}
+
+		const step = await this.store.loadStepContext(lease.stepExecutionId);
+
+		// Until the node is known, the policy of a kind that states none: one attempt.
+		let policy = DEFAULT_RETRY_POLICY;
+		try {
 			const definition = parseDefinition(step.definition);
 			const node = definition.nodes.find((candidate) => candidate.id === step.nodeId);
 			if (!node) {
-				throw new TinyFlowError("WORKFLOW_INVALID", `Node ${step.nodeId} is not part of the workflow`);
+				throw new TinyFlowError("WORKFLOW_INVALID", `Node ${step.nodeId} is not part of the workflow`, { category: "configuration" });
 			}
+			policy = this.retryPolicyOf(node);
 
 			const result = await this.runNode(node, definition, step, attemptNo, leaseEndsAt);
 			return this.toOutcome(definition, node.id, result);
 		} catch (error) {
-			const { code, retryable, message } = classifyError(error);
-			const retry = retryable && attemptNo < this.maxAttempts;
-
-			this.log({
-				level: retry ? "warn" : "error",
-				message: retry ? "Step failed; it will be retried" : "Step failed",
-				workerId: this.workerId,
-				stepExecutionId: lease.stepExecutionId,
-				attempt: attemptNo,
-				errorCode: code,
-				error: message,
-			});
-			return { type: "fail", error: message, errorCode: code, retry };
+			// What the policy has seen: the attempts of the trace without the ones that were lost with their worker.
+			const attemptsUsed = attemptNo - abandonedAttempts;
+			const failure = toFailure(error);
+			const retry = shouldRetry(policy, failure.errorCategory, attemptsUsed);
+			return { ...failure, retryDelayMs: retry ? retryDelayMs(policy, attemptsUsed, this.random) : undefined };
 		}
+	}
+
+	/**
+	 * The retry policy of a node: that of its kind, with what the node states
+	 * over it. A kind that is not registered has no policy to give; the
+	 * executor refuses the node with an error of its own.
+	 */
+	private retryPolicyOf(node: WorkflowNode): RetryPolicy {
+		const resolved = resolveRetryPolicy(this.registry.get(node.kind)?.defaultRetry, node.retry);
+		if (!resolved.ok) {
+			// The validator refuses such a policy when a workflow is published, so this one was stored without that check.
+			throw new TinyFlowError("WORKFLOW_INVALID", `The retry policy of node ${node.id} is invalid: ${resolved.message}`, { category: "configuration" });
+		}
+		return resolved.policy;
 	}
 
 	private async runNode(node: WorkflowNode, definition: WorkflowDefinition, step: StepContext, attemptNo: number, leaseEndsAt: number): Promise<NodeResult> {
@@ -291,7 +374,7 @@ export class WorkflowWorker {
 				return { type: "complete", status: "skipped", output: null, next: [], skippedNodeIds: plan.skipped };
 			}
 			case "wait":
-				throw new TinyFlowError("WAIT_UNSUPPORTED", "The node asked to wait, which is not supported yet");
+				throw new TinyFlowError("WAIT_UNSUPPORTED", "The node asked to wait, which is not supported yet", { category: "configuration" });
 		}
 	}
 
@@ -317,9 +400,15 @@ export class WorkflowWorker {
 function parseDefinition(definition: unknown): WorkflowDefinition {
 	const parsed = WorkflowDefinitionSchema.safeParse(definition);
 	if (!parsed.success) {
-		throw new TinyFlowError("WORKFLOW_INVALID", `Stored workflow definition is invalid: ${formatConfigIssues(parsed.error.issues)}`);
+		throw new TinyFlowError("WORKFLOW_INVALID", `Stored workflow definition is invalid: ${formatConfigIssues(parsed.error.issues)}`, { category: "configuration" });
 	}
 	return parsed.data;
+}
+
+/** The failure of a step as it is recorded, without a retry: the caller adds one where the policy allows it. */
+function toFailure(error: unknown): StepOutcome & { type: "fail" } {
+	const { code, category, message } = classifyError(error);
+	return { type: "fail", error: message, errorCode: code, errorCategory: category, retryDelayMs: undefined };
 }
 
 // Structural rather than `instanceof`, so that it keeps working when two copies of the database package are loaded.

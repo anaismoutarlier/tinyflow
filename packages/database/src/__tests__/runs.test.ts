@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
+import type { ErrorCategory } from "@tinyflow/schemas";
 import type { Lease, ListRunsParams, PageCursor, RunRecord, StartedRun } from "../queries.js";
 import { createTestDatabase, expireLease, seedUser, type TestDatabase } from "../testing.js";
 
@@ -61,6 +62,7 @@ interface AttemptRow {
 	error_code: string | null;
 	started_at: Date;
 	finished_at: Date | null;
+	retry_at: Date | null;
 }
 
 describe.skipIf(!url)("DatabaseClient reading runs", () => {
@@ -90,7 +92,7 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 	const attemptRows = (runId: string, node: string) =>
 		rows<AttemptRow>(
 			`
-			SELECT a.attempt_no, a.status, a.error_code, a.started_at, a.finished_at
+			SELECT a.attempt_no, a.status, a.error_code, a.started_at, a.finished_at, a.retry_at
 			FROM step_attempts a JOIN step_executions s ON s.id = a.step_execution_id
 			WHERE s.run_id = $1 AND s.node_id = $2
 			ORDER BY a.attempt_no
@@ -176,13 +178,14 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 	}
 
 	/** Executes a step with a failure: one that is retried at once, or without `retry` one that ends the run. */
-	async function fail(runId: string, node: string, failure: { code?: string; error?: string; retry?: boolean } = {}): Promise<void> {
+	async function fail(runId: string, node: string, failure: { code?: string; category?: ErrorCategory; error?: string; retry?: boolean } = {}): Promise<void> {
 		const held = await begin(runId, node);
 		await t.worker.db.failStep({
 			...held,
 			error: failure.error ?? "It did not work",
 			errorCode: failure.code ?? "NODE_FAILED",
-			retryAt: failure.retry ? new Date() : undefined,
+			errorCategory: failure.category ?? "unknown",
+			retryDelayMs: failure.retry ? 0 : undefined,
 		});
 	}
 
@@ -756,7 +759,7 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 				await fail(runId, NODE.no, { code: "BROKEN", error: "for good" });
 				const before = await failedStepOf(runId);
 
-				await t.worker.db.failStep({ ...inFlight, error: "too late", errorCode: "LATE", retryAt: new Date() });
+				await t.worker.db.failStep({ ...inFlight, error: "too late", errorCode: "LATE", errorCategory: "unknown", retryDelayMs: 0 });
 
 				expect((await stepRow(runId, NODE.yes)).status).toBe("failed_terminal");
 				expect(before).toMatchObject({ nodeId: NODE.no, errorCode: "BROKEN" });
@@ -1007,8 +1010,8 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 
 		it("lists the attempts of a step that was retried in order, each with its error", async () => {
 			const runId = await runAfterTrigger([NODE.yes]);
-			await fail(runId, NODE.yes, { code: "UNKNOWN_ERROR", error: "Connection reset", retry: true });
-			await fail(runId, NODE.yes, { code: "HTTP_503", error: "Service unavailable", retry: true });
+			await fail(runId, NODE.yes, { code: "ECONNRESET", category: "network", error: "Connection reset", retry: true });
+			await fail(runId, NODE.yes, { code: "HTTP_503", category: "server_error", error: "Service unavailable", retry: true });
 			const waiting = (await stepsByNode(runId))[NODE.yes];
 			await succeed(runId, NODE.yes);
 
@@ -1016,10 +1019,11 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 
 			const stored = await attemptRows(runId, NODE.yes);
 			expect(step.attempts).toEqual([
-				{ attemptNo: 1, status: "failed_retryable", startedAt: stored[0].started_at, finishedAt: stored[0].finished_at, errorCode: "UNKNOWN_ERROR", error: "Connection reset" },
-				{ attemptNo: 2, status: "failed_retryable", startedAt: stored[1].started_at, finishedAt: stored[1].finished_at, errorCode: "HTTP_503", error: "Service unavailable" },
-				{ attemptNo: 3, status: "succeeded", startedAt: stored[2].started_at, finishedAt: stored[2].finished_at, errorCode: null, error: null },
+				{ attemptNo: 1, status: "failed_retryable", startedAt: stored[0].started_at, finishedAt: stored[0].finished_at, errorCode: "ECONNRESET", errorCategory: "network", error: "Connection reset", retryAt: stored[0].retry_at },
+				{ attemptNo: 2, status: "failed_retryable", startedAt: stored[1].started_at, finishedAt: stored[1].finished_at, errorCode: "HTTP_503", errorCategory: "server_error", error: "Service unavailable", retryAt: stored[1].retry_at },
+				{ attemptNo: 3, status: "succeeded", startedAt: stored[2].started_at, finishedAt: stored[2].finished_at, errorCode: null, errorCategory: null, error: null, retryAt: null },
 			]);
+			expect(step.attempts[0].retryAt).toBeInstanceOf(Date);
 			expect(step.attempts[0].startedAt).toBeInstanceOf(Date);
 			expect(step.attempts[0].finishedAt).toBeInstanceOf(Date);
 			// The step started with its first attempt and finished when it reached its last status.
@@ -1027,6 +1031,22 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 			// Between two attempts it had not finished.
 			expect(waiting).toMatchObject({ status: "failed_retryable", startedAt: stored[0].started_at, finishedAt: null });
 			expect(waiting.attempts.map((attempt) => attempt.attemptNo)).toEqual([1, 2]);
+		});
+
+		it("shows when a step is tried again, and the run as waiting until then (decisions F16 and F19)", async () => {
+			const runId = await runAfterTrigger([NODE.yes]);
+			const held = await begin(runId, NODE.yes);
+			const { retryAt } = await t.worker.db.failStep({ ...held, error: "Too many requests", errorCode: "HTTP_429", errorCategory: "rate_limited", retryDelayMs: 60_000 });
+
+			const step = (await stepsByNode(runId))[NODE.yes];
+
+			expect(step.attempts).toEqual([
+				{ attemptNo: 1, status: "failed_retryable", startedAt: expect.any(Date), finishedAt: expect.any(Date), errorCode: "HTTP_429", errorCategory: "rate_limited", error: "Too many requests", retryAt },
+			]);
+			expect((retryAt as Date).getTime() - (step.attempts[0].finishedAt as Date).getTime()).toBe(60_000);
+			expect(await t.api.db.getRun(alice, runId)).toMatchObject({ status: "waiting", finishedAt: null, failedStep: null });
+			expect((await t.api.db.listRuns(alice, { limit: 10, status: "waiting" })).runs.map((run) => run.id)).toEqual([runId]);
+			expect((await t.api.db.listRuns(alice, { limit: 10, status: "running" })).runs).toEqual([]);
 		});
 
 		it("shows an attempt that is running, and the one a dead worker left behind", async () => {
@@ -1039,11 +1059,11 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 			const step = (await stepsByNode(runId))[NODE.trigger];
 
 			expect(first).toMatchObject({ status: "running", startedAt: expect.any(Date), finishedAt: null });
-			expect(first.attempts).toEqual([{ attemptNo: 1, status: "running", startedAt: first.startedAt, finishedAt: null, errorCode: null, error: null }]);
+			expect(first.attempts).toEqual([{ attemptNo: 1, status: "running", startedAt: first.startedAt, finishedAt: null, errorCode: null, errorCategory: null, error: null, retryAt: null }]);
 			expect(step).toMatchObject({ status: "running", startedAt: first.startedAt, finishedAt: null });
 			expect(step.attempts).toEqual([
-				{ attemptNo: 1, status: "failed_retryable", startedAt: first.startedAt, finishedAt: expect.any(Date), errorCode: "ATTEMPT_ABANDONED", error: expect.stringContaining("lease expired") },
-				{ attemptNo: 2, status: "running", startedAt: expect.any(Date), finishedAt: null, errorCode: null, error: null },
+				{ attemptNo: 1, status: "failed_retryable", startedAt: first.startedAt, finishedAt: expect.any(Date), errorCode: "ATTEMPT_ABANDONED", errorCategory: "abandoned", error: expect.stringContaining("lease expired"), retryAt: null },
+				{ attemptNo: 2, status: "running", startedAt: expect.any(Date), finishedAt: null, errorCode: null, errorCategory: null, error: null, retryAt: null },
 			]);
 		});
 
@@ -1055,7 +1075,7 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 			const steps = await stepsByNode(runId);
 
 			expect(steps[NODE.no]).toMatchObject({ status: "failed_terminal", finishedAt: expect.any(Date) });
-			expect(steps[NODE.no].attempts).toEqual([expect.objectContaining({ attemptNo: 1, status: "failed_terminal", errorCode: "BROKEN", error: "for good" })]);
+			expect(steps[NODE.no].attempts).toEqual([expect.objectContaining({ attemptNo: 1, status: "failed_terminal", errorCode: "BROKEN", errorCategory: "unknown", error: "for good", retryAt: null })]);
 			// It was waiting for a retry that will not come.
 			expect(steps[NODE.yes]).toMatchObject({ status: "failed_terminal", finishedAt: expect.any(Date) });
 			expect(steps[NODE.yes].attempts).toEqual([expect.objectContaining({ attemptNo: 1, status: "failed_retryable", errorCode: "FLAKY" })]);

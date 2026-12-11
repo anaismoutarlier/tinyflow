@@ -52,7 +52,8 @@ describe("evaluate — paths", () => {
 		const error = errorOf(() => run("input.user.phone"));
 		expect(error.code).toBe("EXPR_MISSING_REFERENCE");
 		expect(error.message).toContain("input.user.phone");
-		expect(error.retryable).toBe(false);
+		expect(error.category).toBe("validation");
+		expect(error).not.toHaveProperty("retryable");
 	});
 
 	it("fails when reading through null or a primitive", () => {

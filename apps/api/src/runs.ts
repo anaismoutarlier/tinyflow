@@ -103,7 +103,9 @@ function toStepSummary(step: StepRecord): StepSummary {
 			startedAt: attempt.startedAt.toISOString(),
 			finishedAt: attempt.finishedAt?.toISOString() ?? null,
 			errorCode: attempt.errorCode,
+			errorCategory: attempt.errorCategory,
 			error: attempt.error,
+			retryAt: attempt.retryAt?.toISOString() ?? null,
 		})),
 	};
 }

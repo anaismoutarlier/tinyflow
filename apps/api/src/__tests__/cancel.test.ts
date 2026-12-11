@@ -3,7 +3,7 @@ import type { Express } from "express";
 import request from "supertest";
 import { createTestDatabase, expireLease, type TestDatabase } from "@tinyflow/database/testing";
 import type { NodeRegistry } from "@tinyflow/engine";
-import { ApiErrorResponseSchema, RunSummarySchema, StepListResponseSchema, type NodeKind, type StepSummary, type WorkflowDefinition } from "@tinyflow/schemas";
+import { ApiErrorResponseSchema, RunSummarySchema, StepListResponseSchema, TinyFlowError, type NodeKind, type StepSummary, type WorkflowDefinition } from "@tinyflow/schemas";
 import { WorkflowWorker, type WorkerOptions } from "@tinyflow/worker";
 import { SESSION, definition, edge, id, makeDatabaseTestApp, makeTestApp, node, type TestUser } from "./test-helpers.js";
 
@@ -26,7 +26,9 @@ const OTHER = 6;
 /**
  * A draft with two branches: `trigger.ok` decides which one is taken. With
  * `ok: true` a run executes the trigger, the `ifElse` node, the `log` node
- * "yes", and the End node "done", in that order.
+ * "yes", and the End node "done", in that order. The `log` node "yes" states
+ * a retry policy of its own: three attempts, the first retry up to a minute
+ * later.
  */
 function branchDraftOf(workflowId: string): WorkflowDefinition {
 	return {
@@ -34,7 +36,7 @@ function branchDraftOf(workflowId: string): WorkflowDefinition {
 			[
 				node(TRIGGER, "manualTrigger", { name: "start" }),
 				node(CHECK, "ifElse", { config: { condition: "{{ trigger.ok }}" } }),
-				node(YES, "log", { name: "yes" }),
+				node(YES, "log", { name: "yes", retry: { maxAttempts: 3, initialDelayMs: 60_000 } }),
 				node(NO, "log", { name: "no" }),
 				node(DONE, "end", { name: "done", config: { output: { answer: "yes", user: "{{ trigger.user }}" } } }),
 				node(OTHER, "end"),
@@ -44,6 +46,9 @@ function branchDraftOf(workflowId: string): WorkflowDefinition {
 		id: workflowId,
 	};
 }
+
+/** An error a retry policy takes for transient: the connection was lost. */
+const reset = () => new TinyFlowError("ECONNRESET", "Connection reset", { category: "network" });
 
 function post(app: Express, cookie: string | null, path: string, body?: unknown): request.Test {
 	const req = request(app).post(path);
@@ -182,8 +187,9 @@ describe.skipIf(!url)("POST /api/runs/:runId/cancel", { timeout: 30_000 }, () =>
 
 	// --- Workers ---
 
+	// `random` is the jitter of a retry: at 0 a step is tried again at once.
 	const newWorker = (options: Partial<WorkerOptions> = {}) =>
-		new WorkflowWorker({ store: t.worker.db, registry, logger: { log: () => {} }, log: () => {}, retryDelayMs: 0, pollIntervalMs: 5, ...options });
+		new WorkflowWorker({ store: t.worker.db, registry, logger: { log: () => {} }, log: () => {}, random: () => 0, pollIntervalMs: 5, ...options });
 
 	/** Lets a worker process every job that is due. */
 	async function workAll(worker = newWorker()): Promise<void> {
@@ -286,19 +292,22 @@ describe.skipIf(!url)("POST /api/runs/:runId/cancel", { timeout: 30_000 }, () =>
 
 		it("cancels a run whose step waits for a retry: the step has failed for good and is not tried again", async () => {
 			const runId = await newRun(alice);
-			hold("log", new Error("Connection reset")).release();
-			await workAll(newWorker({ retryDelayMs: 60_000 }));
+			hold("log", reset()).release();
+			// Half of the minute the node's policy allows before its first retry.
+			await workAll(newWorker({ random: () => 0.5 }));
+			const before = await getRun(alice, runId);
 			const waiting = await stepOf(alice, runId, YES);
 
 			const res = await cancel(alice, runId);
 
+			expect(before.status).toBe("waiting");
 			expect(waiting.status).toBe("failed_retryable");
 			expect(res.status).toBe(200);
 			expect(res.body.status).toBe("canceled");
 			const step = await stepOf(alice, runId, YES);
 			expect(step).toMatchObject({ status: "failed_terminal", finishedAt: expect.any(String) });
 			expect(step.attempts).toEqual([
-				{ attemptNo: 1, status: "failed_retryable", startedAt: expect.any(String), finishedAt: expect.any(String), errorCode: "UNKNOWN_ERROR", error: "Connection reset" },
+				{ attemptNo: 1, status: "failed_retryable", startedAt: expect.any(String), finishedAt: expect.any(String), errorCode: "ECONNRESET", errorCategory: "network", error: "Connection reset", retryAt: expect.any(String) },
 			]);
 			expect(await jobCount()).toBe(0);
 			// The error is in the step list. The run names no failed step: that failure did not end it.
@@ -387,7 +396,7 @@ describe.skipIf(!url)("POST /api/runs/:runId/cancel", { timeout: 30_000 }, () =>
 		it("does not retry a step that fails after the cancel: the step has its error, the run is canceled and names no failed step", async () => {
 			const runId = await newRun(alice);
 			// Without a cancel this error is retried: see the run inspection tests.
-			const held = hold("log", new Error("Connection reset"));
+			const held = hold("log", reset());
 			const worker = newWorker();
 			const inFlight = await workUntilHeld(worker, held);
 
@@ -399,7 +408,7 @@ describe.skipIf(!url)("POST /api/runs/:runId/cancel", { timeout: 30_000 }, () =>
 			const step = await stepOf(alice, runId, YES);
 			expect(step.status).toBe("failed_terminal");
 			expect(step.attempts).toEqual([
-				{ attemptNo: 1, status: "failed_terminal", startedAt: expect.any(String), finishedAt: expect.any(String), errorCode: "UNKNOWN_ERROR", error: "Connection reset" },
+				{ attemptNo: 1, status: "failed_terminal", startedAt: expect.any(String), finishedAt: expect.any(String), errorCode: "ECONNRESET", errorCategory: "network", error: "Connection reset", retryAt: null },
 			]);
 			expect(await getRun(alice, runId)).toMatchObject({ status: "canceled", finishedAt: expect.any(String), outputs: [], failedStep: null });
 			expect(await worker.runOnce()).toBe(false);
@@ -411,9 +420,9 @@ describe.skipIf(!url)("POST /api/runs/:runId/cancel", { timeout: 30_000 }, () =>
 			const beginAttempt = t.worker.db.beginAttempt.bind(t.worker.db);
 			let res: request.Response | undefined;
 			// The cancel arrives between the worker's claim and its first write.
-			vi.spyOn(t.worker.db, "beginAttempt").mockImplementationOnce(async (lease) => {
+			vi.spyOn(t.worker.db, "beginAttempt").mockImplementationOnce(async (lease, options) => {
 				res = await cancel(alice, runId);
-				return beginAttempt(lease);
+				return beginAttempt(lease, options);
 			});
 
 			expect(await newWorker().runOnce()).toBe(true);

@@ -5,7 +5,7 @@ title: TinyFlow — Database Tables and Relations
 
 # TinyFlow Database Diagram
 
-Every table of the PostgreSQL database, every foreign key between them, every function, and every policy of row-level security, as the database stands after migrations `001_initial.sql` to `008_row_level_security.sql` (`packages/database/migrations/`).
+Every table of the PostgreSQL database, every foreign key between them, every function, and every policy of row-level security, as the database stands after migrations `001_initial.sql` to `009_retry_policies.sql` (`packages/database/migrations/`).
 
 > **Keep this file current.** Any change to the database (a new migration, a table, a column, a foreign key, a unique key, a check, an index, a function, a policy) updates this diagram and the tables below it in the same piece of work. The line above names the last migration the file reflects.
 
@@ -112,6 +112,8 @@ erDiagram
         varchar(50) status "default pending"
         varchar(1000) error "nullable"
         varchar(100) error_code "nullable"
+        varchar(50) error_category "nullable; set on a failed attempt"
+        timestamptz retry_at "nullable; when the step is tried again"
         timestamptz started_at "nullable"
         timestamptz finished_at "nullable"
         integer lease_token "nullable; default 0"
@@ -183,6 +185,8 @@ Since migration 006 every table that holds a user's data has an `owner_id`. On `
 
 Since migration 008 the `owner_id` is what the database itself compares: the API's role reaches the rows of the user its transaction has stated, and no others. Policies are not drawn here; they are under [Row-level security](#row-level-security) at the end of this file.
 
+Migration 009 adds two columns to `step_attempts` and nothing else: no table, no key, no index, no grant, no policy. `error_category` says what kind of failure ended the attempt (`timeout`, `network`, `validation`, …; the list is `ErrorCategorySchema` in `packages/schemas`), and the retry policy of the step's node answers to it. `retry_at` is the time the step is tried again, and is empty for a failure that no retry followed. The database computes that time from its own clock and a delay the worker hands over, in the statement that closes the attempt, and copies it to `jobs.available_at`. Attempts that failed before the migration have the category `unknown`, or `abandoned` where their code is `ATTEMPT_ABANDONED`. Why: [PHASE_4_PLAN.md](PHASE_4_PLAN.md) (decisions F17, F19, and F43).
+
 ## Foreign keys
 
 | From | To | On delete | Notes |
@@ -245,7 +249,7 @@ Unique keys over several columns, and checks. A diagram cannot show these.
 | `users` | `UNIQUE (username)` | |
 | `sessions` | `UNIQUE (token_hash)` | |
 
-Not enforced by the database: the values of the `status` columns (plain `varchar`), and that every workflow has a draft (migration 004 added the missing ones, and the application creates the draft together with the workflow).
+Not enforced by the database: the values of the `status` columns and of `step_attempts.error_category` (plain `varchar`), and that every workflow has a draft (migration 004 added the missing ones, and the application creates the draft together with the workflow).
 
 ## Other indexes
 

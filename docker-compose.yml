@@ -68,6 +68,8 @@ services:
     command: pnpm --filter @tinyflow/worker dev
     environment:
       WORKER_DATABASE_URL: *worker-database-url
+      RUN_LIFETIME_DAYS: ${RUN_LIFETIME_DAYS:-30}
+      MAX_ABANDONED_ATTEMPTS: ${MAX_ABANDONED_ATTEMPTS:-3}
     depends_on:
       postgres:
         condition: service_healthy

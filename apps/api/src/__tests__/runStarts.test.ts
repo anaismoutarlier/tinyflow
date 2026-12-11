@@ -342,7 +342,7 @@ describe.skipIf(!url)("run start routes", { timeout: 30_000 }, () => {
 	async function work(runId: string): Promise<string> {
 		// Without this, a worker that is shown no row is waited for until the deadline below.
 		await assertWorkerSeesEveryRow(t);
-		const worker = new WorkflowWorker({ store: t.worker.db, registry, logger: { log: () => {} }, log: () => {}, retryDelayMs: 0, pollIntervalMs: 5 });
+		const worker = new WorkflowWorker({ store: t.worker.db, registry, logger: { log: () => {} }, log: () => {}, random: () => 0, pollIntervalMs: 5 });
 		const deadline = Date.now() + 20_000;
 		for (;;) {
 			const worked = await worker.runOnce();

@@ -7,6 +7,7 @@ import { formatPath, type PathReference } from '@tinyflow/expressions';
 import { formatConfigIssues } from './errors.js';
 import { GraphPlanner } from './planner.js';
 import { NodeRegistry } from './registry.js';
+import { resolveRetryPolicy } from './retry.js';
 import { sanitizeErrorMessage } from './sanitize.js';
 
 export interface ValidationError {
@@ -29,6 +30,7 @@ export interface ValidationError {
  *
  * With a node registry, each node is also checked against its implementation:
  * - The node kind is implemented and the config matches its schema
+ * - A node's retry is within the bounds of a retry policy
  * - Edges use ports the nodes declare
  * - {{ nodes.<name>.output }} references point at a named upstream node
  */
@@ -178,6 +180,12 @@ export class GraphValidator {
       if (!implementation) {
         errors.push({ code: 'UNKNOWN_NODE_KIND', message: `Node kind "${node.kind}" is not implemented`, nodeId: node.id });
         continue;
+      }
+
+      // The definition's schema only checks the shape of a retry, so that a draft can be saved
+      const retry = resolveRetryPolicy(implementation.defaultRetry, node.retry);
+      if (!retry.ok) {
+        errors.push({ code: 'INVALID_RETRY_POLICY', message: `Invalid retry policy for ${node.kind} node: ${retry.message}`, nodeId: node.id });
       }
 
       const parsed = implementation.configSchema.safeParse(node.config);

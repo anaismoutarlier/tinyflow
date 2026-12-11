@@ -1,3 +1,5 @@
+import type { ErrorCategory } from '@tinyflow/schemas';
+
 export interface User {
   id: string;
   owner_id: string | null;
@@ -90,8 +92,12 @@ export interface StepAttempt {
   status: 'pending' | 'running' | 'succeeded' | 'failed_retryable' | 'failed_terminal';
   error: string | null;
   error_code: string | null;
+  /** What kind of failure ended the attempt; null for an attempt that did not fail. */
+  error_category: ErrorCategory | null;
   started_at: Date | null;
   finished_at: Date | null;
+  /** When the step is tried again after this attempt, on the database's clock; null if it is not. */
+  retry_at: Date | null;
   lease_token: number;
   created_at: Date;
 }

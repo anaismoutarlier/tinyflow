@@ -1,10 +1,10 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from "vitest";
 import { FencingError } from "@tinyflow/database";
 import { assertWorkerSeesEveryRow, createTestDatabase, expireLease, seedRun, seedWorkflowVersion, type TestDatabase } from "@tinyflow/database/testing";
 import { NodeRegistry, REDACTED } from "@tinyflow/engine";
 import { registerBuiltinNodes } from "@tinyflow/nodes";
-import type { NodeDefinition, NodeLogRecord, WorkflowDefinition } from "@tinyflow/schemas";
-import { fakeNode, id, workflow } from "./test-helpers.js";
+import type { NodeDefinition, NodeLogRecord, WorkflowDefinition, WorkflowNode } from "@tinyflow/schemas";
+import { RETRYING, failure, fakeNode, id, workflow } from "./test-helpers.js";
 import { WorkflowWorker, type WorkerLogEntry, type WorkerOptions } from "../worker.js";
 
 // The Phase 1 proof: real workers against a real PostgreSQL, checked by
@@ -14,18 +14,28 @@ const url = process.env.TEST_DATABASE_URL;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** trigger -> fake (kind httpRequest) -> end */
-const fakeFlow = workflow(
-	[
-		{ n: 1, kind: "manualTrigger" },
-		{ n: 2, kind: "httpRequest" },
-		{ n: 3, kind: "end" },
-	],
-	[
-		[1, "default", 2],
-		[2, "default", 3],
-	],
-);
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** trigger -> fake (kind httpRequest) -> end, where the fake node may state a retry policy of its own. */
+const flowAround = (retry?: WorkflowNode["retry"]): WorkflowDefinition =>
+	workflow(
+		[
+			{ n: 1, kind: "manualTrigger" },
+			{ n: 2, kind: "httpRequest", retry },
+			{ n: 3, kind: "end" },
+		],
+		[
+			[1, "default", 2],
+			[2, "default", 3],
+		],
+	);
+
+const fakeFlow = flowAround();
+
+/** A node whose remote system is down: an error that trying again can fix. */
+const down: NodeDefinition["execute"] = async () => {
+	throw failure("HTTP_503", "server_error", "Service unavailable");
+};
 
 describe.skipIf(!url)("worker against PostgreSQL", { timeout: 30_000 }, () => {
 	let t: TestDatabase;
@@ -54,7 +64,8 @@ describe.skipIf(!url)("worker against PostgreSQL", { timeout: 30_000 }, () => {
 			registry,
 			logger: { log: (record) => nodeLogs.push(record) },
 			log: (entry) => workerLogs.push(entry),
-			retryDelayMs: 0,
+			// With full jitter a retry waits a random part of its delay: here, no time at all.
+			random: () => 0,
 			pollIntervalMs: 5,
 			...workerOptions,
 		});
@@ -72,8 +83,8 @@ describe.skipIf(!url)("worker against PostgreSQL", { timeout: 30_000 }, () => {
 
 	/**
 	 * Lets one worker process jobs until the run is over. Polls rather than
-	 * stopping at the first empty claim: a retry becomes claimable when the
-	 * database's clock passes a time computed on this machine's clock.
+	 * stopping at the first empty claim: a retry becomes claimable only when
+	 * its time has come.
 	 */
 	async function runUntilOver(worker: WorkflowWorker, runId: string): Promise<string> {
 		// Without this, a worker that is shown no row is waited for until the deadline below.
@@ -110,7 +121,15 @@ describe.skipIf(!url)("worker against PostgreSQL", { timeout: 30_000 }, () => {
 	const statusesOf = async (runId: string) => Object.fromEntries(Object.entries(await stepsOf(runId)).map(([n, step]) => [n, step.status]));
 
 	const attemptsOf = async (stepExecutionId: string) =>
-		(await t.pool.query("SELECT attempt_no, status, error_code FROM step_attempts WHERE step_execution_id = $1 ORDER BY attempt_no", [stepExecutionId])).rows;
+		(await t.pool.query("SELECT attempt_no, status, error_code, error_category FROM step_attempts WHERE step_execution_id = $1 ORDER BY attempt_no", [stepExecutionId])).rows;
+
+	/** A worker that died after it began the step whose job is next in the queue. */
+	async function loseWorker(workerId: string): Promise<void> {
+		const job = await t.worker.db.claimJob(workerId, 30);
+		if (!job) throw new Error("Expected a job to claim");
+		await t.worker.db.beginAttempt({ jobId: job.id, workerId, leaseToken: job.lease_token, stepExecutionId: job.step_execution_id });
+		await expireLease(t.pool, job.id);
+	}
 
 	const jobCount = async (): Promise<number> => (await t.pool.query("SELECT count(*)::int AS n FROM jobs")).rows[0].n;
 
@@ -157,7 +176,7 @@ describe.skipIf(!url)("worker against PostgreSQL", { timeout: 30_000 }, () => {
 		]);
 
 		for (const step of Object.values(steps)) {
-			expect(await attemptsOf(step.id)).toEqual([{ attempt_no: 1, status: "succeeded", error_code: null }]);
+			expect(await attemptsOf(step.id)).toEqual([{ attempt_no: 1, status: "succeeded", error_code: null, error_category: null }]);
 		}
 		const run = (await t.pool.query("SELECT started_at, finished_at FROM runs WHERE id = $1", [runId])).rows[0];
 		expect(run.started_at).toBeInstanceOf(Date);
@@ -226,17 +245,57 @@ describe.skipIf(!url)("worker against PostgreSQL", { timeout: 30_000 }, () => {
 			const steps = await stepsOf(runId);
 			expect(await statusesOf(runId)).toEqual({ 1: "succeeded", 2: "failed_terminal" });
 			expect(steps[2].output_json).toBeNull();
-			expect(await attemptsOf(steps[2].id)).toEqual([{ attempt_no: 1, status: "failed_terminal", error_code: "EXPR_MISSING_REFERENCE" }]);
+			expect(await attemptsOf(steps[2].id)).toEqual([{ attempt_no: 1, status: "failed_terminal", error_code: "EXPR_MISSING_REFERENCE", error_category: "validation" }]);
 			expect(await jobCount()).toBe(0);
 		});
 
-		it("retries a step that fails with an unknown error, and carries on once it succeeds", async () => {
-			const seen: Array<{ attempt: number; idempotencyKey: string }> = [];
-			const flaky = fakeNode(async (_config, input, context) => {
-				seen.push({ attempt: context.attempt, idempotencyKey: context.idempotencyKey });
-				if (context.attempt === 1) throw new Error("connect ECONNRESET");
-				return { type: "success", output: { ...(input as object), fetched: true }, selectedPort: "default" };
+		it("fails a step of a kind without a retry policy at its first error, even one that trying again could fix", async () => {
+			let calls = 0;
+			const once = fakeNode(async () => {
+				calls++;
+				throw failure("HTTP_503", "server_error", "Service unavailable");
 			});
+			const runId = await startRun(fakeFlow, {});
+			const { worker } = makeWorker({ nodes: [once] });
+
+			expect(await runUntilOver(worker, runId)).toBe("failed");
+
+			const steps = await stepsOf(runId);
+			expect(calls).toBe(1);
+			expect(await attemptsOf(steps[2].id)).toEqual([{ attempt_no: 1, status: "failed_terminal", error_code: "HTTP_503", error_category: "server_error" }]);
+			expect(await jobCount()).toBe(0);
+		});
+	});
+
+	describe("retries (decisions F5, F16, F17, and F19)", () => {
+		const ownerOf = async (runId: string): Promise<string> => (await t.pool.query("SELECT owner_id FROM runs WHERE id = $1", [runId])).rows[0].owner_id;
+
+		/** Each attempt of a step with the wait it was given, and whether the next attempt began after that wait. */
+		const attemptTimesOf = async (stepExecutionId: string) =>
+			(
+				await t.pool.query(
+					`
+					SELECT attempt_no, status, error_code, error_category,
+						(EXTRACT(EPOCH FROM (retry_at - finished_at)) * 1000)::float8 AS wait_ms,
+						LEAD(started_at) OVER (ORDER BY attempt_no) >= retry_at AS next_began_after_it
+					FROM step_attempts
+					WHERE step_execution_id = $1
+					ORDER BY attempt_no
+					`,
+					[stepExecutionId],
+				)
+			).rows;
+
+		it("retries a step that fails with an error its policy names, and carries on once it succeeds", async () => {
+			const seen: Array<{ attempt: number; idempotencyKey: string }> = [];
+			const flaky = fakeNode(
+				async (_config, input, context) => {
+					seen.push({ attempt: context.attempt, idempotencyKey: context.idempotencyKey });
+					if (context.attempt === 1) throw failure("ECONNRESET", "network", "connect ECONNRESET");
+					return { type: "success", output: { ...(input as object), fetched: true }, selectedPort: "default" };
+				},
+				{ defaultRetry: RETRYING },
+			);
 			const runId = await startRun(fakeFlow, { n: 1 });
 			const { worker } = makeWorker({ nodes: [flaky] });
 
@@ -244,20 +303,54 @@ describe.skipIf(!url)("worker against PostgreSQL", { timeout: 30_000 }, () => {
 
 			const steps = await stepsOf(runId);
 			expect(await attemptsOf(steps[2].id)).toEqual([
-				{ attempt_no: 1, status: "failed_retryable", error_code: "UNKNOWN_ERROR" },
-				{ attempt_no: 2, status: "succeeded", error_code: null },
+				{ attempt_no: 1, status: "failed_retryable", error_code: "ECONNRESET", error_category: "network" },
+				{ attempt_no: 2, status: "succeeded", error_code: null, error_category: null },
 			]);
 			expect(seen.map((call) => call.attempt)).toEqual([1, 2]);
 			expect(seen[0].idempotencyKey).toBe(seen[1].idempotencyKey);
 			expect(steps[3]).toMatchObject({ status: "succeeded", output_json: { n: 1, fetched: true } });
 		});
 
-		it("gives up after the attempt limit and fails the run", async () => {
+		it("records three attempts of a step that fails twice and then succeeds, each with its category and the time of its retry", async () => {
+			const flaky = fakeNode(
+				async (_config, input, context) => {
+					if (context.attempt === 1) throw failure("HTTP_TIMEOUT", "timeout", "No answer within 10 s");
+					if (context.attempt === 2) throw failure("HTTP_503", "server_error", "Service unavailable");
+					return { type: "success", output: input, selectedPort: "default" };
+				},
+				{ defaultRetry: RETRYING },
+			);
+			// Without jitter the waits are known: 100 ms, then twice that.
+			const runId = await startRun(flowAround({ jitter: "none", initialDelayMs: 100 }), { n: 1 });
+			const { worker } = makeWorker({ nodes: [flaky] });
+
+			expect(await runUntilOver(worker, runId)).toBe("succeeded");
+
+			const steps = await stepsOf(runId);
+			expect(await attemptTimesOf(steps[2].id)).toEqual([
+				{ attempt_no: 1, status: "failed_retryable", error_code: "HTTP_TIMEOUT", error_category: "timeout", wait_ms: 100, next_began_after_it: true },
+				{ attempt_no: 2, status: "failed_retryable", error_code: "HTTP_503", error_category: "server_error", wait_ms: 200, next_began_after_it: true },
+				{ attempt_no: 3, status: "succeeded", error_code: null, error_category: null, wait_ms: null, next_began_after_it: null },
+			]);
+
+			// The same trace, as the API reads it for the owner of the run.
+			const shown = (await t.api.db.listSteps(await ownerOf(runId), runId))?.find((step) => step.nodeId === id(2));
+			expect(shown?.attempts.map(({ attemptNo, errorCategory, retryAt }) => ({ attemptNo, errorCategory, retryAt }))).toEqual([
+				{ attemptNo: 1, errorCategory: "timeout", retryAt: expect.any(Date) },
+				{ attemptNo: 2, errorCategory: "server_error", retryAt: expect.any(Date) },
+				{ attemptNo: 3, errorCategory: null, retryAt: null },
+			]);
+		});
+
+		it("gives up after the last attempt of the policy and fails the run", async () => {
 			let calls = 0;
-			const broken = fakeNode(async () => {
-				calls++;
-				throw new Error("service unavailable");
-			});
+			const broken = fakeNode(
+				async () => {
+					calls++;
+					throw failure("HTTP_503", "server_error", "Service unavailable");
+				},
+				{ defaultRetry: RETRYING },
+			);
 			const runId = await startRun(fakeFlow, {});
 			const { worker } = makeWorker({ nodes: [broken] });
 
@@ -266,12 +359,160 @@ describe.skipIf(!url)("worker against PostgreSQL", { timeout: 30_000 }, () => {
 			const steps = await stepsOf(runId);
 			expect(calls).toBe(3);
 			expect(await attemptsOf(steps[2].id)).toEqual([
-				{ attempt_no: 1, status: "failed_retryable", error_code: "UNKNOWN_ERROR" },
-				{ attempt_no: 2, status: "failed_retryable", error_code: "UNKNOWN_ERROR" },
-				{ attempt_no: 3, status: "failed_terminal", error_code: "UNKNOWN_ERROR" },
+				{ attempt_no: 1, status: "failed_retryable", error_code: "HTTP_503", error_category: "server_error" },
+				{ attempt_no: 2, status: "failed_retryable", error_code: "HTTP_503", error_category: "server_error" },
+				{ attempt_no: 3, status: "failed_terminal", error_code: "HTTP_503", error_category: "server_error" },
 			]);
 			expect(await statusesOf(runId)).toEqual({ 1: "succeeded", 2: "failed_terminal" });
 			expect(await jobCount()).toBe(0);
+		});
+
+		it("follows what the node states over the policy of its kind", async () => {
+			let calls = 0;
+			const broken = fakeNode(
+				async () => {
+					calls++;
+					throw failure("HTTP_503", "server_error", "Service unavailable");
+				},
+				{ defaultRetry: RETRYING },
+			);
+			const runId = await startRun(flowAround({ maxAttempts: 2 }), {});
+			const { worker } = makeWorker({ nodes: [broken] });
+
+			expect(await runUntilOver(worker, runId)).toBe("failed");
+			expect(calls).toBe(2);
+		});
+
+		it("schedules the retry on the database's clock: a worker whose clock is a day ahead schedules the same time", async () => {
+			const runId = await startRun(flowAround({ jitter: "none", initialDelayMs: 60_000 }), {});
+			const { worker } = makeWorker({ nodes: [fakeNode(down, { defaultRetry: RETRYING })] });
+			await worker.runOnce(); // the trigger step
+
+			const realNow = Date.now;
+			const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + DAY_MS);
+			try {
+				expect(await worker.runOnce()).toBe(true);
+			} finally {
+				clock.mockRestore();
+			}
+
+			const scheduled = await t.pool.query(
+				`
+				SELECT a.retry_at - a.finished_at = INTERVAL '60 seconds' AS after_the_delay,
+					j.available_at = a.retry_at AS same_time_on_the_job,
+					a.finished_at BETWEEN NOW() - INTERVAL '1 minute' AND NOW() AS finished_now_for_the_database
+				FROM step_attempts a
+				JOIN step_executions s ON s.id = a.step_execution_id
+				JOIN jobs j ON j.step_execution_id = s.id
+				WHERE s.run_id = $1 AND a.status = 'failed_retryable'
+				`,
+				[runId],
+			);
+			expect(scheduled.rows).toEqual([{ after_the_delay: true, same_time_on_the_job: true, finished_now_for_the_database: true }]);
+		});
+
+		it("leaves the run waiting between two attempts, and running again once the next one has begun", async () => {
+			const statuses: string[] = [];
+			const flaky = fakeNode(
+				async (_config, input, context) => {
+					statuses.push(await runStatus(context.runId));
+					if (context.attempt === 1) throw failure("HTTP_503", "server_error", "Service unavailable");
+					return { type: "success", output: input, selectedPort: "default" };
+				},
+				{ defaultRetry: RETRYING },
+			);
+			const runId = await startRun(flowAround({ jitter: "none", initialDelayMs: 60_000 }), {});
+			const { worker } = makeWorker({ nodes: [flaky] });
+			await worker.runOnce(); // the trigger step
+			await worker.runOnce(); // the first attempt, which fails
+
+			expect(await runStatus(runId)).toBe("waiting");
+			// Nothing to do before the minute is over.
+			expect(await worker.runOnce()).toBe(false);
+			expect(await runStatus(runId)).toBe("waiting");
+
+			await t.pool.query("UPDATE jobs SET available_at = NOW()");
+			expect(await runUntilOver(worker, runId)).toBe("succeeded");
+			expect(statuses).toEqual(["running", "running"]);
+		});
+
+		it("cancels a run that waits for a retry cleanly: at once, and the step is not run again", async () => {
+			let calls = 0;
+			const broken = fakeNode(
+				async () => {
+					calls++;
+					throw failure("HTTP_503", "server_error", "Service unavailable");
+				},
+				{ defaultRetry: RETRYING },
+			);
+			const runId = await startRun(flowAround({ jitter: "none", initialDelayMs: 60_000 }), {});
+			const { worker } = makeWorker({ nodes: [broken] });
+			await worker.runOnce(); // the trigger step
+			await worker.runOnce(); // the first attempt, which fails
+			expect(await runStatus(runId)).toBe("waiting");
+
+			const canceled = await t.api.db.cancelRun(await ownerOf(runId), runId);
+
+			expect(canceled).toMatchObject({ status: "accepted", run: { status: "canceled" } });
+			expect(await runStatus(runId)).toBe("canceled");
+			const steps = await stepsOf(runId);
+			expect(await statusesOf(runId)).toEqual({ 1: "succeeded", 2: "failed_terminal" });
+			// The attempt keeps what it recorded.
+			expect(await attemptsOf(steps[2].id)).toEqual([{ attempt_no: 1, status: "failed_retryable", error_code: "HTTP_503", error_category: "server_error" }]);
+			expect(await jobCount()).toBe(0);
+			expect(await worker.runOnce()).toBe(false);
+			expect(calls).toBe(1);
+		});
+	});
+
+	describe("the life of a run (decision F19)", () => {
+		const age = (runId: string, interval: string) => t.pool.query("UPDATE runs SET created_at = NOW() - $2::interval WHERE id = $1", [runId, interval]);
+
+		it("fails a run that has outlived its life at its next step, without executing the step", async () => {
+			let executed = false;
+			const node = fakeNode(async (_config, input) => {
+				executed = true;
+				return { type: "success", output: input, selectedPort: "default" };
+			});
+			const runId = await startRun(fakeFlow, {});
+			const { worker } = makeWorker({ nodes: [node] });
+			await worker.runOnce(); // the trigger step, on the first day of the run
+			await age(runId, "30 days 1 second");
+
+			expect(await runUntilOver(worker, runId)).toBe("failed");
+
+			const steps = await stepsOf(runId);
+			expect(executed).toBe(false);
+			expect(await attemptsOf(steps[2].id)).toEqual([{ attempt_no: 1, status: "failed_terminal", error_code: "RUN_LIFETIME_EXCEEDED", error_category: "expired" }]);
+			expect(await statusesOf(runId)).toEqual({ 1: "succeeded", 2: "failed_terminal" });
+			expect(await jobCount()).toBe(0);
+		});
+
+		it("fails a step for good when its retry would come after the end of the run, and keeps what the error was", async () => {
+			const runId = await startRun(flowAround({ jitter: "none", initialDelayMs: 60_000 }), {});
+			const { worker } = makeWorker({ nodes: [fakeNode(down, { defaultRetry: RETRYING })] });
+			await worker.runOnce(); // the trigger step
+			// Half a minute is left, and the retry would wait a whole one.
+			await age(runId, "29 days 23 hours 59 minutes 30 seconds");
+
+			expect(await runUntilOver(worker, runId)).toBe("failed");
+
+			const steps = await stepsOf(runId);
+			const attempts = (await t.pool.query("SELECT status, error_code, error_category, error, retry_at FROM step_attempts WHERE step_execution_id = $1", [steps[2].id])).rows;
+			expect(attempts).toEqual([{ status: "failed_terminal", error_code: "RUN_LIFETIME_EXCEEDED", error_category: "expired", error: expect.stringContaining("HTTP_503"), retry_at: null }]);
+			expect(attempts[0].error).toContain("Service unavailable");
+			expect(await jobCount()).toBe(0);
+		});
+
+		it("honors a configured lifetime", async () => {
+			const runId = await startRun(fakeFlow, {});
+			const { worker } = makeWorker({ nodes: [fakeNode(down)], runLifetimeMs: 60 * 60 * 1000 });
+			await age(runId, "1 hour 1 second");
+
+			expect(await runUntilOver(worker, runId)).toBe("failed");
+
+			const steps = await stepsOf(runId);
+			expect(await attemptsOf(steps[1].id)).toEqual([{ attempt_no: 1, status: "failed_terminal", error_code: "RUN_LIFETIME_EXCEEDED", error_category: "expired" }]);
 		});
 	});
 
@@ -322,8 +563,8 @@ describe.skipIf(!url)("worker against PostgreSQL", { timeout: 30_000 }, () => {
 			expect(steps[2].output_json).toEqual({ from: "b" });
 			expect(steps[3].input_json).toEqual({ from: "b" });
 			expect(await attemptsOf(steps[2].id)).toEqual([
-				{ attempt_no: 1, status: "failed_retryable", error_code: "ATTEMPT_ABANDONED" },
-				{ attempt_no: 2, status: "succeeded", error_code: null },
+				{ attempt_no: 1, status: "failed_retryable", error_code: "ATTEMPT_ABANDONED", error_category: "abandoned" },
+				{ attempt_no: 2, status: "succeeded", error_code: null, error_category: null },
 			]);
 			expect(attemptsSeen).toEqual([1, 2]);
 			expect(await runStatus(runId)).toBe("succeeded");
@@ -340,7 +581,7 @@ describe.skipIf(!url)("worker against PostgreSQL", { timeout: 30_000 }, () => {
 			const job = await t.worker.db.claimJob("worker-a", 30);
 			if (!job) throw new Error("Expected a job to claim");
 			const lease = { jobId: job.id, workerId: "worker-a", leaseToken: job.lease_token, stepExecutionId: job.step_execution_id };
-			expect(await t.worker.db.beginAttempt(lease)).toEqual({ attemptNo: 1 });
+			expect(await t.worker.db.beginAttempt(lease)).toEqual({ attemptNo: 1, abandonedAttempts: 0, runExpired: false });
 			await expireLease(t.pool, job.id);
 
 			expect(await runUntilOver(worker, runId)).toBe("succeeded");
@@ -348,42 +589,94 @@ describe.skipIf(!url)("worker against PostgreSQL", { timeout: 30_000 }, () => {
 			await expect(t.worker.db.completeStep({ ...lease, attemptNo: 1, output: { from: "a" }, next: [{ nodeId: id(3), input: { from: "a" } }], skippedNodeIds: [] })).rejects.toBeInstanceOf(
 				FencingError,
 			);
-			await expect(t.worker.db.failStep({ ...lease, attemptNo: 1, error: "late", errorCode: "LATE" })).rejects.toBeInstanceOf(FencingError);
+			await expect(t.worker.db.failStep({ ...lease, attemptNo: 1, error: "late", errorCode: "LATE", errorCategory: "unknown" })).rejects.toBeInstanceOf(FencingError);
 
 			const steps = await stepsOf(runId);
 			expect(steps[2].output_json).toEqual({ from: "b" });
 			expect(await runStatus(runId)).toBe("succeeded");
 		});
 
-		it("stops handing out a step that keeps taking its worker down", async () => {
+		it("stops handing out a step that keeps taking its worker down: three lost attempts fail it (decision F18)", async () => {
 			let executed = false;
-			const node = fakeNode(async () => {
-				executed = true;
-				return { type: "success", output: {}, selectedPort: "default" };
-			});
+			const node = fakeNode(
+				async () => {
+					executed = true;
+					return { type: "success", output: {}, selectedPort: "default" };
+				},
+				{ defaultRetry: RETRYING },
+			);
 			const runId = await startRun(fakeFlow, {});
 			const { worker } = makeWorker({ nodes: [node] });
 			await worker.runOnce(); // the trigger step
 
 			// Three workers in a row claim the step, start it, and die.
-			for (const workerId of ["dead-1", "dead-2", "dead-3"]) {
-				const job = await t.worker.db.claimJob(workerId, 30);
-				if (!job) throw new Error("Expected a job to claim");
-				await t.worker.db.beginAttempt({ jobId: job.id, workerId, leaseToken: job.lease_token, stepExecutionId: job.step_execution_id });
-				await expireLease(t.pool, job.id);
-			}
+			for (const workerId of ["dead-1", "dead-2", "dead-3"]) await loseWorker(workerId);
 
 			expect(await runUntilOver(worker, runId)).toBe("failed");
 
 			const steps = await stepsOf(runId);
 			expect(executed).toBe(false);
 			expect(await attemptsOf(steps[2].id)).toEqual([
-				{ attempt_no: 1, status: "failed_retryable", error_code: "ATTEMPT_ABANDONED" },
-				{ attempt_no: 2, status: "failed_retryable", error_code: "ATTEMPT_ABANDONED" },
-				{ attempt_no: 3, status: "failed_retryable", error_code: "ATTEMPT_ABANDONED" },
-				{ attempt_no: 4, status: "failed_terminal", error_code: "MAX_ATTEMPTS_EXCEEDED" },
+				{ attempt_no: 1, status: "failed_retryable", error_code: "ATTEMPT_ABANDONED", error_category: "abandoned" },
+				{ attempt_no: 2, status: "failed_retryable", error_code: "ATTEMPT_ABANDONED", error_category: "abandoned" },
+				{ attempt_no: 3, status: "failed_retryable", error_code: "ATTEMPT_ABANDONED", error_category: "abandoned" },
+				{ attempt_no: 4, status: "failed_terminal", error_code: "MAX_ATTEMPTS_EXCEEDED", error_category: "abandoned" },
 			]);
+			expect(await statusesOf(runId)).toEqual({ 1: "succeeded", 2: "failed_terminal" });
 			expect(await jobCount()).toBe(0);
+		});
+
+		it("lets a Set node, whose policy is one attempt, survive the loss of its worker", async () => {
+			const definition = workflow(
+				[
+					{ n: 1, kind: "manualTrigger" },
+					{ n: 2, kind: "set", config: { fields: [{ name: "seen", value: "{{ input.n }}" }] } },
+					{ n: 3, kind: "end" },
+				],
+				[
+					[1, "default", 2],
+					[2, "default", 3],
+				],
+			);
+			const runId = await startRun(definition, { n: 7 });
+			const { worker } = makeWorker();
+			await worker.runOnce(); // the trigger step
+			await loseWorker("dead-1");
+
+			expect(await runUntilOver(worker, runId)).toBe("succeeded");
+
+			const steps = await stepsOf(runId);
+			expect(await attemptsOf(steps[2].id)).toEqual([
+				{ attempt_no: 1, status: "failed_retryable", error_code: "ATTEMPT_ABANDONED", error_category: "abandoned" },
+				{ attempt_no: 2, status: "succeeded", error_code: null, error_category: null },
+			]);
+			expect(steps[3].output_json).toEqual({ n: 7, seen: 7 });
+		});
+
+		it("does not count a lost attempt against the policy: the step still gets every attempt of its own", async () => {
+			let calls = 0;
+			const broken = fakeNode(
+				async () => {
+					calls++;
+					throw failure("HTTP_503", "server_error", "Service unavailable");
+				},
+				{ defaultRetry: RETRYING },
+			);
+			const runId = await startRun(fakeFlow, {});
+			const { worker } = makeWorker({ nodes: [broken] });
+			await worker.runOnce(); // the trigger step
+			await loseWorker("dead-1");
+
+			expect(await runUntilOver(worker, runId)).toBe("failed");
+
+			const steps = await stepsOf(runId);
+			expect(calls).toBe(3);
+			expect(await attemptsOf(steps[2].id)).toEqual([
+				{ attempt_no: 1, status: "failed_retryable", error_code: "ATTEMPT_ABANDONED", error_category: "abandoned" },
+				{ attempt_no: 2, status: "failed_retryable", error_code: "HTTP_503", error_category: "server_error" },
+				{ attempt_no: 3, status: "failed_retryable", error_code: "HTTP_503", error_category: "server_error" },
+				{ attempt_no: 4, status: "failed_terminal", error_code: "HTTP_503", error_category: "server_error" },
+			]);
 		});
 	});
 
@@ -453,7 +746,7 @@ describe.skipIf(!url)("worker against PostgreSQL", { timeout: 30_000 }, () => {
 
 			// The slow step was committed and its successor scheduled, but not started.
 			expect(await statusesOf(runId)).toEqual({ 1: "succeeded", 2: "succeeded", 3: "pending" });
-			expect(await attemptsOf((await stepsOf(runId))[2].id)).toEqual([{ attempt_no: 1, status: "succeeded", error_code: null }]);
+			expect(await attemptsOf((await stepsOf(runId))[2].id)).toEqual([{ attempt_no: 1, status: "succeeded", error_code: null, error_category: null }]);
 			expect(await jobCount()).toBe(1);
 		});
 	});
