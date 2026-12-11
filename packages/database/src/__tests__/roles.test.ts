@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { randomBytes } from "node:crypto";
 import { Client, Pool } from "pg";
+import { FencingError, RunNotVisibleError } from "../queries.js";
 import { API_ROLE, WORKER_ROLE, checkRole, resolveConnectionString, roleConnectionString, setRoleLogin } from "../roles.js";
 import { assertWorkerSeesEveryRow, createTestDatabase, seedRun, seedUser, seedWorkflowVersion, type TestDatabase } from "../testing.js";
 
@@ -634,17 +635,38 @@ describe.skipIf(!url)("database roles", () => {
 			await expect(assertWorkerSeesEveryRow(broken)).resolves.toBeUndefined();
 		});
 
-		it("on runs: claims the job, finds no run for it, and takes the job for one it no longer holds", async () => {
+		it("on runs: claims the job, finds no run for it, and says that the run cannot be read (RUN_NOT_VISIBLE, decision F20)", async () => {
 			await broken.pool.query("DROP POLICY worker_all_rows ON runs");
 
 			const job = await broken.worker.db.claimJob("worker-a", 30);
 			expect(job).not.toBeNull();
 			const lease = { jobId: job!.id, workerId: "worker-a", leaseToken: job!.lease_token, stepExecutionId: job!.step_execution_id };
-			await expect(broken.worker.db.beginAttempt(lease)).rejects.toMatchObject({ code: "FENCING_VIOLATION", message: expect.stringContaining("no longer exists") });
+
+			// Not a lost lease: the job is there and is this worker's. The error names what to look at.
+			const refusal = await broken.worker.db.beginAttempt(lease).then(
+				() => null,
+				(error: Error & { code?: string }) => error,
+			);
+			expect(refusal).toBeInstanceOf(RunNotVisibleError);
+			expect(refusal).not.toBeInstanceOf(FencingError);
+			expect(refusal?.code).toBe("RUN_NOT_VISIBLE");
+			expect(refusal?.message).toContain(job!.id);
+			expect(refusal?.message).toMatch(/worker_all_rows/);
+			expect(refusal?.message).toMatch(/\bruns\b/);
+			expect(refusal?.message).toMatch(/step_executions/);
+			expect(refusal?.message).toMatch(/row-level security/);
+
+			// The same answer to the two writes that end a step.
+			await expect(broken.worker.db.completeStep({ ...lease, attemptNo: 1, output: null, next: [], skippedNodeIds: [] })).rejects.toMatchObject({ code: "RUN_NOT_VISIBLE" });
+			await expect(broken.worker.db.failStep({ ...lease, attemptNo: 1, error: "boom", errorCode: "NODE_FAILED", errorCategory: "unknown" })).rejects.toMatchObject({ code: "RUN_NOT_VISIBLE" });
+
+			// The lease is the job's, and the job can be read: it is renewed, and nothing is known of a cancel.
+			expect(await broken.worker.db.renewLease(lease, 30)).toEqual({ cancelRequested: false });
 
 			// The run is where it was, and nothing was recorded about it.
 			expect((await broken.pool.query("SELECT status FROM runs")).rows).toEqual([{ status: "queued" }]);
 			expect((await broken.pool.query("SELECT count(*)::int AS n FROM step_attempts")).rows).toEqual([{ n: 0 }]);
+			expect((await broken.pool.query("SELECT claimed_by, lease_token FROM jobs")).rows).toEqual([{ claimed_by: "worker-a", lease_token: job!.lease_token }]);
 
 			const warnings = await checkRole(broken.worker.pool);
 			expect(warnings).toHaveLength(1);

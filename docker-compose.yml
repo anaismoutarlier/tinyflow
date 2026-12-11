@@ -70,6 +70,12 @@ services:
       WORKER_DATABASE_URL: *worker-database-url
       RUN_LIFETIME_DAYS: ${RUN_LIFETIME_DAYS:-30}
       MAX_ABANDONED_ATTEMPTS: ${MAX_ABANDONED_ATTEMPTS:-3}
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-5}
+      ATTEMPT_TIMEOUT_SECONDS: ${ATTEMPT_TIMEOUT_SECONDS:-300}
+      SHUTDOWN_GRACE_SECONDS: ${SHUTDOWN_GRACE_SECONDS:-30}
+    # Longer than SHUTDOWN_GRACE_SECONDS: the worker is given the time to let
+    # its jobs end before it is killed. Raise the two together.
+    stop_grace_period: 45s
     depends_on:
       postgres:
         condition: service_healthy

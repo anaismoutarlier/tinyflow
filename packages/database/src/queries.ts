@@ -73,6 +73,12 @@ export interface FailStepResult {
 	retryAt: Date | null;
 }
 
+/** What a worker is told when it renews the lease of a job it holds (decision F20). */
+export interface RenewedLease {
+	/** A cancel was requested for the run of the job: the worker stops the node and records what became of the step. */
+	cancelRequested: boolean;
+}
+
 /** Everything a worker needs to execute one step. */
 export interface StepContext {
 	stepExecutionId: string;
@@ -517,6 +523,26 @@ export class FencingError extends Error {
 }
 
 /**
+ * A worker holds a job and is shown no run for it (decision F20). Not a lost
+ * lease: the job is there, and no other worker gets further with it. It is
+ * what row-level security answers a role that has no policy on a table, with
+ * no rows and no error. Nothing was written. The job stays leased to the
+ * worker until its lease ends, and the same happens to whoever claims it next,
+ * until the policies are back.
+ */
+export class RunNotVisibleError extends Error {
+	readonly code = "RUN_NOT_VISIBLE";
+
+	constructor(lease: Lease) {
+		super(
+			`Job ${lease.jobId} is there, and the run of its step ${lease.stepExecutionId} cannot be read. ` +
+				`A table under row-level security hides its rows without an error: check that the policy worker_all_rows exists on runs and on step_executions for the role this worker connects as (migration 008).`,
+		);
+		this.name = "RunNotVisibleError";
+	}
+}
+
+/**
  * The durable job queue and step state machine.
  *
  * Delivery is at-least-once: a job stays in the table until the transaction
@@ -538,9 +564,11 @@ export class FencingError extends Error {
  * makes "is this the last unfinished step?" safe to ask.
  *
  * Cancellation. `cancelRun` records the request on the run and closes what
- * nobody is working on. A step that a worker is executing is not interrupted:
- * its result is recorded, nothing is scheduled after it, a failure is not
- * retried, and a job that was claimed but not begun is refused. The run
+ * nobody is working on. A step that a worker is executing is left to that
+ * worker, which learns of the request when it next renews its lease
+ * (`renewLease`) and stops the node. Whatever the worker then records, a
+ * result or a failure, is kept: nothing is scheduled after it, a failure is
+ * not retried, and a job that was claimed but not begun is refused. The run
  * becomes canceled in the transaction that removes its last job. From the
  * request on, no transaction moves the run to succeeded or failed.
  */
@@ -618,6 +646,45 @@ export class DatabaseClient {
 		);
 
 		return result.rows[0] ?? null;
+	}
+
+	/**
+	 * Extends the lease of a job by `leaseSeconds` from now, on the database's
+	 * clock, and says whether a cancel was requested for its run (decision
+	 * F20). Null if the worker no longer holds the job: another worker took it,
+	 * or its step is finished.
+	 *
+	 * One statement. As for a result, the token decides and not the clock: a
+	 * lease that has ended and that nobody else took is renewed. Only the job
+	 * row is locked, so the order of locks (run, then job) is not touched; the
+	 * run is read as it was committed when the statement began.
+	 *
+	 * A run that cannot be read does not keep the lease from being renewed:
+	 * nothing is known of a cancel then, and the write that ends the step
+	 * reports it (RunNotVisibleError).
+	 */
+	async renewLease(lease: Lease, leaseSeconds: number = 30): Promise<RenewedLease | null> {
+		if (!(Number.isFinite(leaseSeconds) && leaseSeconds > 0)) {
+			throw new RangeError(`leaseSeconds must be a number of seconds above zero, got ${leaseSeconds}`);
+		}
+
+		const result = await this.pool.query<{ cancel_requested: boolean | null }>(
+			`
+			UPDATE jobs AS j
+			SET lease_expires_at = NOW() + make_interval(secs => $4)
+			WHERE j.id = $1 AND j.claimed_by = $2 AND j.lease_token = $3
+			RETURNING (
+				SELECT r.cancellation_requested_at IS NOT NULL
+				FROM step_executions s
+				JOIN runs r ON r.id = s.run_id
+				WHERE s.id = j.step_execution_id
+			) AS cancel_requested
+			`,
+			[lease.jobId, lease.workerId, lease.leaseToken, leaseSeconds],
+		);
+
+		if (result.rows.length === 0) return null;
+		return { cancelRequested: result.rows[0].cancel_requested === true };
 	}
 
 	/**
@@ -1447,11 +1514,12 @@ export class DatabaseClient {
 	 * retry, or whose worker let its lease run out, has failed for good. If no
 	 * job is left after that the run is canceled in this transaction.
 	 *
-	 * A job with a live lease is left to its worker, and the run keeps its
-	 * status until that worker's next write (beginAttempt, completeStep, or
-	 * failStep), which is where it becomes canceled. If the worker is gone,
-	 * that write never comes: once the lease has ended, the worker that claims
-	 * the job, or a repeated cancel, ends the run instead.
+	 * A job with a live lease is left to its worker, which hears of the
+	 * request when it next renews the lease (renewLease) and stops the node.
+	 * The run keeps its status until that worker's next write (beginAttempt,
+	 * completeStep, or failStep), which is where it becomes canceled. If the
+	 * worker is gone, that write never comes: once the lease has ended, the
+	 * worker that claims the job, or a repeated cancel, ends the run instead.
 	 *
 	 * The workflow is not locked and may be archived: stopping a run stays
 	 * possible. Lock order is run, then jobs, as for a worker's writes.
@@ -1870,6 +1938,10 @@ export class DatabaseClient {
 	/**
 	 * Locks the run a step belongs to for the rest of the transaction.
 	 * Always called first, before the job row is locked.
+	 *
+	 * No run has one of two reasons, and they are told apart by the job
+	 * (decision F20). A job that is gone went with its run: a lost lease. A job
+	 * that is there has a run, which this role is not shown.
 	 */
 	private async lockRun(client: PoolClient, lease: Lease): Promise<LockedRun> {
 		const result = await client.query<LockedRun>(
@@ -1883,7 +1955,11 @@ export class DatabaseClient {
 		);
 
 		if (result.rows.length === 0) {
-			// The run was deleted, and its steps and jobs with it.
+			// Asked after the run: a run that was deleted in the meantime has taken its steps and jobs with it by now.
+			const job = await client.query("SELECT 1 FROM jobs WHERE id = $1", [lease.jobId]);
+			if (job.rows.length > 0) {
+				throw new RunNotVisibleError(lease);
+			}
 			throw new FencingError(`Job ${lease.jobId} no longer exists`);
 		}
 		return result.rows[0];

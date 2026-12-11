@@ -234,6 +234,151 @@ describe.skipIf(!url)("DatabaseClient job queue", () => {
 			expect(await jobCount()).toBe(0);
 			expect((await step(runId, NODE.trigger))?.status).toBe("skipped");
 		});
+
+		it("takes a job that is gone with its run for a lost lease", async () => {
+			const { runId } = await startRun();
+			const job = (await t.worker.db.claimJob("w1", 30)) as Job;
+			await t.pool.query("DELETE FROM runs WHERE id = $1", [runId]);
+
+			await expect(t.worker.db.beginAttempt(leaseOf(job, "w1"))).rejects.toMatchObject({ code: "FENCING_VIOLATION", message: expect.stringContaining("no longer exists") });
+		});
+	});
+
+	describe("renewLease (decision F20)", () => {
+		/** How many seconds of its lease the job has left, on the database's clock. */
+		const secondsLeft = async (jobId: string): Promise<number> =>
+			(await one<{ left: number }>("SELECT EXTRACT(EPOCH FROM lease_expires_at - NOW())::float8 AS left FROM jobs WHERE id = $1", [jobId])).left;
+		const jobRow = (jobId: string) => one<{ claimed_by: string | null; lease_token: number; available_at: Date } | undefined>("SELECT * FROM jobs WHERE id = $1", [jobId]);
+		const ownerOf = async (runId: string) => (await one<{ owner_id: string }>("SELECT owner_id FROM runs WHERE id = $1", [runId])).owner_id;
+
+		it("extends the lease from now on the database's clock, and leaves the worker and the token as they are", async () => {
+			await startRun();
+			const { lease } = await begin("w1");
+			await t.pool.query("UPDATE jobs SET lease_expires_at = NOW() + INTERVAL '1 second' WHERE id = $1", [lease.jobId]);
+			const before = await jobRow(lease.jobId);
+
+			expect(await t.worker.db.renewLease(lease, 30)).toEqual({ cancelRequested: false });
+
+			const left = await secondsLeft(lease.jobId);
+			expect(left).toBeGreaterThan(29);
+			expect(left).toBeLessThanOrEqual(30);
+			expect(await jobRow(lease.jobId)).toMatchObject({ claimed_by: "w1", lease_token: lease.leaseToken, available_at: before?.available_at });
+		});
+
+		it("counts from now, not from the end of the lease it had: renewing twice adds nothing", async () => {
+			await startRun();
+			const { lease } = await begin("w1");
+
+			await t.worker.db.renewLease(lease, 30);
+			await t.worker.db.renewLease(lease, 30);
+
+			expect(await secondsLeft(lease.jobId)).toBeLessThanOrEqual(30);
+		});
+
+		it("takes the length of the lease it is given, parts of a second too", async () => {
+			await startRun();
+			const { lease } = await begin("w1");
+
+			expect(await t.worker.db.renewLease(lease, 0.5)).toEqual({ cancelRequested: false });
+
+			const left = await secondsLeft(lease.jobId);
+			expect(left).toBeGreaterThan(0);
+			expect(left).toBeLessThanOrEqual(0.5);
+		});
+
+		it("keeps the job from other workers for as long as it is renewed", async () => {
+			await startRun();
+			const { lease } = await begin("w1");
+			await t.pool.query("UPDATE jobs SET lease_expires_at = NOW() + INTERVAL '10 milliseconds' WHERE id = $1", [lease.jobId]);
+
+			await t.worker.db.renewLease(lease, 30);
+			await new Promise((resolve) => setTimeout(resolve, 30));
+
+			expect(await t.worker.db.claimJob("w2", 30)).toBeNull();
+		});
+
+		it("answers null once another worker has taken the job, and leaves that worker's lease alone", async () => {
+			await startRun();
+			const { lease } = await begin("w1");
+			await expireLease(t.pool, lease.jobId);
+			const taken = (await t.worker.db.claimJob("w2", 30)) as Job;
+			await t.pool.query("UPDATE jobs SET lease_expires_at = NOW() + INTERVAL '5 seconds' WHERE id = $1", [lease.jobId]);
+
+			expect(await t.worker.db.renewLease(lease, 30)).toBeNull();
+
+			expect(await jobRow(lease.jobId)).toMatchObject({ claimed_by: "w2", lease_token: taken.lease_token });
+			expect(await secondsLeft(lease.jobId)).toBeLessThanOrEqual(5);
+		});
+
+		it.each([
+			["another worker", (lease: Lease): Lease => ({ ...lease, workerId: "w2" })],
+			["another token", (lease: Lease): Lease => ({ ...lease, leaseToken: lease.leaseToken + 1 })],
+		])("answers null for a lease with %s", async (_name, change) => {
+			await startRun();
+			const { lease } = await begin("w1");
+			await t.pool.query("UPDATE jobs SET lease_expires_at = NOW() + INTERVAL '5 seconds' WHERE id = $1", [lease.jobId]);
+
+			expect(await t.worker.db.renewLease(change(lease), 30)).toBeNull();
+			expect(await secondsLeft(lease.jobId)).toBeLessThanOrEqual(5);
+		});
+
+		it("answers null for a job that is gone: its step was finished", async () => {
+			await startRun();
+			const { lease, attemptNo } = await begin("w1");
+			await t.worker.db.completeStep({ ...lease, attemptNo, output: null, next: [], skippedNodeIds: [] });
+
+			expect(await t.worker.db.renewLease(lease, 30)).toBeNull();
+		});
+
+		it("renews a lease that has ended and that nobody else took: the token decides, as for a result", async () => {
+			await startRun();
+			const { lease } = await begin("w1");
+			await expireLease(t.pool, lease.jobId);
+
+			expect(await t.worker.db.renewLease(lease, 30)).toEqual({ cancelRequested: false });
+			expect(await t.worker.db.claimJob("w2", 30)).toBeNull();
+		});
+
+		it("says that a cancel was requested for the run, and renews the lease all the same", async () => {
+			const { runId } = await startRun();
+			const { lease } = await begin("w1");
+			expect(await t.worker.db.renewLease(lease, 30)).toEqual({ cancelRequested: false });
+
+			expect((await t.api.db.cancelRun(await ownerOf(runId), runId)).status).toBe("accepted");
+			await t.pool.query("UPDATE jobs SET lease_expires_at = NOW() + INTERVAL '1 second' WHERE id = $1", [lease.jobId]);
+
+			// Said for as long as the worker asks: until its result closes the step.
+			expect(await t.worker.db.renewLease(lease, 30)).toEqual({ cancelRequested: true });
+			expect(await t.worker.db.renewLease(lease, 30)).toEqual({ cancelRequested: true });
+			expect(await secondsLeft(lease.jobId)).toBeGreaterThan(29);
+		});
+
+		it("says nothing of a cancel for a run that failed while the step was executing", async () => {
+			const { runId } = await startRun();
+			const { lease } = await begin("w1");
+			await t.pool.query("UPDATE runs SET status = 'failed', finished_at = NOW() WHERE id = $1", [runId]);
+
+			expect(await t.worker.db.renewLease(lease, 30)).toEqual({ cancelRequested: false });
+		});
+
+		it("writes nothing but the end of the lease", async () => {
+			const { runId, stepExecutionId } = await startRun();
+			const { lease } = await begin("w1");
+			const before = { run: await run(runId), step: await step(runId, NODE.trigger), attempts: await attempts(stepExecutionId) };
+
+			await t.worker.db.renewLease(lease, 30);
+
+			expect({ run: await run(runId), step: await step(runId, NODE.trigger), attempts: await attempts(stepExecutionId) }).toEqual(before);
+		});
+
+		it.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY])("refuses a lease of %s seconds, and changes nothing", async (leaseSeconds) => {
+			await startRun();
+			const { lease } = await begin("w1");
+			await t.pool.query("UPDATE jobs SET lease_expires_at = NOW() + INTERVAL '5 seconds' WHERE id = $1", [lease.jobId]);
+
+			await expect(t.worker.db.renewLease(lease, leaseSeconds)).rejects.toThrow(/leaseSeconds/);
+			expect(await secondsLeft(lease.jobId)).toBeLessThanOrEqual(5);
+		});
 	});
 
 	describe("completeStep", () => {

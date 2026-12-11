@@ -2,7 +2,7 @@ import { Pool } from "pg";
 import { DatabaseClient, checkRole, resolveConnectionString } from "@tinyflow/database";
 import { NodeRegistry } from "@tinyflow/engine";
 import { registerBuiltinNodes } from "@tinyflow/nodes";
-import { maxAbandonedAttemptsFrom, runLifetimeMsFrom } from "./config.js";
+import { attemptTimeoutMsFrom, concurrencyFrom, maxAbandonedAttemptsFrom, runLifetimeMsFrom, shutdownGraceMsFrom } from "./config.js";
 import { createNodeLogger, createWorkerLog } from "./logger.js";
 import { WorkflowWorker, type WorkerOptions } from "./worker.js";
 
@@ -21,9 +21,15 @@ if (!connectionString) {
 }
 
 // A setting that cannot be read stops the worker here, before it takes a job.
-let settings: Pick<WorkerOptions, "maxAbandonedAttempts" | "runLifetimeMs">;
+let settings: Pick<WorkerOptions, "concurrency" | "attemptTimeoutMs" | "shutdownGraceMs" | "maxAbandonedAttempts" | "runLifetimeMs">;
 try {
-	settings = { maxAbandonedAttempts: maxAbandonedAttemptsFrom(process.env), runLifetimeMs: runLifetimeMsFrom(process.env) };
+	settings = {
+		concurrency: concurrencyFrom(process.env),
+		attemptTimeoutMs: attemptTimeoutMsFrom(process.env),
+		shutdownGraceMs: shutdownGraceMsFrom(process.env),
+		maxAbandonedAttempts: maxAbandonedAttemptsFrom(process.env),
+		runLifetimeMs: runLifetimeMsFrom(process.env),
+	};
 } catch (error) {
 	log({ level: "error", message: error instanceof Error ? error.message : String(error) });
 	process.exit(1);
@@ -41,13 +47,15 @@ const worker = new WorkflowWorker({
 
 let shuttingDown = false;
 
-// The worker finishes the step in flight before the pool is closed, so a
-// normal shutdown leaves no job behind to wait out its lease.
+// The worker claims nothing new and gives the jobs in hand a set time to end
+// before the pool is closed. A job that takes longer is let go: its lease
+// runs out and another worker takes the step. The process then exits, also
+// when a node of such a job ignored its signal and is still running.
 async function shutdown(signal: string): Promise<void> {
 	if (shuttingDown) return;
 	shuttingDown = true;
 
-	log({ level: "info", message: `${signal} received; stopping after the step in flight`, workerId: worker.workerId });
+	log({ level: "info", message: `${signal} received; stopping once the jobs in hand have ended or their time is over`, workerId: worker.workerId });
 	await worker.stop();
 	await db.close();
 	process.exit(0);

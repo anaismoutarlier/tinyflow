@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { BeginAttemptOptions, BegunAttempt, CompleteStepParams, FailStepParams, FailStepResult, Job, Lease, StepContext } from "@tinyflow/database";
+import type { BeginAttemptOptions, BegunAttempt, CompleteStepParams, FailStepParams, FailStepResult, Job, Lease, RenewedLease, StepContext } from "@tinyflow/database";
 import {
 	GraphPlanner,
 	NodeExecutor,
@@ -33,6 +33,7 @@ export type { WorkerLog, WorkerLogEntry } from "./logger.js";
  */
 export interface WorkerStore {
 	claimJob(workerId: string, leaseSeconds: number): Promise<Job | null>;
+	renewLease(lease: Lease, leaseSeconds: number): Promise<RenewedLease | null>;
 	beginAttempt(lease: Lease, options?: BeginAttemptOptions): Promise<BegunAttempt | null>;
 	loadStepContext(stepExecutionId: string): Promise<StepContext>;
 	completeStep(params: CompleteStepParams): Promise<void>;
@@ -45,6 +46,15 @@ export const DEFAULT_MAX_ABANDONED_ATTEMPTS = 3;
 /** How long a run may live, counted from its creation: 30 days (decision F19). */
 export const DEFAULT_RUN_LIFETIME_MS = 30 * 24 * 60 * 60 * 1000;
 
+/** How many jobs a worker holds at a time (decision F11). */
+export const DEFAULT_CONCURRENCY = 5;
+
+/** The longest one attempt of a step may take: 5 minutes (decision F20). */
+export const DEFAULT_ATTEMPT_TIMEOUT_MS = 5 * 60 * 1000;
+
+/** How long a worker that is asked to stop waits for the jobs it holds: 30 seconds. */
+export const DEFAULT_SHUTDOWN_GRACE_MS = 30 * 1000;
+
 export interface WorkerOptions {
 	store: WorkerStore;
 	registry: NodeRegistry;
@@ -54,8 +64,25 @@ export interface WorkerOptions {
 	log?: WorkerLog;
 	/** Must be unique among running workers. Default: a random id. */
 	workerId?: string;
-	/** How long a claimed job is protected from other workers. Default: 30. */
+	/**
+	 * How long a claimed job is protected from other workers. The worker renews
+	 * the lease every third of it for as long as the node of the job runs.
+	 * Default: 30.
+	 */
 	leaseSeconds?: number;
+	/** How many jobs the worker holds at a time, each with a lease of its own. A whole number, 1 or more. Default: 5. */
+	concurrency?: number;
+	/**
+	 * The longest one attempt of a step may take, in milliseconds. A node that
+	 * runs longer is told to stop, and the attempt fails as a `timeout`.
+	 * Default: 5 minutes.
+	 */
+	attemptTimeoutMs?: number;
+	/**
+	 * How long `stop()` waits for the jobs in hand, in milliseconds, before it
+	 * lets them go. Default: 30 seconds.
+	 */
+	shutdownGraceMs?: number;
 	/**
 	 * How many attempts of one step may be lost with their worker. The step
 	 * fails when it is begun after that many. Default: 3.
@@ -75,16 +102,65 @@ type StepOutcome =
 	| ({ type: "complete" } & Pick<CompleteStepParams, "status" | "output" | "next" | "skippedNodeIds">)
 	| { type: "fail"; error: string; errorCode: string; errorCategory: ErrorCategory; retryDelayMs: number | undefined };
 
+/** A job the worker holds: claimed, and not yet recorded or let go. */
+interface HeldJob {
+	lease: Lease;
+	/**
+	 * When the claim was sent, on this machine's clock. The lease is counted
+	 * from then, so that it ends here no later than in the database.
+	 */
+	claimedAt: number;
+	/**
+	 * Aborted when the node of the job must stop: the lease is lost, a cancel
+	 * was requested, the attempt took too long, or the worker is stopping. The
+	 * reason says which.
+	 */
+	controller: AbortController;
+}
+
+/**
+ * Why a job was let go while its node ran: the lease is lost or has ended, or
+ * the worker is stopping. Nothing is recorded for the step, not even a
+ * failure: it is, or soon will be, another worker's.
+ */
+class JobGivenUp extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "JobGivenUp";
+	}
+}
+
+/** The longest delay a timer takes: above it, Node.js fires the timer at once. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+/** The message for a job that another worker has, or that is gone: the same whether a renewal or a write found it out. */
+const LEASE_LOST = "Worker no longer holds the job; its result was dropped";
+
+const noop = () => {};
+
 /**
  * Claims jobs from the queue and executes the workflow steps they stand for.
  *
- * One step goes through four storage calls, each its own transaction:
+ * One step goes through these storage calls, each its own transaction:
  *
  *   claimJob      take a job; the lease keeps other workers away
  *   beginAttempt  record that execution starts (and learn the attempt number)
- *   — execute the node; nothing is written while it runs —
+ *   — execute the node; while it runs, nothing is written but —
+ *   renewLease    keep the job, every third of the lease (decision F20)
  *   completeStep  store the result and schedule what follows, or
  *   failStep      store the failure and schedule a retry or fail the run
+ *
+ * A renewal is also how the worker hears of what happened to the job while
+ * its node ran. The lease is lost: the node is told to stop and nothing is
+ * recorded, because the step is another worker's now. A cancel was requested
+ * for the run: the node is told to stop and the step fails as `canceled`.
+ * The database cannot be reached: the renewal is tried again until the lease
+ * ends on this machine's clock, then the node is told to stop and nothing is
+ * recorded. An attempt also has a longest time of its own, after which the
+ * node is told to stop and the step fails as a `timeout`.
+ *
+ * The worker holds up to `concurrency` jobs at a time (decision F11), each
+ * with its own renewals.
  *
  * Whether a failed step is tried again is the answer of its retry policy to
  * the category of the error: the policy of the node's kind, with what the
@@ -98,10 +174,12 @@ type StepOutcome =
  * when the lease expires. The cost is that a step may execute more than
  * once (at-least-once), which is why nodes get a stable idempotency key.
  *
- * Non-guarantees: the lease is not renewed, so a node that runs longer than
- * `leaseSeconds` can be started a second time by another worker while the
- * first is still running (its signal is aborted at that point, but a node
- * may ignore the signal).
+ * Non-guarantees: a node may ignore its signal. The worker does not wait for
+ * such a node: it records what the step came to, or nothing, and whatever the
+ * node answers later is dropped. The node itself goes on in this process
+ * until it ends. And a lease can still be lost while its node runs, when the
+ * renewals do not reach the database in time; the step is then started a
+ * second time by another worker.
  */
 export class WorkflowWorker {
 	readonly workerId: string;
@@ -114,6 +192,9 @@ export class WorkflowWorker {
 	private readonly planner = new GraphPlanner();
 
 	private readonly leaseSeconds: number;
+	private readonly concurrency: number;
+	private readonly attemptTimeoutMs: number;
+	private readonly shutdownGraceMs: number;
 	private readonly maxAbandonedAttempts: number;
 	private readonly runLifetimeMs: number;
 	private readonly random: () => number;
@@ -122,7 +203,14 @@ export class WorkflowWorker {
 
 	private loop: Promise<void> | null = null;
 	private stopping = false;
-	private wake: (() => void) | null = null;
+	/** When `stop()` was called: the time given to the jobs in hand counts from then. */
+	private stopAskedAt = 0;
+	/** The jobs in hand, each with a promise that resolves when the worker is done with it. */
+	private readonly inHand = new Map<HeldJob, Promise<void>>();
+	/** No claim before this time: the pause after a storage error. */
+	private pausedUntil = 0;
+	/** The wait the loop is in, if any. */
+	private waiting: { end: () => void; forWork: boolean } | null = null;
 
 	constructor(options: WorkerOptions) {
 		this.store = options.store;
@@ -132,17 +220,26 @@ export class WorkflowWorker {
 		this.executor = new NodeExecutor(options.registry);
 		this.workerId = options.workerId ?? `worker-${randomUUID()}`;
 		this.leaseSeconds = options.leaseSeconds ?? 30;
+		this.concurrency = options.concurrency ?? DEFAULT_CONCURRENCY;
+		this.attemptTimeoutMs = options.attemptTimeoutMs ?? DEFAULT_ATTEMPT_TIMEOUT_MS;
+		this.shutdownGraceMs = options.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
 		this.maxAbandonedAttempts = options.maxAbandonedAttempts ?? DEFAULT_MAX_ABANDONED_ATTEMPTS;
 		this.runLifetimeMs = options.runLifetimeMs ?? DEFAULT_RUN_LIFETIME_MS;
 		this.random = options.random ?? Math.random;
 		this.pollIntervalMs = options.pollIntervalMs ?? 100;
 		this.errorBackoffMs = options.errorBackoffMs ?? 1000;
+
+		// A worker that holds no job would claim none, and say nothing about it.
+		if (!Number.isInteger(this.concurrency) || this.concurrency < 1) {
+			throw new RangeError(`concurrency must be a whole number, 1 or more, got ${this.concurrency}`);
+		}
 	}
 
 	/**
-	 * Processes jobs until `stop()` is called. The returned promise resolves
-	 * when the loop has ended; it does not reject, because a storage error is
-	 * logged and followed by a pause rather than ending the worker.
+	 * Processes jobs until `stop()` is called, up to `concurrency` of them at
+	 * a time. The returned promise resolves when the loop has ended and no job
+	 * is in hand; it does not reject, because a storage error is logged and
+	 * followed by a pause rather than ending the worker.
 	 */
 	start(): Promise<void> {
 		if (!this.loop) {
@@ -152,11 +249,22 @@ export class WorkflowWorker {
 		return this.loop;
 	}
 
-	/** Stops claiming jobs and resolves once the step in flight, if any, has been recorded. */
+	/**
+	 * Stops claiming jobs, and resolves once no job is in hand. The jobs in
+	 * hand are given `shutdownGraceMs` to end and be recorded. One that takes
+	 * longer is let go: its node is told to stop and nothing is recorded for
+	 * it, so its lease runs out and another worker takes the step.
+	 */
 	async stop(): Promise<void> {
-		this.stopping = true;
-		this.wake?.();
-		await this.loop;
+		if (!this.stopping) {
+			this.stopping = true;
+			this.stopAskedAt = Date.now();
+		}
+		this.waiting?.end();
+
+		// Without a loop the jobs in hand are those of `runOnce()` calls that are still under way.
+		if (this.loop) await this.loop;
+		else await this.drain();
 		this.loop = null;
 	}
 
@@ -169,28 +277,10 @@ export class WorkflowWorker {
 	 * claimed again, by any worker, once the lease expires.
 	 */
 	async runOnce(): Promise<boolean> {
-		// Taken before the claim so that the local idea of the lease ends no later than the database's.
-		const claimedAt = Date.now();
-		const job = await this.store.claimJob(this.workerId, this.leaseSeconds);
+		const job = await this.claim();
 		if (!job) return false;
 
-		const lease: Lease = { jobId: job.id, workerId: this.workerId, leaseToken: job.lease_token, stepExecutionId: job.step_execution_id };
-
-		try {
-			await this.process(lease, claimedAt + this.leaseSeconds * 1000);
-		} catch (error) {
-			if (!isFencingError(error)) throw error;
-			// Another worker owns the step now and will record its own result.
-			// Recording anything here, even a failure, would overwrite it.
-			this.log({
-				level: "warn",
-				message: "Worker no longer holds the job; its result was dropped",
-				workerId: this.workerId,
-				jobId: lease.jobId,
-				stepExecutionId: lease.stepExecutionId,
-				error: sanitizeErrorMessage(error),
-			});
-		}
+		await this.hold(job, this.handle(job));
 		return true;
 	}
 
@@ -198,19 +288,126 @@ export class WorkflowWorker {
 		this.log({ level: "info", message: "Worker started", workerId: this.workerId });
 
 		while (!this.stopping) {
+			const pause = this.pausedUntil - Date.now();
+			if (pause > 0) {
+				await this.wait(pause, false);
+				continue;
+			}
+			if (this.inHand.size >= this.concurrency) {
+				await this.wait(this.pollIntervalMs, true);
+				continue;
+			}
+
 			try {
-				const worked = await this.runOnce();
-				if (!worked) await this.sleep(this.pollIntervalMs);
+				const job = await this.claim();
+				if (!job) {
+					await this.wait(this.pollIntervalMs, true);
+					continue;
+				}
+				// Not awaited: the loop goes on to the next job while this one is worked on.
+				void this.hold(
+					job,
+					this.handle(job).catch((error) => this.storageFailed(error, job.lease)),
+				);
 			} catch (error) {
-				this.log({ level: "error", message: "Storage error; backing off", workerId: this.workerId, error: sanitizeErrorMessage(error) });
-				await this.sleep(this.errorBackoffMs);
+				this.storageFailed(error);
 			}
 		}
 
+		await this.drain();
 		this.log({ level: "info", message: "Worker stopped", workerId: this.workerId });
 	}
 
-	private async process(lease: Lease, leaseEndsAt: number): Promise<void> {
+	private async claim(): Promise<HeldJob | null> {
+		// Taken before the claim so that the local idea of the lease ends no later than the database's.
+		const claimedAt = Date.now();
+		const job = await this.store.claimJob(this.workerId, this.leaseSeconds);
+		if (!job) return null;
+
+		const lease: Lease = { jobId: job.id, workerId: this.workerId, leaseToken: job.lease_token, stepExecutionId: job.step_execution_id };
+		return { lease, claimedAt, controller: new AbortController() };
+	}
+
+	/** Counts a job as in hand until the work on it has ended, whichever way it ends. */
+	private hold(job: HeldJob, work: Promise<void>): Promise<void> {
+		const ended = work.finally(() => {
+			this.inHand.delete(job);
+			// There is room for a job again, and a step that was completed may have scheduled the next one.
+			if (this.waiting?.forWork) this.waiting.end();
+		});
+		this.inHand.set(job, ended.then(noop, noop));
+		return ended;
+	}
+
+	/**
+	 * Works on a claimed job to its end: its step is recorded, or the job is
+	 * let go. Rejects only when storage fails for a reason other than fencing.
+	 */
+	private async handle(job: HeldJob): Promise<void> {
+		const { lease } = job;
+		try {
+			await this.process(job);
+		} catch (error) {
+			if (error instanceof JobGivenUp) {
+				this.log({ level: "warn", message: error.message, workerId: this.workerId, jobId: lease.jobId, stepExecutionId: lease.stepExecutionId });
+				return;
+			}
+			if (!isFencingError(error)) throw error;
+			// Another worker owns the step now and will record its own result.
+			// Recording anything here, even a failure, would overwrite it.
+			this.log({
+				level: "warn",
+				message: LEASE_LOST,
+				workerId: this.workerId,
+				jobId: lease.jobId,
+				stepExecutionId: lease.stepExecutionId,
+				error: sanitizeErrorMessage(error),
+			});
+		}
+	}
+
+	/**
+	 * A storage error in the loop, from a claim or from the work on a job: it
+	 * is logged, and the loop claims nothing for a while. Jobs in hand go on.
+	 */
+	private storageFailed(error: unknown, lease?: Lease): void {
+		const code = typeof error === "object" && error !== null ? (error as { code?: unknown }).code : undefined;
+		this.log({
+			level: "error",
+			message: "Storage error; backing off",
+			workerId: this.workerId,
+			...(lease ? { jobId: lease.jobId, stepExecutionId: lease.stepExecutionId } : {}),
+			...(typeof code === "string" ? { errorCode: code } : {}),
+			error: sanitizeErrorMessage(error),
+		});
+		this.pausedUntil = Date.now() + this.errorBackoffMs;
+	}
+
+	/**
+	 * The end of a shutdown: waits for the jobs in hand until the time given
+	 * to them is over, then lets go of the ones that are left.
+	 */
+	private async drain(): Promise<void> {
+		if (this.inHand.size === 0) return;
+
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const graceOver = new Promise<void>((resolve) => {
+			timer = setTimeout(resolve, Math.min(Math.max(0, this.stopAskedAt + this.shutdownGraceMs - Date.now()), MAX_TIMER_MS));
+		});
+		await Promise.race([Promise.all(this.inHand.values()), graceOver]);
+		clearTimeout(timer);
+
+		// Nothing is written for these: their leases run out, and another worker takes the steps.
+		const letGo = [...this.inHand.values()];
+		for (const job of this.inHand.keys()) {
+			job.controller.abort(new JobGivenUp("Worker is stopping; the job was let go, for another worker to take when its lease has run out"));
+		}
+		// Not for long: a node that ignores its signal is not waited for.
+		await Promise.all(letGo);
+	}
+
+	private async process(job: HeldJob): Promise<void> {
+		const { lease } = job;
 		const attempt = await this.store.beginAttempt(lease, { runLifetimeMs: this.runLifetimeMs });
 		if (!attempt) return; // The run finished, or a cancel was requested, in the meantime; the job is gone.
 		const { attemptNo } = attempt;
@@ -218,7 +415,7 @@ export class WorkflowWorker {
 		// Storage errors from here on are deliberately not caught by `execute`:
 		// neither a step whose data could not be read nor a result that could
 		// not be written must be turned into a failure of the step.
-		const outcome = await this.execute(lease, attempt, leaseEndsAt);
+		const outcome = await this.execute(job, attempt);
 
 		if (outcome.type === "complete") {
 			const { type: _type, ...result } = outcome;
@@ -235,6 +432,20 @@ export class WorkflowWorker {
 			retryDelayMs: outcome.retryDelayMs,
 			runLifetimeMs: this.runLifetimeMs,
 		});
+
+		// A cancel that went as asked is no error of the worker's.
+		if (outcome.errorCategory === "canceled") {
+			this.log({
+				level: "info",
+				message: "Step stopped; its run was canceled",
+				workerId: this.workerId,
+				stepExecutionId: lease.stepExecutionId,
+				attempt: attemptNo,
+				errorCode: outcome.errorCode,
+				errorCategory: outcome.errorCategory,
+			});
+			return;
+		}
 
 		// After the write: whether the step is tried again is the database's
 		// answer. It schedules no retry that would come after the end of the
@@ -254,11 +465,12 @@ export class WorkflowWorker {
 
 	/**
 	 * Runs the step's node and decides what to record. Every failure of the
-	 * step becomes an outcome. It throws only when the step's data cannot be
-	 * read: that is a failure of storage, and nothing is recorded for it
-	 * (decision F40).
+	 * step becomes an outcome. It throws in two cases, and nothing is recorded
+	 * for either: the step's data cannot be read, which is a failure of
+	 * storage (decision F40), or the job was let go while its node ran.
 	 */
-	private async execute(lease: Lease, attempt: BegunAttempt, leaseEndsAt: number): Promise<StepOutcome> {
+	private async execute(job: HeldJob, attempt: BegunAttempt): Promise<StepOutcome> {
+		const { lease } = job;
 		const { attemptNo, abandonedAttempts } = attempt;
 
 		// Two refusals that come before anything of the step is read.
@@ -286,9 +498,12 @@ export class WorkflowWorker {
 			}
 			policy = this.retryPolicyOf(node);
 
-			const result = await this.runNode(node, definition, step, attemptNo, leaseEndsAt);
+			const result = await this.runNode(node, definition, step, attemptNo, job);
 			return this.toOutcome(definition, node.id, result);
 		} catch (error) {
+			// Not a failure of the step: the step is not this worker's to record any more.
+			if (error instanceof JobGivenUp) throw error;
+
 			// What the policy has seen: the attempts of the trace without the ones that were lost with their worker.
 			const attemptsUsed = attemptNo - abandonedAttempts;
 			const failure = toFailure(error);
@@ -311,26 +526,134 @@ export class WorkflowWorker {
 		return resolved.policy;
 	}
 
-	private async runNode(node: WorkflowNode, definition: WorkflowDefinition, step: StepContext, attemptNo: number, leaseEndsAt: number): Promise<NodeResult> {
-		// After the lease another worker may start the same step, so the node is
-		// told to stop. Whether it does is up to the node.
-		const controller = new AbortController();
-		const timer = setTimeout(() => controller.abort(new Error("The job's lease expired")), Math.max(0, leaseEndsAt - Date.now()));
+	/**
+	 * Executes the node, for as long as the job is kept and no longer than an
+	 * attempt may take. When the node is told to stop, what is thrown is why,
+	 * not what the node made of it; a node that ignores its signal is not
+	 * waited for.
+	 */
+	private async runNode(node: WorkflowNode, definition: WorkflowDefinition, step: StepContext, attemptNo: number, job: HeldJob): Promise<NodeResult> {
+		const { signal } = job.controller;
+		// The worker is stopping, and let the job go before its node began.
+		if (signal.aborted) throw signal.reason;
+
+		let interrupt: () => void = noop;
+		const interrupted = new Promise<never>((_resolve, reject) => {
+			interrupt = () => reject(signal.reason);
+		});
+		signal.addEventListener("abort", interrupt, { once: true });
+
+		const stopKeeping = this.keepLease(job);
+		const limit = setTimeout(
+			() => {
+				const seconds = this.attemptTimeoutMs / 1000;
+				job.controller.abort(new TinyFlowError("ATTEMPT_TIMEOUT", `The step ran for ${seconds} seconds, the longest an attempt may take, and was stopped`, { category: "timeout" }));
+			},
+			Math.min(this.attemptTimeoutMs, MAX_TIMER_MS),
+		);
 
 		try {
-			return await this.executor.execute(node.kind, node.config, step.input, {
+			const running = this.executor.execute(node.kind, node.config, step.input, {
 				runId: step.runId,
 				nodeId: step.nodeId,
 				attempt: attemptNo,
 				// No attempt number in the key: a retry must look like the same request to the remote system.
 				idempotencyKey: `${step.runId}:${step.nodeId}`,
-				signal: controller.signal,
+				signal,
 				scope: this.buildScope(definition, step),
 				logger: this.logger,
 			});
+			// A node may answer long after it was told to stop. Nobody listens by then.
+			running.catch(noop);
+
+			return await Promise.race([running, interrupted]);
+		} catch (error) {
+			throw signal.aborted ? signal.reason : error;
 		} finally {
-			clearTimeout(timer);
+			clearTimeout(limit);
+			stopKeeping();
+			signal.removeEventListener("abort", interrupt);
 		}
+	}
+
+	/**
+	 * Keeps the job while its node runs (decision F20): renews the lease every
+	 * third of it, and aborts the job's signal when the job cannot be kept or
+	 * a cancel was requested for its run. Returns what ends the keeping.
+	 *
+	 * The lease is counted on this machine's clock from when a renewal was
+	 * sent, not from when it was answered: the database counted from some
+	 * moment in between, so the lease ends here no later than there.
+	 */
+	private keepLease(job: HeldJob): () => void {
+		const { lease, controller } = job;
+		const leaseMs = this.leaseSeconds * 1000;
+		const every = leaseMs / 3;
+
+		let stopped = false;
+		let renewTimer: ReturnType<typeof setTimeout> | undefined;
+		let endTimer: ReturnType<typeof setTimeout> | undefined;
+
+		const stop = () => {
+			stopped = true;
+			clearTimeout(renewTimer);
+			clearTimeout(endTimer);
+		};
+
+		// Its own timer, so that a renewal that is never answered does not keep the node running past the lease.
+		const endLeaseAt = (time: number) => {
+			clearTimeout(endTimer);
+			endTimer = setTimeout(
+				() => controller.abort(new JobGivenUp("The job's lease ended before it could be renewed; the job was let go and its result was dropped")),
+				Math.max(0, time - Date.now()),
+			);
+		};
+
+		const renewIn = (ms: number) => {
+			renewTimer = setTimeout(() => void renew(), Math.max(0, ms));
+		};
+
+		// One renewal at a time: the next is set up when this one has been answered.
+		const renew = async () => {
+			const sentAt = Date.now();
+			let renewed: RenewedLease | null;
+			try {
+				renewed = await this.store.renewLease(lease, this.leaseSeconds);
+			} catch (error) {
+				if (stopped) return;
+				this.log({
+					level: "warn",
+					message: "Lease renewal failed; it will be tried again",
+					workerId: this.workerId,
+					jobId: lease.jobId,
+					stepExecutionId: lease.stepExecutionId,
+					error: sanitizeErrorMessage(error),
+				});
+				// Until the lease ends on this machine's clock: the timer of that is still set.
+				renewIn(Math.min(every, this.errorBackoffMs));
+				return;
+			}
+			if (stopped) return;
+
+			if (!renewed) {
+				controller.abort(new JobGivenUp(LEASE_LOST));
+			} else if (renewed.cancelRequested) {
+				controller.abort(new TinyFlowError("ATTEMPT_CANCELED", "The run was canceled while this step was executing; the step was stopped", { category: "canceled" }));
+			} else {
+				endLeaseAt(sentAt + leaseMs);
+				renewIn(sentAt + every - Date.now());
+			}
+		};
+
+		// Whatever aborts the signal ends the keeping at once, before another timer can fire.
+		controller.signal.addEventListener("abort", stop, { once: true });
+		endLeaseAt(job.claimedAt + leaseMs);
+		renewIn(job.claimedAt + every - Date.now());
+
+		return () => {
+			stop();
+			controller.signal.removeEventListener("abort", stop);
+		};
 	}
 
 	/**
@@ -378,18 +701,21 @@ export class WorkflowWorker {
 		}
 	}
 
-	/** A pause that `stop()` can cut short. */
-	private sleep(ms: number): Promise<void> {
+	/**
+	 * A wait of the loop that `stop()` cuts short. One for work is also cut
+	 * short when a job in hand ends; the pause after a storage error is not.
+	 */
+	private wait(ms: number, forWork: boolean): Promise<void> {
 		if (this.stopping) return Promise.resolve();
 
 		return new Promise((resolve) => {
-			const done = () => {
+			const end = () => {
 				clearTimeout(timer);
-				this.wake = null;
+				this.waiting = null;
 				resolve();
 			};
-			const timer = setTimeout(done, ms);
-			this.wake = done;
+			const timer = setTimeout(end, Math.min(ms, MAX_TIMER_MS));
+			this.waiting = { end, forWork };
 		});
 	}
 }

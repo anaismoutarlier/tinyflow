@@ -1,6 +1,7 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
 	FencingError,
+	RunNotVisibleError,
 	type BeginAttemptOptions,
 	type BegunAttempt,
 	type CompleteStepParams,
@@ -8,6 +9,7 @@ import {
 	type FailStepResult,
 	type Job,
 	type Lease,
+	type RenewedLease,
 	type StepContext,
 } from "@tinyflow/database";
 import { NodeRegistry } from "@tinyflow/engine";
@@ -52,6 +54,13 @@ class FakeStore implements WorkerStore {
 	completed: CompleteStepParams[] = [];
 	failed: FailStepParams[] = [];
 
+	/** What `renewLease` answers. Null: the worker no longer holds the job. */
+	renewal: RenewedLease | null = { cancelRequested: false };
+	/** The renewals that were answered. */
+	renewed: Array<{ lease: Lease; leaseSeconds: number }> = [];
+	/** How often a renewal was asked for, the ones that failed included. */
+	renewals = 0;
+
 	constructor(public context: StepContext) {}
 
 	async claimJob(): Promise<Job | null> {
@@ -82,11 +91,18 @@ class FakeStore implements WorkerStore {
 		this.failed.push(params);
 		return { retryAt: params.retryDelayMs === undefined ? null : this.retryAt };
 	}
+
+	async renewLease(lease: Lease, leaseSeconds: number): Promise<RenewedLease | null> {
+		this.renewals++;
+		if (this.errors.renewLease) throw this.errors.renewLease;
+		this.renewed.push({ lease, leaseSeconds });
+		return this.renewal;
+	}
 }
 
-const job = (): Job => ({
-	id: "job-1",
-	step_execution_id: "step-1",
+const job = (n = 1): Job => ({
+	id: `job-${n}`,
+	step_execution_id: `step-${n}`,
 	owner_id: "user-1",
 	available_at: new Date(),
 	claimed_by: "w1",
@@ -177,6 +193,43 @@ function setupFake(execute: NodeDefinition["execute"], options: FakeOptions = {}
 const down: NodeDefinition["execute"] = async () => {
 	throw failure("HTTP_503", "server_error", "Service unavailable");
 };
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * A node that runs until the test lets it answer. One that heeds its signal
+ * also ends, with an error of its own, when it is told to stop.
+ */
+function hanging(options: { heedsSignal?: boolean } = {}) {
+	const heedsSignal = options.heedsSignal ?? true;
+	/** The signal of each execution, in the order they began. */
+	const signals: AbortSignal[] = [];
+	const releases: Array<() => void> = [];
+	const waiters: Array<{ count: number; resolve: () => void }> = [];
+
+	const execute: NodeDefinition["execute"] = (_config, input, context) =>
+		new Promise((resolve, reject) => {
+			signals.push(context.signal);
+			releases.push(() => resolve({ type: "success", output: input, selectedPort: "default" }));
+			if (heedsSignal) context.signal.addEventListener("abort", () => reject(new Error("the node was told to stop")));
+			for (const waiter of waiters) if (waiter.count <= signals.length) waiter.resolve();
+		});
+
+	return {
+		execute,
+		signals,
+		/** Resolves once the node has been started that many times in all. No timer is involved. */
+		started: (count = 1) =>
+			new Promise<void>((resolve) => {
+				if (signals.length >= count) resolve();
+				else waiters.push({ count, resolve });
+			}),
+		/** Lets the execution that began first, of those that have not answered, answer. */
+		releaseOne: () => releases.shift()?.(),
+		/** Lets every execution answer. */
+		release: () => releases.splice(0).forEach((release) => release()),
+	};
+}
 
 describe("WorkflowWorker — executing a step", () => {
 	it("does nothing when there is no job", async () => {
@@ -319,23 +372,334 @@ describe("WorkflowWorker — what a node can see", () => {
 		expect(seen[0].signal.aborted).toBe(false);
 		expect(second.nodeLogs).toEqual([{ level: "info", message: "hello", data: null, runId: "run-1", nodeId: id(2), attempt: 2 }]);
 	});
+});
 
-	it("aborts the node's signal when the lease runs out", async () => {
-		let aborted = false;
-		const { store, worker } = setupFake(
-			(_config, _input, context) =>
-				new Promise((_resolve, reject) => {
-					context.signal.addEventListener("abort", () => {
-						aborted = true;
-						reject(new Error("aborted: lease expired"));
-					});
-				}),
-			{ worker: { leaseSeconds: 0.05 } },
-		);
+describe("WorkflowWorker — keeping the lease (decision F20)", () => {
+	beforeEach(() => {
+		vi.useFakeTimers();
+	});
+
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	const nothingRecorded = (store: FakeStore) => {
+		expect(store.completed).toEqual([]);
+		expect(store.failed).toEqual([]);
+	};
+
+	it("renews the lease every third of it while the node runs, and stores the one result", async () => {
+		const node = hanging();
+		const { store, worker } = setupFake(node.execute);
+		const running = worker.runOnce();
+		await node.started();
+
+		await vi.advanceTimersByTimeAsync(9_999);
+		expect(store.renewed).toEqual([]);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(store.renewed).toEqual([{ lease: LEASE, leaseSeconds: 30 }]);
+
+		// Three lengths of the lease: nine renewals, and the node was never told to stop.
+		await vi.advanceTimersByTimeAsync(80_000);
+		expect(store.renewed).toHaveLength(9);
+		for (const renewal of store.renewed) expect(renewal).toEqual({ lease: LEASE, leaseSeconds: 30 });
+		expect(node.signals).toHaveLength(1);
+		expect(node.signals[0].aborted).toBe(false);
+
+		node.release();
+		expect(await running).toBe(true);
+		expect(store.completed).toHaveLength(1);
+		expect(store.failed).toEqual([]);
+
+		// The step is recorded: its lease is nobody's to renew.
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(store.renewed).toHaveLength(9);
+	});
+
+	it("renews by the length of the lease it was configured with", async () => {
+		const node = hanging();
+		const { store, worker } = setupFake(node.execute, { worker: { leaseSeconds: 6 } });
+		const running = worker.runOnce();
+		await node.started();
+
+		await vi.advanceTimersByTimeAsync(4_000);
+		expect(store.renewed).toEqual([
+			{ lease: LEASE, leaseSeconds: 6 },
+			{ lease: LEASE, leaseSeconds: 6 },
+		]);
+
+		node.release();
+		await running;
+	});
+
+	it("does not renew for a step that ends before a third of its lease", async () => {
+		const { store, worker } = setup({ node: 1, input: {} });
 		await worker.runOnce();
+		await vi.advanceTimersByTimeAsync(60_000);
 
-		expect(aborted).toBe(true);
-		expect(store.failed[0]).toMatchObject({ errorCode: "UNKNOWN_ERROR", errorCategory: "unknown" });
+		expect(store.completed).toHaveLength(1);
+		expect(store.renewals).toBe(0);
+	});
+
+	it("lets the job go when the renewal finds the lease lost: the node is told to stop and nothing is recorded", async () => {
+		const node = hanging();
+		const { store, worker, workerLogs } = setupFake(node.execute);
+		store.renewal = null;
+		const running = worker.runOnce();
+		await node.started();
+
+		await vi.advanceTimersByTimeAsync(10_000);
+
+		expect(node.signals[0].aborted).toBe(true);
+		expect(await running).toBe(true);
+		// Not even a failure: the step is another worker's now.
+		nothingRecorded(store);
+		expect(workerLogs).toMatchObject([{ level: "warn", message: expect.stringContaining("no longer holds"), jobId: "job-1", stepExecutionId: "step-1" }]);
+
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(store.renewals).toBe(1);
+	});
+
+	it("drops the late result of a node that ignores its signal after the lease was lost", async () => {
+		const node = hanging({ heedsSignal: false });
+		const { store, worker } = setupFake(node.execute);
+		store.renewal = null;
+		const running = worker.runOnce();
+		await node.started();
+		await vi.advanceTimersByTimeAsync(10_000);
+
+		// The worker does not wait for the node.
+		expect(await running).toBe(true);
+
+		node.release();
+		await vi.advanceTimersByTimeAsync(60_000);
+		nothingRecorded(store);
+	});
+
+	it("stops the node when the renewal says that a cancel was requested, and records that for the step", async () => {
+		const node = hanging();
+		// A policy that would try again: a cancel is not an error to retry.
+		const { store, worker, workerLogs } = setupFake(node.execute, { defaultRetry: RETRYING });
+		store.renewal = { cancelRequested: true };
+		const running = worker.runOnce();
+		await node.started();
+
+		await vi.advanceTimersByTimeAsync(9_999);
+		expect(node.signals[0].aborted).toBe(false);
+		await vi.advanceTimersByTimeAsync(1);
+
+		expect(node.signals[0].aborted).toBe(true);
+		expect(await running).toBe(true);
+		expect(store.completed).toEqual([]);
+		// What is stored is why the node was stopped, not what the node made of it.
+		expect(store.failed).toEqual([
+			{ ...LEASE, attemptNo: 1, error: expect.stringMatching(/cancel/i), errorCode: "ATTEMPT_CANCELED", errorCategory: "canceled", retryDelayMs: undefined, runLifetimeMs: THIRTY_DAYS_MS },
+		]);
+		expect(store.failed[0].error).not.toContain("told to stop");
+		// A cancel that went as asked is no error of the worker.
+		expect(workerLogs).toMatchObject([{ level: "info", message: expect.stringMatching(/cancel/i), stepExecutionId: "step-1", errorCode: "ATTEMPT_CANCELED" }]);
+
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(store.renewals).toBe(1);
+	});
+
+	it("records the cancel for a node that ignores its signal, and drops what the node answers later", async () => {
+		const node = hanging({ heedsSignal: false });
+		const { store, worker } = setupFake(node.execute);
+		store.renewal = { cancelRequested: true };
+		const running = worker.runOnce();
+		await node.started();
+		await vi.advanceTimersByTimeAsync(10_000);
+
+		expect(await running).toBe(true);
+		expect(store.failed).toMatchObject([{ errorCode: "ATTEMPT_CANCELED", errorCategory: "canceled" }]);
+
+		node.release();
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(store.completed).toEqual([]);
+		expect(store.failed).toHaveLength(1);
+	});
+
+	describe("the longest time of an attempt", () => {
+		it("cuts off a node that ignores its signal, as a timeout", async () => {
+			const node = hanging({ heedsSignal: false });
+			const { store, worker } = setupFake(node.execute, { worker: { attemptTimeoutMs: 60_000 } });
+			const running = worker.runOnce();
+			await node.started();
+
+			await vi.advanceTimersByTimeAsync(59_999);
+			expect(node.signals[0].aborted).toBe(false);
+			expect(store.failed).toEqual([]);
+			await vi.advanceTimersByTimeAsync(1);
+
+			expect(node.signals[0].aborted).toBe(true);
+			expect(await running).toBe(true);
+			expect(store.failed).toEqual([
+				{ ...LEASE, attemptNo: 1, error: expect.stringContaining("60 seconds"), errorCode: "ATTEMPT_TIMEOUT", errorCategory: "timeout", retryDelayMs: undefined, runLifetimeMs: THIRTY_DAYS_MS },
+			]);
+
+			// The lease was kept up to then, and is not after.
+			const asked = store.renewals;
+			expect(asked).toBeGreaterThanOrEqual(5);
+
+			// The node answers at last. Nobody listens.
+			node.release();
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(store.completed).toEqual([]);
+			expect(store.failed).toHaveLength(1);
+			expect(store.renewals).toBe(asked);
+		});
+
+		it("is five minutes unless configured otherwise", async () => {
+			const node = hanging();
+			const { store, worker } = setupFake(node.execute);
+			const running = worker.runOnce();
+			await node.started();
+
+			await vi.advanceTimersByTimeAsync(5 * 60_000 - 1);
+			expect(store.failed).toEqual([]);
+			await vi.advanceTimersByTimeAsync(1);
+
+			expect(await running).toBe(true);
+			expect(store.failed).toMatchObject([{ errorCode: "ATTEMPT_TIMEOUT", errorCategory: "timeout", error: expect.stringContaining("300 seconds") }]);
+		});
+
+		it("is tried again when the policy of the node retries a timeout", async () => {
+			const node = hanging();
+			const { store, worker } = setupFake(node.execute, { defaultRetry: RETRYING, worker: { attemptTimeoutMs: 60_000, random: () => 0.5 } });
+			const running = worker.runOnce();
+			await node.started();
+			await vi.advanceTimersByTimeAsync(60_000);
+
+			expect(await running).toBe(true);
+			expect(store.failed).toMatchObject([{ errorCode: "ATTEMPT_TIMEOUT", errorCategory: "timeout", retryDelayMs: 500 }]);
+		});
+
+		it("does not count against a node that answers in time", async () => {
+			const node = hanging();
+			const { store, worker } = setupFake(node.execute, { worker: { attemptTimeoutMs: 60_000 } });
+			const running = worker.runOnce();
+			await node.started();
+			await vi.advanceTimersByTimeAsync(59_999);
+
+			node.release();
+			expect(await running).toBe(true);
+			await vi.advanceTimersByTimeAsync(60_000);
+
+			expect(store.completed).toHaveLength(1);
+			expect(store.failed).toEqual([]);
+			expect(node.signals[0].aborted).toBe(false);
+		});
+	});
+
+	describe("a database that cannot be reached", () => {
+		it("tries the renewal again until the lease ends on its own clock, then tells the node to stop and records nothing", async () => {
+			const node = hanging();
+			const { store, worker, workerLogs } = setupFake(node.execute);
+			store.errors.renewLease = new Error("connection refused");
+			const running = worker.runOnce();
+			await node.started();
+
+			await vi.advanceTimersByTimeAsync(29_999);
+			expect(node.signals[0].aborted).toBe(false);
+			// The first at ten seconds, then one for every second of the pause after a storage error.
+			expect(store.renewals).toBe(20);
+			expect(workerLogs).toHaveLength(20);
+			for (const entry of workerLogs) expect(entry).toMatchObject({ level: "warn", jobId: "job-1", error: expect.stringContaining("connection refused") });
+
+			await vi.advanceTimersByTimeAsync(1);
+			expect(node.signals[0].aborted).toBe(true);
+			expect(await running).toBe(true);
+			// Whether another worker has the step by now is not known: nothing is written for it.
+			nothingRecorded(store);
+			expect(workerLogs[workerLogs.length - 1]).toMatchObject({ level: "warn", message: expect.stringContaining("lease ended"), jobId: "job-1" });
+
+			const asked = store.renewals;
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(store.renewals).toBe(asked);
+		});
+
+		it("carries on when the database is back before the lease ends", async () => {
+			const node = hanging();
+			const { store, worker } = setupFake(node.execute);
+			store.errors.renewLease = new Error("connection refused");
+			const running = worker.runOnce();
+			await node.started();
+
+			await vi.advanceTimersByTimeAsync(15_000);
+			expect(store.renewed).toEqual([]);
+			store.errors.renewLease = undefined;
+
+			// A minute in all: twice the lease it was claimed with.
+			await vi.advanceTimersByTimeAsync(45_000);
+			expect(node.signals[0].aborted).toBe(false);
+			expect(store.renewed.length).toBeGreaterThanOrEqual(4);
+
+			node.release();
+			expect(await running).toBe(true);
+			expect(store.completed).toHaveLength(1);
+		});
+
+		it("does not wait for a renewal that never answers: the lease ends all the same, and one renewal is under way at a time", async () => {
+			const node = hanging();
+			const { store, worker } = setupFake(node.execute);
+			let asked = 0;
+			store.renewLease = () => {
+				asked++;
+				return new Promise(() => {});
+			};
+			const running = worker.runOnce();
+			await node.started();
+
+			await vi.advanceTimersByTimeAsync(29_999);
+			expect(node.signals[0].aborted).toBe(false);
+			await vi.advanceTimersByTimeAsync(1);
+
+			expect(node.signals[0].aborted).toBe(true);
+			expect(await running).toBe(true);
+			nothingRecorded(store);
+			expect(asked).toBe(1);
+		});
+
+		it("counts the lease from when a renewal was sent, not from when it was answered", async () => {
+			const node = hanging();
+			const { store, worker } = setupFake(node.execute);
+			// The first renewal is answered after eight seconds; the ones after it are not answered at all.
+			let asked = 0;
+			store.renewLease = () => {
+				asked++;
+				if (asked > 1) return new Promise(() => {});
+				return new Promise((resolve) => setTimeout(() => resolve({ cancelRequested: false }), 8_000));
+			};
+			const running = worker.runOnce();
+			await node.started();
+
+			// Sent at 10 s: the database counted its 30 s from then at the latest.
+			await vi.advanceTimersByTimeAsync(39_999);
+			expect(node.signals[0].aborted).toBe(false);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(node.signals[0].aborted).toBe(true);
+
+			await running;
+			nothingRecorded(store);
+		});
+	});
+
+	it("renews the lease of each job it holds", async () => {
+		const node = hanging();
+		const { store, worker } = setupFake(node.execute, { worker: { pollIntervalMs: 5 } });
+		store.queue = [job(1), job(2)];
+		const loop = worker.start();
+		await node.started(2);
+
+		await vi.advanceTimersByTimeAsync(10_000);
+		expect(store.renewed.map((renewal) => renewal.lease.jobId).sort()).toEqual(["job-1", "job-2"]);
+		expect(store.renewed.map((renewal) => renewal.lease.stepExecutionId).sort()).toEqual(["step-1", "step-2"]);
+
+		node.release();
+		await worker.stop();
+		await loop;
+		expect(store.completed.map((result) => result.jobId).sort()).toEqual(["job-1", "job-2"]);
 	});
 });
 
@@ -658,6 +1022,16 @@ describe("WorkflowWorker — losing the job", () => {
 		await expect(worker.runOnce()).rejects.toThrow("connection terminated");
 		expect(store.failed).toEqual([]);
 	});
+
+	it.each(["beginAttempt", "completeStep"] as const)("does not take a run that cannot be read for a lost lease (%s, decision F20)", async (method) => {
+		const { store, worker, workerLogs } = setup({ node: 1, input: {} });
+		store.errors[method] = new RunNotVisibleError(LEASE);
+
+		await expect(worker.runOnce()).rejects.toMatchObject({ code: "RUN_NOT_VISIBLE" });
+		expect(store.completed).toEqual([]);
+		expect(store.failed).toEqual([]);
+		expect(workerLogs.some((entry) => entry.message.includes("no longer holds"))).toBe(false);
+	});
 });
 
 describe("WorkflowWorker — loop", () => {
@@ -706,5 +1080,231 @@ describe("WorkflowWorker — loop", () => {
 		release();
 		await stopping;
 		expect(store.completed).toHaveLength(1);
+	});
+
+	it("logs a storage error of a job as an error, with its code and its job, and goes on with the next job", async () => {
+		const { store, worker, workerLogs } = setup({ node: 1, input: {}, worker: { pollIntervalMs: 5, errorBackoffMs: 5 } });
+		store.queue = [job(1), job(2)];
+		const completeStep = store.completeStep.bind(store);
+		store.completeStep = async (params) => {
+			if (params.jobId === "job-1") throw new RunNotVisibleError(LEASE);
+			return completeStep(params);
+		};
+
+		const loop = worker.start();
+		while (store.completed.length < 1) await sleep(5);
+		await worker.stop();
+		await loop;
+
+		// The message of RUN_NOT_VISIBLE names the policies to look at.
+		expect(workerLogs).toContainEqual(
+			expect.objectContaining({ level: "error", errorCode: "RUN_NOT_VISIBLE", jobId: "job-1", stepExecutionId: "step-1", error: expect.stringContaining("worker_all_rows") }),
+		);
+		expect(store.completed.map((result) => result.jobId)).toEqual(["job-2"]);
+		expect(store.failed).toEqual([]);
+	});
+
+	it("pauses after a storage error of a job before it claims again", async () => {
+		const { store, worker } = setup({ node: 1, input: {}, worker: { pollIntervalMs: 5, errorBackoffMs: 80, concurrency: 1 } });
+		store.queue = [job(1), job(2)];
+		const completeStep = store.completeStep.bind(store);
+		let failedAt = 0;
+		let nextAt = 0;
+		store.completeStep = async (params) => {
+			if (params.jobId === "job-1") {
+				failedAt = Date.now();
+				throw new Error("connection terminated");
+			}
+			nextAt = Date.now();
+			return completeStep(params);
+		};
+
+		const loop = worker.start();
+		while (store.completed.length < 1) await sleep(5);
+		await worker.stop();
+		await loop;
+
+		expect(nextAt - failedAt).toBeGreaterThanOrEqual(70);
+	});
+});
+
+describe("WorkflowWorker — several jobs in hand (decision F11)", () => {
+	const SIX = [1, 2, 3, 4, 5, 6];
+
+	it("holds five jobs at a time unless configured otherwise, and takes the sixth when one of them ends", async () => {
+		const node = hanging();
+		const { store, worker } = setupFake(node.execute, { worker: { pollIntervalMs: 5 } });
+		store.queue = SIX.map((n) => job(n));
+
+		const loop = worker.start();
+		await node.started(5);
+		// Time enough for many more claims, if the worker made them.
+		await sleep(40);
+		expect(node.signals).toHaveLength(5);
+		expect(store.queue.map((queued) => queued.id)).toEqual(["job-6"]);
+		expect(store.completed).toEqual([]);
+
+		node.releaseOne();
+		await node.started(6);
+		expect(store.queue).toEqual([]);
+		expect(store.completed.map((result) => result.jobId)).toEqual(["job-1"]);
+
+		node.release();
+		await worker.stop();
+		await loop;
+		expect(store.completed.map((result) => result.jobId).sort()).toEqual(SIX.map((n) => `job-${n}`));
+		expect(store.failed).toEqual([]);
+	});
+
+	it("honors a configured number of jobs", async () => {
+		const node = hanging();
+		const { store, worker } = setupFake(node.execute, { worker: { pollIntervalMs: 5, concurrency: 2 } });
+		store.queue = SIX.map((n) => job(n));
+
+		const loop = worker.start();
+		await node.started(2);
+		await sleep(40);
+		expect(node.signals).toHaveLength(2);
+		expect(store.queue).toHaveLength(4);
+
+		node.release();
+		await node.started(4);
+		node.release();
+		await node.started(6);
+		node.release();
+		await worker.stop();
+		await loop;
+		expect(store.completed).toHaveLength(6);
+	});
+
+	it("works on one job at a time when told to", async () => {
+		let running = 0;
+		let most = 0;
+		const { store, worker } = setupFake(
+			async (_config, input) => {
+				most = Math.max(most, ++running);
+				await sleep(10);
+				running--;
+				return { type: "success", output: input, selectedPort: "default" };
+			},
+			{ worker: { pollIntervalMs: 5, concurrency: 1 } },
+		);
+		store.queue = [job(1), job(2), job(3)];
+
+		const loop = worker.start();
+		while (store.completed.length < 3) await sleep(5);
+		await worker.stop();
+		await loop;
+
+		expect(most).toBe(1);
+	});
+
+	it("takes the next job as soon as one ends, without waiting for the next poll", async () => {
+		const node = hanging();
+		const { store, worker } = setupFake(node.execute, { worker: { pollIntervalMs: 60_000, concurrency: 1 } });
+		store.queue = [job(1), job(2)];
+
+		const loop = worker.start();
+		await node.started(1);
+		node.release();
+		// Far sooner than a poll a minute away.
+		await node.started(2);
+
+		node.release();
+		await worker.stop();
+		await loop;
+		expect(store.completed).toHaveLength(2);
+	});
+
+	it.each([0, -1, 1.5, Number.NaN])("refuses to be built for %s jobs at a time", (concurrency) => {
+		expect(() => setup({ node: 1, worker: { concurrency } })).toThrow(RangeError);
+	});
+});
+
+describe("WorkflowWorker — shutdown", () => {
+	it("claims nothing new, waits for the jobs in hand for the time it is given, then lets them go for another worker", async () => {
+		const node = hanging();
+		const { store, worker, workerLogs } = setupFake(node.execute, { worker: { pollIntervalMs: 5, concurrency: 2, shutdownGraceMs: 60 } });
+		store.queue = [job(1), job(2), job(3)];
+
+		const loop = worker.start();
+		await node.started(2);
+
+		const stopAsked = Date.now();
+		let stopped = false;
+		const stopping = worker.stop().then(() => (stopped = true));
+		await sleep(20);
+		// Within the time given: the jobs are waited for, and their nodes are left alone.
+		expect(stopped).toBe(false);
+		expect(node.signals.map((signal) => signal.aborted)).toEqual([false, false]);
+
+		await stopping;
+		await loop;
+		expect(Date.now() - stopAsked).toBeGreaterThanOrEqual(50);
+		expect(node.signals.map((signal) => signal.aborted)).toEqual([true, true]);
+		// Nothing is written for them: their leases run out, and another worker takes them.
+		expect(store.completed).toEqual([]);
+		expect(store.failed).toEqual([]);
+		expect(store.queue.map((queued) => queued.id)).toEqual(["job-3"]);
+		const letGo = workerLogs.filter((entry) => entry.level === "warn" && entry.message.includes("stopping") && entry.jobId !== undefined);
+		expect(letGo.map((entry) => entry.jobId).sort()).toEqual(["job-1", "job-2"]);
+		expect(workerLogs[workerLogs.length - 1]).toMatchObject({ level: "info", message: "Worker stopped" });
+	});
+
+	it("does not wait for a node that ignores its signal", async () => {
+		const node = hanging({ heedsSignal: false });
+		const { store, worker } = setupFake(node.execute, { worker: { pollIntervalMs: 5, shutdownGraceMs: 20 } });
+
+		const loop = worker.start();
+		await node.started();
+		await worker.stop();
+		await loop;
+
+		node.release();
+		await sleep(20);
+		expect(store.completed).toEqual([]);
+		expect(store.failed).toEqual([]);
+	});
+
+	it("records what ends within the time given", async () => {
+		const node = hanging();
+		const { store, worker } = setupFake(node.execute, { worker: { pollIntervalMs: 5, shutdownGraceMs: 5_000 } });
+		store.queue = [job(1), job(2)];
+
+		const loop = worker.start();
+		await node.started(2);
+		const stopping = worker.stop();
+		node.release();
+		await stopping;
+		await loop;
+
+		expect(store.completed).toHaveLength(2);
+		expect(node.signals.map((signal) => signal.aborted)).toEqual([false, false]);
+	});
+
+	it("waits half a minute for its jobs unless configured otherwise", async () => {
+		vi.useFakeTimers();
+		try {
+			const node = hanging();
+			const { store, worker } = setupFake(node.execute, { worker: { pollIntervalMs: 5 } });
+
+			const loop = worker.start();
+			await node.started();
+			let stopped = false;
+			const stopping = worker.stop().then(() => (stopped = true));
+
+			await vi.advanceTimersByTimeAsync(29_999);
+			expect(stopped).toBe(false);
+			expect(node.signals[0].aborted).toBe(false);
+			await vi.advanceTimersByTimeAsync(1);
+
+			await stopping;
+			await loop;
+			expect(node.signals[0].aborted).toBe(true);
+			expect(store.completed).toEqual([]);
+			expect(store.failed).toEqual([]);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });

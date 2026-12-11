@@ -404,6 +404,18 @@ describe.skipIf(!url)("DatabaseClient stating its user", () => {
 			await expectNoUserStated();
 		});
 
+		it("state no user: renewing a lease", async () => {
+			await fixture();
+
+			const held = await begin();
+			expect(await workerDb.renewLease(held, 30)).toEqual({ cancelRequested: false });
+
+			await expectNoUserStated();
+			// One statement, outside of a transaction: the two of `begin` are the only ones.
+			expect(worker.sent.filter((statement) => statement.text === "BEGIN")).toHaveLength(1);
+			expect(worker.sent[worker.sent.length - 1].text).toMatch(/UPDATE jobs/);
+		});
+
 		it("state no user when the write is refused", async () => {
 			await fixture();
 

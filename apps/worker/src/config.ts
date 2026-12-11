@@ -9,6 +9,7 @@
 type Env = Record<string, string | undefined>;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+const DAY_SECONDS = 24 * 60 * 60;
 
 /**
  * How many attempts of one step may be lost with their worker before the
@@ -28,6 +29,39 @@ export function runLifetimeMsFrom(env: Env): number | undefined {
 	const days = wholeNumberFrom(env, "RUN_LIFETIME_DAYS");
 	if (days === null) throw new Error(`RUN_LIFETIME_DAYS must be a whole number of days, 1 or more, got ${JSON.stringify(env.RUN_LIFETIME_DAYS)}`);
 	return days === undefined ? undefined : days * DAY_MS;
+}
+
+/** How many jobs the worker holds at a time, each with a lease of its own (decision F11). */
+export function concurrencyFrom(env: Env): number | undefined {
+	const value = wholeNumberFrom(env, "WORKER_CONCURRENCY");
+	if (value === null) throw new Error(`WORKER_CONCURRENCY must be a whole number, 1 or more, got ${JSON.stringify(env.WORKER_CONCURRENCY)}`);
+	return value;
+}
+
+/**
+ * The longest one attempt of a step may take (decision F20). Set in seconds
+ * as ATTEMPT_TIMEOUT_SECONDS, answered in milliseconds.
+ */
+export function attemptTimeoutMsFrom(env: Env): number | undefined {
+	return secondsFrom(env, "ATTEMPT_TIMEOUT_SECONDS");
+}
+
+/**
+ * How long a worker that is asked to stop waits for the jobs it holds before
+ * it lets them go. Set in seconds as SHUTDOWN_GRACE_SECONDS, answered in
+ * milliseconds.
+ */
+export function shutdownGraceMsFrom(env: Env): number | undefined {
+	return secondsFrom(env, "SHUTDOWN_GRACE_SECONDS");
+}
+
+/** A time in whole seconds, a day at most: a timer cannot wait much longer than three weeks, and nothing here should. */
+function secondsFrom(env: Env, variable: string): number | undefined {
+	const seconds = wholeNumberFrom(env, variable);
+	if (seconds === null || (seconds !== undefined && seconds > DAY_SECONDS)) {
+		throw new Error(`${variable} must be a whole number of seconds, between 1 and ${DAY_SECONDS}, got ${JSON.stringify(env[variable])}`);
+	}
+	return seconds === undefined ? undefined : seconds * 1000;
 }
 
 /** A whole number, 1 or more, written in digits. Undefined when the variable is not set or empty; null when it is something else. */
