@@ -171,8 +171,8 @@ export type WorkflowDefinition = z.infer<typeof WorkflowDefinitionSchema>;
 export const RunStatusSchema = z.enum(["queued", "running", "waiting", "succeeded", "failed", "canceled"]);
 export type RunStatus = z.infer<typeof RunStatusSchema>;
 
-// Step execution status
-export const StepStatusSchema = z.enum(["pending", "running", "succeeded", "failed_retryable", "failed_terminal", "skipped"]);
+// Step execution status. `waiting`: the node has run and asked to wait; the step continues at its `resume_at`.
+export const StepStatusSchema = z.enum(["pending", "running", "waiting", "succeeded", "failed_retryable", "failed_terminal", "skipped"]);
 export type StepStatus = z.infer<typeof StepStatusSchema>;
 
 // Structured log record emitted by nodes (the log node today)
@@ -212,15 +212,20 @@ export interface NodeExecutionContext {
 // Node result types.
 // selectedPort names the output port the run continues on; null is only valid
 // for a node that declares no output ports (end).
+// `wait` (decision F21): the step is over for the node, and the run continues
+// after a delay or at a time. The output is stored now and handed to the next
+// steps then; the node is not called a second time. A delay is added to the
+// database's clock. The run continues on the node's one output port.
 export type NodeResult =
 	| { type: "success"; output: unknown; selectedPort: string | null }
 	| { type: "skipped"; reason: string }
-	| { type: "wait"; resumeAt: Date };
+	| ({ type: "wait"; output: unknown } & ({ delayMs: number } | { resumeAt: Date }));
 
 export const NodeResultSchema = z.union([
 	z.object({ type: z.literal("success"), output: z.any(), selectedPort: z.string().nullable() }),
 	z.object({ type: z.literal("skipped"), reason: z.string() }),
-	z.object({ type: z.literal("wait"), resumeAt: z.date() }),
+	z.object({ type: z.literal("wait"), output: z.any(), delayMs: z.number().min(0) }),
+	z.object({ type: z.literal("wait"), output: z.any(), resumeAt: z.date() }),
 ]) as z.ZodType<NodeResult>;
 
 // Node definition interface

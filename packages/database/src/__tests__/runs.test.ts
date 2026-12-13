@@ -943,6 +943,7 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 					createdAt: row.created_at,
 					startedAt: null,
 					finishedAt: null,
+					resumeAt: null,
 					attempts: [],
 				},
 			]);
@@ -1047,6 +1048,37 @@ describe.skipIf(!url)("DatabaseClient reading runs", () => {
 			expect(await t.api.db.getRun(alice, runId)).toMatchObject({ status: "waiting", finishedAt: null, failedStep: null });
 			expect((await t.api.db.listRuns(alice, { limit: 10, status: "waiting" })).runs.map((run) => run.id)).toEqual([runId]);
 			expect((await t.api.db.listRuns(alice, { limit: 10, status: "running" })).runs).toEqual([]);
+		});
+
+		it("shows a step that waits, the time it continues, and the run as waiting until then (decisions F16 and F21)", async () => {
+			const runId = await runAfterTrigger([NODE.yes]);
+			const held = await begin(runId, NODE.yes);
+			const parked = await t.worker.db.parkStep({ ...held, output: { kept: true }, delayMs: 60_000 });
+			if (parked.status !== "waiting") throw new Error(`Expected the step to wait, got ${parked.status}`);
+
+			const step = (await stepsByNode(runId))[NODE.yes];
+
+			// It has not finished: the one attempt it has went well, and the step goes on at `resumeAt`.
+			expect(step).toMatchObject({ status: "waiting", startedAt: expect.any(Date), finishedAt: null, resumeAt: parked.resumeAt });
+			expect(step.attempts).toEqual([{ attemptNo: 1, status: "succeeded", startedAt: step.startedAt, finishedAt: expect.any(Date), errorCode: null, errorCategory: null, error: null, retryAt: null }]);
+			expect(parked.resumeAt.getTime() - (step.attempts[0].finishedAt as Date).getTime()).toBe(60_000);
+			expect((await stepsByNode(runId))[NODE.trigger].resumeAt).toBeNull();
+			expect(await t.api.db.getRun(alice, runId)).toMatchObject({ status: "waiting", finishedAt: null, failedStep: null });
+			expect((await t.api.db.listRuns(alice, { limit: 10, status: "waiting" })).runs.map((run) => run.id)).toEqual([runId]);
+		});
+
+		it("keeps the time a step waited until once the step has continued", async () => {
+			const runId = await runAfterTrigger([NODE.yes]);
+			const parked = await t.worker.db.parkStep({ ...(await begin(runId, NODE.yes)), output: { kept: true }, delayMs: 0 });
+			if (parked.status !== "waiting") throw new Error(`Expected the step to wait, got ${parked.status}`);
+			await t.worker.db.completeStep({ ...(await begin(runId, NODE.yes)), output: { kept: true }, next: [], skippedNodeIds: [] });
+
+			const step = (await stepsByNode(runId))[NODE.yes];
+
+			expect(step).toMatchObject({ status: "succeeded", resumeAt: parked.resumeAt, finishedAt: (await stepRow(runId, NODE.yes)).updated_at });
+			// The wait is between the end of the attempt and the end of the step: waking up added no attempt.
+			expect(step.attempts.map((attempt) => [attempt.attemptNo, attempt.status])).toEqual([[1, "succeeded"]]);
+			expect((await t.api.db.getRun(alice, runId))?.status).toBe("succeeded");
 		});
 
 		it("shows an attempt that is running, and the one a dead worker left behind", async () => {

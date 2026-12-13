@@ -17,7 +17,7 @@ export const StepExecutionSchema = z.object({
   id: z.string().uuid(),
   runId: z.string().uuid(),
   nodeId: z.string(),
-  status: z.enum(['pending', 'running', 'succeeded', 'failed_retryable', 'failed_terminal', 'skipped']),
+  status: z.enum(['pending', 'running', 'waiting', 'succeeded', 'failed_retryable', 'failed_terminal', 'skipped']),
   inputJson: z.unknown(),
   outputJson: z.unknown().nullable(),
   createdAt: z.date(),

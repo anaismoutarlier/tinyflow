@@ -821,11 +821,45 @@ describe.skipIf(!url)("run inspection routes", { timeout: 30_000 }, () => {
 						createdAt: row.created_at.toISOString(),
 						startedAt: null,
 						finishedAt: null,
+						resumeAt: null,
 						attempts: [],
 					},
 				],
 			});
 			expect(StepListResponseSchema.strict().safeParse(res.body).success).toBe(true);
+		});
+
+		it("shows a step that waits, and the time it continues (decision F21)", async () => {
+			const draft = definition(
+				[node(1, "manualTrigger", { name: "start" }), node(2, "delay", { name: "pause", config: { duration: { amount: 5, unit: "minutes" } } }), node(3, "end", { name: "done" })],
+				[edge(1, 1, 2), edge(2, 2, 3)],
+			);
+			const created = await as(alice, "post", "/workflows", { name: "Reminders", definition: { ...draft, id: id(901) } });
+			expect(created.status).toBe(201);
+			await publish(alice, created.body.id);
+			const runId = await start(alice, created.body.id);
+			const worker = new WorkflowWorker({ store: t.worker.db, registry, logger: { log: () => {} }, log: () => {}, pollIntervalMs: 5 });
+			while (await worker.runOnce());
+
+			const steps = await stepsOf(alice, runId);
+			const run = await getRun(alice, runId);
+
+			expect(steps.map((step) => [numberOf(step), step.nodeKind, step.status])).toEqual([
+				[1, "manualTrigger", "succeeded"],
+				[2, "delay", "waiting"],
+			]);
+			const [trigger, pause] = steps;
+			expect(trigger.resumeAt).toBeNull();
+			// The node ran once and is not run again: its one attempt is over, the step is not.
+			expect(pause.attempts).toMatchObject([{ attemptNo: 1, status: "succeeded", retryAt: null }]);
+			expect(pause.finishedAt).toBeNull();
+			expect(Date.parse(pause.resumeAt!) - Date.parse(pause.attempts[0].finishedAt!)).toBe(300_000);
+			expect(run.body).toMatchObject({ status: "waiting", finishedAt: null, failedStep: null });
+
+			// The one step, read on its own, says the same.
+			const one = await getStep(alice, runId, pause.id);
+			expect(StepResponseSchema.strict().safeParse(one.body).success).toBe(true);
+			expect(one.body).toMatchObject({ status: "waiting", resumeAt: pause.resumeAt });
 		});
 
 		it("lists the steps of a finished run in the order they were created, the branch that was not taken as skipped", async () => {

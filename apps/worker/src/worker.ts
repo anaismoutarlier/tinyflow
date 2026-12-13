@@ -1,5 +1,17 @@
 import { randomUUID } from "node:crypto";
-import type { BeginAttemptOptions, BegunAttempt, CompleteStepParams, FailStepParams, FailStepResult, Job, Lease, RenewedLease, StepContext } from "@tinyflow/database";
+import type {
+	BeginAttemptOptions,
+	BegunAttempt,
+	CompleteStepParams,
+	FailStepParams,
+	FailStepResult,
+	Job,
+	Lease,
+	ParkStepParams,
+	ParkStepResult,
+	RenewedLease,
+	StepContext,
+} from "@tinyflow/database";
 import {
 	GraphPlanner,
 	NodeExecutor,
@@ -14,6 +26,7 @@ import {
 import type { ExpressionScope } from "@tinyflow/expressions";
 import {
 	DEFAULT_RETRY_POLICY,
+	NodeConfigError,
 	TinyFlowError,
 	WorkflowDefinitionSchema,
 	type ErrorCategory,
@@ -38,6 +51,7 @@ export interface WorkerStore {
 	loadStepContext(stepExecutionId: string): Promise<StepContext>;
 	completeStep(params: CompleteStepParams): Promise<void>;
 	failStep(params: FailStepParams): Promise<FailStepResult>;
+	parkStep(params: ParkStepParams): Promise<ParkStepResult>;
 }
 
 /** How many attempts of one step may be lost with their worker before the step fails (decision F18). */
@@ -100,6 +114,7 @@ export interface WorkerOptions {
 
 type StepOutcome =
 	| ({ type: "complete" } & Pick<CompleteStepParams, "status" | "output" | "next" | "skippedNodeIds">)
+	| ({ type: "wait" } & Pick<ParkStepParams, "output" | "delayMs" | "resumeAt">)
 	| { type: "fail"; error: string; errorCode: string; errorCategory: ErrorCategory; retryDelayMs: number | undefined };
 
 /** A job the worker holds: claimed, and not yet recorded or let go. */
@@ -148,7 +163,14 @@ const noop = () => {};
  *   — execute the node; while it runs, nothing is written but —
  *   renewLease    keep the job, every third of the lease (decision F20)
  *   completeStep  store the result and schedule what follows, or
- *   failStep      store the failure and schedule a retry or fail the run
+ *   failStep      store the failure and schedule a retry or fail the run, or
+ *   parkStep      store the result of a node that asked to wait, until its time
+ *
+ * A step that waited (decision F21) comes back as a job when its time has
+ * come. `beginAttempt` says so, and the step is finished with the output it
+ * had: its node is not executed a second time, no attempt is recorded, and
+ * what follows is scheduled as for any step. A step that cannot continue
+ * then, because its node is gone from the workflow, fails for good.
  *
  * A renewal is also how the worker hears of what happened to the job while
  * its node ran. The lease is lost: the node is told to stop and nothing is
@@ -415,11 +437,31 @@ export class WorkflowWorker {
 		// Storage errors from here on are deliberately not caught by `execute`:
 		// neither a step whose data could not be read nor a result that could
 		// not be written must be turned into a failure of the step.
-		const outcome = await this.execute(job, attempt);
+		const outcome = attempt.resume ? await this.finishWait(lease, attempt.resume.output) : await this.execute(job, attempt);
 
 		if (outcome.type === "complete") {
 			const { type: _type, ...result } = outcome;
 			await this.store.completeStep({ ...lease, attemptNo, ...result });
+			return;
+		}
+
+		if (outcome.type === "wait") {
+			const { type: _type, ...wait } = outcome;
+			const parked = await this.store.parkStep({ ...lease, attemptNo, ...wait, runLifetimeMs: this.runLifetimeMs });
+
+			// The database's answer, as for a retry: it begins no wait that would end after the run.
+			if (parked.status === "expired") {
+				this.log({
+					level: "error",
+					message: "Step failed",
+					workerId: this.workerId,
+					stepExecutionId: lease.stepExecutionId,
+					attempt: attemptNo,
+					errorCode: "RUN_LIFETIME_EXCEEDED",
+					errorCategory: "expired",
+					error: "The step asked to wait until after the end of the run's lifetime",
+				});
+			}
 			return;
 		}
 
@@ -509,6 +551,43 @@ export class WorkflowWorker {
 			const failure = toFailure(error);
 			const retry = shouldRetry(policy, failure.errorCategory, attemptsUsed);
 			return { ...failure, retryDelayMs: retry ? retryDelayMs(policy, attemptsUsed, this.random) : undefined };
+		}
+	}
+
+	/**
+	 * Finishes a step that waited and whose time has come (decision F21): what
+	 * follows it is planned from the output its node produced when it asked to
+	 * wait. The node is not executed, so there is nothing to keep a lease for
+	 * and nothing a retry could do better: a step that cannot continue fails
+	 * for good, on the attempt that asked to wait. The life of the run and the
+	 * attempts that were lost before the wait are not held against it.
+	 *
+	 * Throws, like `execute`, when the step's data cannot be read.
+	 */
+	private async finishWait(lease: Lease, output: unknown): Promise<StepOutcome> {
+		const step = await this.store.loadStepContext(lease.stepExecutionId);
+
+		try {
+			const definition = parseDefinition(step.definition);
+			const node = definition.nodes.find((candidate) => candidate.id === step.nodeId);
+			if (!node) {
+				throw new TinyFlowError("WORKFLOW_INVALID", `Node ${step.nodeId} is not part of the workflow`, { category: "configuration" });
+			}
+			const kind = this.registry.get(node.kind);
+			if (!kind) {
+				throw new NodeConfigError(`Unknown node kind "${node.kind}"`);
+			}
+
+			// Nothing records a port the node chose: a node that waits has one output port, or none (the executor refuses any other).
+			const plan = this.planner.planNext(definition, node.id, kind.ports.outputs[0] ?? null);
+			return {
+				type: "complete",
+				output,
+				next: plan.next.map((next) => ({ nodeId: next, input: output })),
+				skippedNodeIds: plan.skipped,
+			};
+		} catch (error) {
+			return toFailure(error);
 		}
 	}
 
@@ -697,7 +776,10 @@ export class WorkflowWorker {
 				return { type: "complete", status: "skipped", output: null, next: [], skippedNodeIds: plan.skipped };
 			}
 			case "wait":
-				throw new TinyFlowError("WAIT_UNSUPPORTED", "The node asked to wait, which is not supported yet", { category: "configuration" });
+				// What follows is planned when the wait is over (`finishWait`): the workflow is read again then.
+				return "delayMs" in result
+					? { type: "wait", output: result.output, delayMs: result.delayMs }
+					: { type: "wait", output: result.output, resumeAt: result.resumeAt };
 		}
 	}
 

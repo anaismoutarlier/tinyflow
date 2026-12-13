@@ -436,6 +436,7 @@ describe("response schemas", () => {
 		createdAt: at,
 		startedAt: at,
 		finishedAt: at,
+		resumeAt: null,
 		attempts: [attempt, { attemptNo: 2, status: "succeeded", startedAt: at, finishedAt: at, errorCode: null, error: null, errorCategory: null, retryAt: null }],
 	};
 	const skipped = { ...step, nodeName: null, status: "skipped", startedAt: null, attempts: [] };
@@ -462,6 +463,18 @@ describe("response schemas", () => {
 		expect(issuePaths(StepSummarySchema, { ...step, attempts: [{ ...attempt, retryAt: "soon" }] })).toEqual(["attempts.0.retryAt"]);
 		expect(issuePaths(StepSummarySchema, { ...step, attempts: [withoutCategory] })).toEqual(["attempts.0.errorCategory"]);
 		expect(issuePaths(StepSummarySchema, { ...step, attempts: [withoutRetryAt] })).toEqual(["attempts.0.retryAt"]);
+	});
+
+	it("StepSummarySchema has the status of a step that waits and the time it continues (decision F21)", () => {
+		const succeeded = { attemptNo: 1, status: "succeeded", startedAt: at, finishedAt: at, errorCode: null, error: null, errorCategory: null, retryAt: null };
+		const waiting = { ...step, status: "waiting", finishedAt: null, resumeAt: at, attempts: [succeeded] };
+		const { resumeAt: _resumeAt, ...withoutResumeAt } = step;
+
+		expect(StepSummarySchema.strict().safeParse(waiting).success).toBe(true);
+		// The time stays with a step that has continued.
+		expect(StepSummarySchema.strict().safeParse({ ...step, resumeAt: at, attempts: [succeeded] }).success).toBe(true);
+		expect(issuePaths(StepSummarySchema, { ...step, resumeAt: "tomorrow" })).toEqual(["resumeAt"]);
+		expect(issuePaths(StepSummarySchema, withoutResumeAt)).toEqual(["resumeAt"]);
 	});
 
 	it("NodeTypeSchema has the retry policy of the kind (decision F42)", () => {

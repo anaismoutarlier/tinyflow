@@ -320,6 +320,8 @@ export const StepSummarySchema = z.object({
 	startedAt: TimestampSchema.nullable(),
 	// When the step succeeded, was skipped, or failed for good; null until then.
 	finishedAt: TimestampSchema.nullable(),
+	// When the step continues, or was to continue, after its wait, on the database's clock. Null for a step that never waited.
+	resumeAt: TimestampSchema.nullable(),
 	// In the order they were made. Empty for a step that never ran.
 	attempts: z.array(StepAttemptSummarySchema),
 });

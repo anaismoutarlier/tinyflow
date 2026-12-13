@@ -1,0 +1,24 @@
+-- 010_waiting_steps.sql
+-- Waiting steps: a step whose node asked to wait records the time it
+-- continues.
+--
+-- Until here a step that had run was finished: it had succeeded, or failed,
+-- or was to be tried again. A Delay node does neither. It runs once, hands
+-- over what it produced, and asks that the run go on later. The step is then
+-- 'waiting': its attempt is closed as succeeded, its output is stored, and its
+-- job is not due before resume_at. The worker that takes the job when it is
+-- due finishes the step without calling the node a second time.
+--
+-- The time is set by the database: for a duration the worker hands over a
+-- delay, and the statement that parks the step adds it to its own NOW(). That
+-- one time is written here and on the job (jobs.available_at).
+--
+-- The column is empty for a step that never waited, and it is kept once the
+-- step has continued: it is when the step continued, or was to.
+--
+-- The status of a step is a VARCHAR without a list of allowed values (001),
+-- so 'waiting' needs no change here. The privileges of the two roles are on
+-- the table (migration 005), and so are the policies of row-level security
+-- (migration 008): both reach the new column as it is.
+
+ALTER TABLE step_executions ADD COLUMN IF NOT EXISTS resume_at TIMESTAMPTZ;

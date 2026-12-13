@@ -76,7 +76,7 @@ describe.skipIf(!url)("DatabaseClient job queue", () => {
 	const one = async <T>(sql: string, params: unknown[] = []): Promise<T> => (await t.pool.query(sql, params)).rows[0] as T;
 	const run = (runId: string) => one<{ status: string; started_at: Date | null; finished_at: Date | null }>("SELECT * FROM runs WHERE id = $1", [runId]);
 	const step = (runId: string, nodeId: string) =>
-		one<{ id: string; status: string; input_json: unknown; output_json: unknown } | undefined>("SELECT * FROM step_executions WHERE run_id = $1 AND node_id = $2", [runId, nodeId]);
+		one<{ id: string; status: string; input_json: unknown; output_json: unknown; resume_at: Date | null; updated_at: Date } | undefined>("SELECT * FROM step_executions WHERE run_id = $1 AND node_id = $2", [runId, nodeId]);
 	const attempts = async (stepExecutionId: string) =>
 		(await t.pool.query("SELECT attempt_no, status, error, error_code, error_category, finished_at, retry_at FROM step_attempts WHERE step_execution_id = $1 ORDER BY attempt_no", [stepExecutionId])).rows;
 	const jobCount = async () => (await one<{ n: number }>("SELECT count(*)::int AS n FROM jobs")).n;
@@ -176,7 +176,7 @@ describe.skipIf(!url)("DatabaseClient job queue", () => {
 			const { runId, stepExecutionId } = await startRun();
 			const job = (await t.worker.db.claimJob("w1", 30)) as Job;
 
-			expect(await t.worker.db.beginAttempt(leaseOf(job, "w1"))).toEqual({ attemptNo: 1, abandonedAttempts: 0, runExpired: false });
+			expect(await t.worker.db.beginAttempt(leaseOf(job, "w1"))).toEqual({ attemptNo: 1, abandonedAttempts: 0, runExpired: false, resume: null });
 			expect(await attempts(stepExecutionId)).toMatchObject([{ attempt_no: 1, status: "running", finished_at: null, error_category: null, retry_at: null }]);
 			expect((await step(runId, NODE.trigger))?.status).toBe("running");
 			const current = await run(runId);
@@ -844,6 +844,413 @@ describe.skipIf(!url)("DatabaseClient job queue", () => {
 			expect(attempt.error_code).toBe("RUN_LIFETIME_EXCEEDED");
 			expect(attempt.error).toHaveLength(1000);
 			expect(attempt.error).toContain("HTTP_503");
+		});
+	});
+
+	describe("a step that waits (decision F21)", () => {
+		const OUTPUT = { from: "delay" };
+
+		/** Records that the step in flight asked to wait: for a delay, or until a time. */
+		const park = (held: { lease: Lease; attemptNo: number }, wait: { delayMs?: number; resumeAt?: Date }, runLifetimeMs?: number) =>
+			t.worker.db.parkStep({ ...held.lease, attemptNo: held.attemptNo, output: OUTPUT, ...wait, runLifetimeMs });
+
+		const jobOf = (stepExecutionId: string) =>
+			one<{ claimed_by: string | null; lease_expires_at: Date | null; available_at: Date } | undefined>("SELECT claimed_by, lease_expires_at, available_at FROM jobs WHERE step_execution_id = $1", [stepExecutionId]);
+
+		/** How long the step waits, in seconds, counted from the transaction that parked it: both on the database's clock. */
+		const waitOf = async (stepExecutionId: string) =>
+			(await one<{ seconds: number }>("SELECT EXTRACT(EPOCH FROM (resume_at - updated_at))::float8 AS seconds FROM step_executions WHERE id = $1", [stepExecutionId])).seconds;
+
+		const age = (runId: string, interval: string) => t.pool.query("UPDATE runs SET created_at = NOW() - $2::interval WHERE id = $1", [runId, interval]);
+
+		describe("parkStep", () => {
+			it("closes the attempt as succeeded, stores the output, and moves the job to the end of the delay", async () => {
+				const { runId, stepExecutionId } = await startRun();
+				const held = await begin();
+
+				const result = await park(held, { delayMs: 90_000 });
+
+				expect(result).toEqual({ status: "waiting", resumeAt: expect.any(Date) });
+				const parked = await step(runId, NODE.trigger);
+				expect(parked).toMatchObject({ status: "waiting", output_json: OUTPUT, resume_at: (result as { resumeAt: Date }).resumeAt });
+				expect(await attempts(stepExecutionId)).toMatchObject([{ attempt_no: 1, status: "succeeded", error: null, error_code: null, error_category: null, finished_at: expect.any(Date), retry_at: null }]);
+				// Released, and not due before the time the step was given.
+				expect(await jobOf(stepExecutionId)).toEqual({ claimed_by: null, lease_expires_at: null, available_at: parked?.resume_at });
+				expect(await jobCount()).toBe(1);
+			});
+
+			it("counts the delay on the database's clock, from the moment the step is parked", async () => {
+				const { stepExecutionId } = await startRun();
+
+				await park(await begin(), { delayMs: 90_000 });
+
+				expect(await waitOf(stepExecutionId)).toBe(90);
+			});
+
+			it("lets nobody claim the job before the time, and anybody after it", async () => {
+				await startRun();
+				await park(await begin(), { delayMs: 60_000 });
+
+				expect(await t.worker.db.claimJob("w2", 30)).toBeNull();
+
+				await makeDue();
+				expect(await t.worker.db.claimJob("w2", 30)).toMatchObject({ claimed_by: "w2", lease_token: 2 });
+			});
+
+			it("waits until a time", async () => {
+				const { runId, stepExecutionId } = await startRun();
+				const until = new Date(Date.now() + 3_600_000);
+
+				const result = await park(await begin(), { resumeAt: until });
+
+				expect(result).toEqual({ status: "waiting", resumeAt: until });
+				expect((await step(runId, NODE.trigger))?.resume_at).toEqual(until);
+				expect((await jobOf(stepExecutionId))?.available_at).toEqual(until);
+				expect((await run(runId)).status).toBe("waiting");
+			});
+
+			it.each([
+				["a time in the past", { resumeAt: new Date("2001-01-01T00:00:00Z") }],
+				["a delay of no time", { delayMs: 0 }],
+			])("continues at once after %s: the step waits until now, and its job is due", async (_label, wait) => {
+				const { runId, stepExecutionId } = await startRun();
+
+				const result = await park(await begin(), wait);
+
+				expect(result).toMatchObject({ status: "waiting" });
+				expect((await step(runId, NODE.trigger))?.status).toBe("waiting");
+				// Now, and not the time in the past: the job does not go ahead of the ones that were due before it.
+				expect(await waitOf(stepExecutionId)).toBe(0);
+				// A run with a job that is due is not waiting.
+				expect((await run(runId)).status).toBe("running");
+				expect(await t.worker.db.claimJob("w2", 30)).toMatchObject({ step_execution_id: stepExecutionId });
+			});
+
+			it("stores an output of any JSON type", async () => {
+				for (const output of [[1, "two", null], "plain", 0, false, null]) {
+					const { runId } = await startRun();
+					const { lease, attemptNo } = await begin();
+
+					await t.worker.db.parkStep({ ...lease, attemptNo, output, delayMs: 1000 });
+
+					expect((await step(runId, NODE.trigger))?.output_json).toEqual(output);
+					await t.pool.query("TRUNCATE runs CASCADE");
+				}
+			});
+
+			it("is refused for a worker that no longer holds the job, and writes nothing", async () => {
+				const { runId, stepExecutionId } = await startRun();
+				const stale = await begin("w1");
+				await expireLease(t.pool, stale.lease.jobId);
+				await begin("w2");
+
+				await expect(park(stale, { delayMs: 60_000 })).rejects.toThrow(FencingError);
+
+				expect(await step(runId, NODE.trigger)).toMatchObject({ status: "running", output_json: null, resume_at: null });
+				expect((await jobOf(stepExecutionId))?.claimed_by).toBe("w2");
+			});
+
+			it.each([
+				["neither a delay nor a time", {}],
+				["both a delay and a time", { delayMs: 1000, resumeAt: new Date() }],
+				["a delay below zero", { delayMs: -1 }],
+				["a delay that is not a number", { delayMs: NaN }],
+				["a time that is no time", { resumeAt: new Date("never") }],
+			])("refuses %s before it asks the database anything", async (_label, wait) => {
+				const { runId } = await startRun();
+				const held = await begin();
+
+				await expect(park(held, wait)).rejects.toThrow(RangeError);
+
+				expect((await step(runId, NODE.trigger))?.status).toBe("running");
+			});
+
+			it("fails when the attempt was never started", async () => {
+				const { runId } = await startRun();
+				const { lease } = await begin();
+
+				await expect(t.worker.db.parkStep({ ...lease, attemptNo: 7, output: OUTPUT, delayMs: 1000 })).rejects.toThrow(/never started/);
+
+				// Rolled back as a whole.
+				expect((await step(runId, NODE.trigger))?.status).toBe("running");
+			});
+		});
+
+		describe("waking up", () => {
+			it("tells the worker that takes the job that the step waited, with its output, and records no attempt", async () => {
+				const { runId, stepExecutionId } = await startRun();
+				await park(await begin("w1"), { delayMs: 60_000 });
+				const [before] = await attempts(stepExecutionId);
+				await makeDue();
+
+				const woken = await begin("w2", { runLifetimeMs: THIRTY_DAYS_MS });
+
+				expect(woken).toMatchObject({ attemptNo: 1, abandonedAttempts: 0, runExpired: false, resume: { output: OUTPUT } });
+				// Waking up is not an attempt: the one that asked to wait is the only one, and it is untouched.
+				expect(await attempts(stepExecutionId)).toEqual([before]);
+				expect((await step(runId, NODE.trigger))?.status).toBe("waiting");
+			});
+
+			it("tells a worker that begins an attempt that there is nothing to resume", async () => {
+				await startRun();
+
+				expect((await begin()).resume).toBeNull();
+			});
+
+			it("makes the run running again, and keeps the time it first started", async () => {
+				const { runId } = await startRun();
+				await park(await begin("w1"), { delayMs: 60_000 });
+				const { status, started_at: startedAt } = await run(runId);
+				await makeDue();
+
+				await begin("w2");
+
+				expect(status).toBe("waiting");
+				expect(await run(runId)).toEqual(expect.objectContaining({ status: "running", started_at: startedAt }));
+			});
+
+			it("finishes the step without touching its attempt, and creates the steps that follow", async () => {
+				const { runId, stepExecutionId } = await startRun();
+				await park(await begin("w1"), { delayMs: 60_000 });
+				const [before] = await attempts(stepExecutionId);
+				const parked = await step(runId, NODE.trigger);
+				await makeDue();
+				const woken = await begin("w2");
+
+				await t.worker.db.completeStep({ ...woken.lease, attemptNo: woken.attemptNo, output: woken.resume?.output, next: [{ nodeId: NODE.a, input: woken.resume?.output }], skippedNodeIds: [NODE.b] });
+
+				// The time stays: it is when the step continued, or was to.
+				expect(await step(runId, NODE.trigger)).toMatchObject({ status: "succeeded", output_json: OUTPUT, resume_at: parked?.resume_at });
+				expect(await attempts(stepExecutionId)).toEqual([before]);
+				expect(await step(runId, NODE.a)).toMatchObject({ status: "pending", input_json: OUTPUT });
+				expect((await step(runId, NODE.b))?.status).toBe("skipped");
+				expect(await jobCount()).toBe(1);
+				expect((await run(runId)).status).toBe("running");
+			});
+
+			it("ends the run when the step that waited was the last thing it had to do", async () => {
+				const { runId } = await startRun();
+				await park(await begin("w1"), { delayMs: 60_000 });
+				await makeDue();
+				const woken = await begin("w2");
+
+				await t.worker.db.completeStep({ ...woken.lease, attemptNo: woken.attemptNo, output: woken.resume?.output, next: [], skippedNodeIds: [] });
+
+				expect(await run(runId)).toMatchObject({ status: "succeeded", finished_at: expect.any(Date) });
+				expect(await jobCount()).toBe(0);
+			});
+
+			it("is handed to the next worker when the one that took it is lost: nothing counts as abandoned", async () => {
+				const { stepExecutionId } = await startRun();
+				await park(await begin("w1"), { delayMs: 60_000 });
+				await makeDue();
+				const lost = await begin("w2");
+				await expireLease(t.pool, lost.lease.jobId);
+
+				const woken = await begin("w3");
+
+				expect(woken).toMatchObject({ attemptNo: 1, abandonedAttempts: 0, resume: { output: OUTPUT } });
+				expect(await attempts(stepExecutionId)).toMatchObject([{ attempt_no: 1, status: "succeeded", error_code: null }]);
+				// The worker that was lost is refused, as for any step.
+				await expect(t.worker.db.completeStep({ ...lost.lease, attemptNo: 1, output: OUTPUT, next: [], skippedNodeIds: [] })).rejects.toThrow(FencingError);
+			});
+
+			it("does not ask whether the run has outlived its life: waking up is not an attempt", async () => {
+				const { runId } = await startRun();
+				await park(await begin("w1"), { delayMs: 60_000 }, THIRTY_DAYS_MS);
+				await makeDue();
+				await age(runId, "31 days");
+
+				expect(await begin("w2", { runLifetimeMs: THIRTY_DAYS_MS })).toMatchObject({ runExpired: false, resume: { output: OUTPUT } });
+			});
+
+			it("fails on the attempt that asked to wait, when the step cannot continue", async () => {
+				const { runId, stepExecutionId } = await startRun();
+				await park(await begin("w1"), { delayMs: 60_000 });
+				await makeDue();
+				const woken = await begin("w2");
+
+				await t.worker.db.failStep({ ...woken.lease, attemptNo: woken.attemptNo, error: "Node is not part of the workflow", errorCode: "WORKFLOW_INVALID", errorCategory: "configuration" });
+
+				expect(await attempts(stepExecutionId)).toMatchObject([{ attempt_no: 1, status: "failed_terminal", error_code: "WORKFLOW_INVALID", error_category: "configuration" }]);
+				expect((await step(runId, NODE.trigger))?.status).toBe("failed_terminal");
+				expect((await run(runId)).status).toBe("failed");
+				expect(await jobCount()).toBe(0);
+			});
+
+			it("does not show the output of a step that waits to the other steps of the run", async () => {
+				const { stepExecutionId } = await startRun();
+				await park(await begin(), { delayMs: 60_000 });
+
+				expect((await t.worker.db.loadStepContext(stepExecutionId)).outputs).toEqual([]);
+			});
+		});
+
+		describe("next to other steps", () => {
+			it("keeps the run running while another branch runs, and waiting once only the delay is left", async () => {
+				const { runId } = await startRun();
+				await completeTrigger([NODE.a, NODE.b]);
+				const delayed = await begin("w1");
+				const other = await begin("w2");
+
+				await park(delayed, { delayMs: 60_000 });
+				expect((await run(runId)).status).toBe("running");
+
+				// The last step that runs does not end the run: one step still waits.
+				await t.worker.db.completeStep({ ...other.lease, attemptNo: other.attemptNo, output: 1, next: [], skippedNodeIds: [] });
+				expect(await run(runId)).toMatchObject({ status: "waiting", finished_at: null });
+			});
+
+			it("keeps the run running while another step is due and not taken yet", async () => {
+				const { runId } = await startRun();
+				await completeTrigger([NODE.a, NODE.b]);
+
+				await park(await begin("w1"), { delayMs: 60_000 });
+
+				expect((await run(runId)).status).toBe("running");
+			});
+
+			it("is closed with the run when another step fails for good", async () => {
+				const { runId } = await startRun();
+				await completeTrigger([NODE.a, NODE.b]);
+				const delayed = await begin("w1");
+				const other = await begin("w2");
+				await park(delayed, { delayMs: 60_000 });
+
+				await failForGood(other);
+
+				expect((await run(runId)).status).toBe("failed");
+				const closed = await one<{ status: string; output_json: unknown; resume_at: Date | null }>("SELECT * FROM step_executions WHERE id = $1", [delayed.lease.stepExecutionId]);
+				expect(closed).toMatchObject({ status: "failed_terminal", output_json: OUTPUT, resume_at: expect.any(Date) });
+				// What the step did is on record as it was: it asked to wait, and that went well.
+				expect(await attempts(delayed.lease.stepExecutionId)).toMatchObject([{ attempt_no: 1, status: "succeeded", error_code: null }]);
+				expect(await jobCount()).toBe(0);
+			});
+		});
+
+		describe("and the life of the run (decision F19)", () => {
+			it("fails with RUN_LIFETIME_EXCEEDED when the delay would end after the life of the run", async () => {
+				const { runId, stepExecutionId } = await startRun();
+				const held = await begin("w1", { runLifetimeMs: THIRTY_DAYS_MS });
+				await age(runId, "29 days 23 hours");
+
+				const result = await park(held, { delayMs: 2 * 60 * 60 * 1000 }, THIRTY_DAYS_MS);
+
+				expect(result).toEqual({ status: "expired" });
+				const [attempt] = await attempts(stepExecutionId);
+				expect(attempt).toMatchObject({ attempt_no: 1, status: "failed_terminal", error_code: "RUN_LIFETIME_EXCEEDED", error_category: "expired", retry_at: null });
+				expect(attempt.error).toContain("lifetime");
+				// The step did not wait, and what it produced is not kept: it failed.
+				expect(await step(runId, NODE.trigger)).toMatchObject({ status: "failed_terminal", output_json: null, resume_at: null });
+				expect(await run(runId)).toMatchObject({ status: "failed", finished_at: expect.any(Date) });
+				expect(await jobCount()).toBe(0);
+			});
+
+			it("fails with RUN_LIFETIME_EXCEEDED when the time is after the life of the run", async () => {
+				const { runId } = await startRun();
+
+				const result = await park(await begin(), { resumeAt: new Date(Date.now() + 31 * DAY_MS) }, THIRTY_DAYS_MS);
+
+				expect(result).toEqual({ status: "expired" });
+				expect((await run(runId)).status).toBe("failed");
+			});
+
+			it("settles the other steps of the run it fails", async () => {
+				const { runId } = await startRun();
+				await completeTrigger([NODE.a, NODE.b]);
+				const held = await begin("w1");
+
+				await park(held, { delayMs: 31 * DAY_MS }, THIRTY_DAYS_MS);
+
+				const statuses = (await t.pool.query("SELECT status FROM step_executions WHERE run_id = $1 AND node_id IN ($2, $3) ORDER BY status", [runId, NODE.a, NODE.b])).rows.map((row) => row.status);
+				expect(statuses).toEqual(["failed_terminal", "skipped"]);
+				expect(await jobCount()).toBe(0);
+			});
+
+			it("waits when the delay ends within the life of the run", async () => {
+				const { runId } = await startRun();
+				const held = await begin();
+				await age(runId, "29 days 23 hours");
+
+				expect(await park(held, { delayMs: 30 * 60 * 1000 }, THIRTY_DAYS_MS)).toMatchObject({ status: "waiting" });
+				expect((await run(runId)).status).toBe("waiting");
+			});
+
+			it("continues at once after a time in the past, however old the time is", async () => {
+				const { runId } = await startRun();
+				const held = await begin();
+				await age(runId, "29 days 23 hours");
+
+				expect(await park(held, { resumeAt: new Date("2001-01-01T00:00:00Z") }, THIRTY_DAYS_MS)).toMatchObject({ status: "waiting" });
+				expect((await run(runId)).status).toBe("running");
+			});
+
+			it("knows no end of a run when it is told no lifetime", async () => {
+				const { runId } = await startRun();
+
+				expect(await park(await begin(), { delayMs: 400 * DAY_MS })).toMatchObject({ status: "waiting" });
+				expect((await run(runId)).status).toBe("waiting");
+			});
+
+			it("refuses a lifetime that is no time span", async () => {
+				await startRun();
+				const held = await begin();
+
+				await expect(park(held, { delayMs: 1000 }, -1)).rejects.toThrow(RangeError);
+			});
+		});
+
+		describe("in a run that is over, or is being canceled", () => {
+			it("does not wait in a run with a cancel requested: the output is kept, the step is closed, and the run is canceled", async () => {
+				const { runId, stepExecutionId } = await startRun();
+				const held = await begin();
+				await t.pool.query("UPDATE runs SET cancellation_requested_at = NOW() WHERE id = $1", [runId]);
+
+				const result = await park(held, { delayMs: 60_000 });
+
+				expect(result).toEqual({ status: "closed" });
+				expect(await step(runId, NODE.trigger)).toMatchObject({ status: "failed_terminal", output_json: OUTPUT });
+				expect(await attempts(stepExecutionId)).toMatchObject([{ attempt_no: 1, status: "succeeded", error_code: null }]);
+				expect(await run(runId)).toMatchObject({ status: "canceled", finished_at: expect.any(Date) });
+				expect(await jobCount()).toBe(0);
+			});
+
+			it("does not wait in a run that failed while the step ran", async () => {
+				const { runId, stepExecutionId } = await startRun();
+				const held = await begin();
+				await t.pool.query("UPDATE runs SET status = 'failed', finished_at = NOW() WHERE id = $1", [runId]);
+
+				const result = await park(held, { delayMs: 60_000 });
+
+				expect(result).toEqual({ status: "closed" });
+				expect((await step(runId, NODE.trigger))?.status).toBe("failed_terminal");
+				expect(await attempts(stepExecutionId)).toMatchObject([{ attempt_no: 1, status: "succeeded" }]);
+				expect((await run(runId)).status).toBe("failed");
+				expect(await jobCount()).toBe(0);
+			});
+
+			it("does not look at the life of a run that is being canceled", async () => {
+				const { runId, stepExecutionId } = await startRun();
+				const held = await begin();
+				await t.pool.query("UPDATE runs SET cancellation_requested_at = NOW() WHERE id = $1", [runId]);
+
+				expect(await park(held, { delayMs: 31 * DAY_MS }, THIRTY_DAYS_MS)).toEqual({ status: "closed" });
+
+				expect(await attempts(stepExecutionId)).toMatchObject([{ status: "succeeded", error_code: null }]);
+				expect((await run(runId)).status).toBe("canceled");
+			});
+
+			it("does not wake a step of a run that failed in the meantime: its job is removed", async () => {
+				const { runId } = await startRun();
+				await park(await begin("w1"), { delayMs: 0 });
+				const job = await t.worker.db.claimJob("w2", 30);
+				await t.pool.query("UPDATE runs SET status = 'failed', finished_at = NOW() WHERE id = $1", [runId]);
+
+				expect(await t.worker.db.beginAttempt(leaseOf(job as Job, "w2"))).toBeNull();
+
+				expect((await step(runId, NODE.trigger))?.status).toBe("failed_terminal");
+				expect(await jobCount()).toBe(0);
+			});
 		});
 	});
 

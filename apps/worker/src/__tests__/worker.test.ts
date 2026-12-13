@@ -9,6 +9,8 @@ import {
 	type FailStepResult,
 	type Job,
 	type Lease,
+	type ParkStepParams,
+	type ParkStepResult,
 	type RenewedLease,
 	type StepContext,
 } from "@tinyflow/database";
@@ -41,7 +43,7 @@ const orderFlow = workflow(
 /** A store that hands out one job and records what the worker does with it. */
 class FakeStore implements WorkerStore {
 	queue: Job[] = [];
-	attempt: BegunAttempt | null = { attemptNo: 1, abandonedAttempts: 0, runExpired: false };
+	attempt: BegunAttempt | null = { attemptNo: 1, abandonedAttempts: 0, runExpired: false, resume: null };
 	/** What `failStep` answers when it is asked for a retry. Null: the database did not schedule it. */
 	retryAt: Date | null = new Date("2026-12-10T12:00:00.000Z");
 	/** An error to throw from the method of that name. */
@@ -53,6 +55,10 @@ class FakeStore implements WorkerStore {
 	loaded = 0;
 	completed: CompleteStepParams[] = [];
 	failed: FailStepParams[] = [];
+	/** The steps that were parked for a wait. */
+	parked: ParkStepParams[] = [];
+	/** What `parkStep` answers. */
+	parking: ParkStepResult = { status: "waiting", resumeAt: new Date("2026-12-10T12:05:00.000Z") };
 
 	/** What `renewLease` answers. Null: the worker no longer holds the job. */
 	renewal: RenewedLease | null = { cancelRequested: false };
@@ -92,6 +98,12 @@ class FakeStore implements WorkerStore {
 		return { retryAt: params.retryDelayMs === undefined ? null : this.retryAt };
 	}
 
+	async parkStep(params: ParkStepParams): Promise<ParkStepResult> {
+		if (this.errors.parkStep) throw this.errors.parkStep;
+		this.parked.push(params);
+		return this.parking;
+	}
+
 	async renewLease(lease: Lease, leaseSeconds: number): Promise<RenewedLease | null> {
 		this.renewals++;
 		if (this.errors.renewLease) throw this.errors.renewLease;
@@ -129,6 +141,8 @@ interface SetupOptions {
 	abandonedAttempts?: number;
 	/** The run has outlived its life. */
 	runExpired?: boolean;
+	/** The step waited, and its time has come: the output it had when it asked to wait. */
+	resume?: { output: unknown };
 	extraNodes?: NodeDefinition[];
 	worker?: Partial<WorkerOptions>;
 }
@@ -144,7 +158,7 @@ function setup(options: SetupOptions) {
 		outputs: (options.outputs ?? []).map(([n, output]) => ({ nodeId: id(n), output })),
 	});
 	store.queue.push(job());
-	store.attempt = { attemptNo: options.attemptNo ?? 1, abandonedAttempts: options.abandonedAttempts ?? 0, runExpired: options.runExpired ?? false };
+	store.attempt = { attemptNo: options.attemptNo ?? 1, abandonedAttempts: options.abandonedAttempts ?? 0, runExpired: options.runExpired ?? false, resume: options.resume ?? null };
 
 	const registry = registerBuiltinNodes(new NodeRegistry());
 	for (const node of options.extraNodes ?? []) registry.register(node);
@@ -970,13 +984,247 @@ describe("WorkflowWorker — other node results", () => {
 
 		expect(store.completed).toEqual([{ ...LEASE, attemptNo: 1, status: "skipped", output: null, next: [], skippedNodeIds: [id(3)] }]);
 	});
+});
 
-	it("fails a node that asks to wait, which is not supported yet", async () => {
-		const { store, worker } = setupFake(async () => ({ type: "wait", resumeAt: new Date() }));
-		await worker.runOnce();
+describe("WorkflowWorker — a step that waits (decision F21)", () => {
+	const FIVE_MINUTES_MS = 5 * 60 * 1000;
 
-		expect(store.completed).toEqual([]);
-		expect(store.failed[0]).toMatchObject({ errorCode: "WAIT_UNSUPPORTED", errorCategory: "configuration", retryDelayMs: undefined });
+	/** A node that asks to wait five minutes and hands its input on. */
+	const delaying: NodeDefinition["execute"] = async (_config, input) => ({ type: "wait", output: input, delayMs: FIVE_MINUTES_MS });
+
+	// start -> pause -> done
+	const delayFlow = (config: Record<string, unknown>) =>
+		workflow(
+			[
+				{ n: 1, kind: "manualTrigger", name: "start" },
+				{ n: 2, kind: "delay", name: "pause", config },
+				{ n: 3, kind: "end" },
+			],
+			[
+				[1, "default", 2],
+				[2, "default", 3],
+			],
+		);
+
+	describe("when its node asks to wait", () => {
+		it("parks the step with its output and the delay, and records neither a result nor a failure", async () => {
+			const { store, worker } = setupFake(delaying);
+
+			expect(await worker.runOnce()).toBe(true);
+
+			expect(store.parked).toEqual([{ ...LEASE, attemptNo: 1, output: { n: 1 }, delayMs: FIVE_MINUTES_MS, runLifetimeMs: THIRTY_DAYS_MS }]);
+			// A delay and never a time: the time is the database's to compute.
+			expect(store.parked[0]).not.toHaveProperty("resumeAt");
+			expect(store.completed).toEqual([]);
+			expect(store.failed).toEqual([]);
+		});
+
+		it("parks the step until a time when the node names one", async () => {
+			const until = new Date("2026-12-24T18:00:00.000Z");
+			const { store, worker } = setupFake(async () => ({ type: "wait", output: null, resumeAt: until }));
+			await worker.runOnce();
+
+			expect(store.parked).toEqual([{ ...LEASE, attemptNo: 1, output: null, resumeAt: until, runLifetimeMs: THIRTY_DAYS_MS }]);
+			expect(store.parked[0]).not.toHaveProperty("delayMs");
+		});
+
+		it("tells the store the life it was configured to give a run", async () => {
+			const { store, worker } = setupFake(delaying, { worker: { runLifetimeMs: 60_000 } });
+			await worker.runOnce();
+
+			expect(store.parked[0].runLifetimeMs).toBe(60_000);
+		});
+
+		it("parks a step of the Delay node, with the node's input as its output", async () => {
+			const duration = setup({ definition: delayFlow({ duration: { amount: 5, unit: "minutes" } }), node: 2, input: { order: 7 }, outputs: [[1, { order: 7 }]] });
+			await duration.worker.runOnce();
+			expect(duration.store.parked).toEqual([{ ...LEASE, attemptNo: 1, output: { order: 7 }, delayMs: FIVE_MINUTES_MS, runLifetimeMs: THIRTY_DAYS_MS }]);
+
+			const until = setup({ definition: delayFlow({ until: "{{ nodes.start.output.sendAt }}" }), node: 2, input: {}, outputs: [[1, { sendAt: "2026-12-24T19:00:00+01:00" }]] });
+			await until.worker.runOnce();
+			expect(until.store.parked).toEqual([{ ...LEASE, attemptNo: 1, output: {}, resumeAt: new Date("2026-12-24T18:00:00.000Z"), runLifetimeMs: THIRTY_DAYS_MS }]);
+		});
+
+		it("fails a step of the Delay node whose time is no time, for good", async () => {
+			const { store, worker } = setup({ definition: delayFlow({ until: "{{ input.sendAt }}" }), node: 2, input: { sendAt: "tomorrow" }, outputs: [[1, {}]] });
+			await worker.runOnce();
+
+			expect(store.parked).toEqual([]);
+			expect(store.failed[0]).toMatchObject({ errorCode: "NODE_INPUT_INVALID", errorCategory: "validation", retryDelayMs: undefined });
+		});
+
+		it("says nothing in its log about a step that waits", async () => {
+			const { worker, workerLogs } = setupFake(delaying);
+			await worker.runOnce();
+
+			expect(workerLogs).toEqual([]);
+		});
+
+		it("logs the step as failed when the wait would end after the life of the run: the database has recorded it", async () => {
+			const { store, worker, workerLogs } = setupFake(delaying);
+			store.parking = { status: "expired" };
+			await worker.runOnce();
+
+			expect(store.parked).toHaveLength(1);
+			// Nothing more to write: the step and the run failed in the transaction that refused the wait.
+			expect(store.failed).toEqual([]);
+			expect(store.completed).toEqual([]);
+			expect(workerLogs).toEqual([
+				{ level: "error", message: "Step failed", workerId: "w1", stepExecutionId: "step-1", attempt: 1, errorCode: "RUN_LIFETIME_EXCEEDED", errorCategory: "expired", error: expect.stringContaining("lifetime") },
+			]);
+		});
+
+		it("writes and logs nothing more when the run was over or canceled in the meantime", async () => {
+			const { store, worker, workerLogs } = setupFake(delaying);
+			store.parking = { status: "closed" };
+			await worker.runOnce();
+
+			expect(store.parked).toHaveLength(1);
+			expect(store.failed).toEqual([]);
+			expect(store.completed).toEqual([]);
+			expect(workerLogs).toEqual([]);
+		});
+
+		it("drops the work when parking is refused because another worker holds the job", async () => {
+			const { store, worker, workerLogs } = setupFake(delaying);
+			store.errors.parkStep = new FencingError("job is held by w2");
+
+			expect(await worker.runOnce()).toBe(true);
+			expect(store.failed).toEqual([]);
+			expect(workerLogs.some((entry) => entry.level === "warn" && entry.message.includes("no longer holds"))).toBe(true);
+		});
+
+		it("lets any other storage error of parking surface: the wait is not turned into a failure of the step", async () => {
+			const { store, worker } = setupFake(delaying, { defaultRetry: RETRYING });
+			store.errors.parkStep = new Error("connection terminated");
+
+			await expect(worker.runOnce()).rejects.toThrow("connection terminated");
+			expect(store.failed).toEqual([]);
+		});
+
+		it("does not take a run that cannot be read for a lost lease (decision F20)", async () => {
+			const { store, worker, workerLogs } = setupFake(delaying);
+			store.errors.parkStep = new RunNotVisibleError(LEASE);
+
+			await expect(worker.runOnce()).rejects.toMatchObject({ code: "RUN_NOT_VISIBLE" });
+			expect(store.failed).toEqual([]);
+			expect(workerLogs.some((entry) => entry.message.includes("no longer holds"))).toBe(false);
+		});
+	});
+
+	describe("when its time has come", () => {
+		/** A node that must not be executed: the test fails if it is. */
+		const executions: unknown[] = [];
+		const counting: NodeDefinition["execute"] = async (_config, input) => {
+			executions.push(input);
+			return { type: "success", output: "from a second execution", selectedPort: "default" };
+		};
+
+		beforeEach(() => {
+			executions.length = 0;
+		});
+
+		it("finishes the step with the output it had, and schedules what follows, without executing the node", async () => {
+			const { store, worker } = setupFake(counting, { resume: { output: { kept: true } } });
+
+			expect(await worker.runOnce()).toBe(true);
+
+			expect(executions).toEqual([]);
+			expect(store.completed).toEqual([{ ...LEASE, attemptNo: 1, output: { kept: true }, next: [{ nodeId: id(3), input: { kept: true } }], skippedNodeIds: [] }]);
+			expect(store.parked).toEqual([]);
+			expect(store.failed).toEqual([]);
+		});
+
+		it("finishes a step of the Delay node", async () => {
+			const { store, worker, workerLogs } = setup({ definition: delayFlow({ duration: { amount: 5, unit: "minutes" } }), node: 2, input: { order: 7 }, outputs: [[1, { order: 7 }]], resume: { output: { order: 7 } } });
+			await worker.runOnce();
+
+			expect(store.completed).toEqual([{ ...LEASE, attemptNo: 1, output: { order: 7 }, next: [{ nodeId: id(3), input: { order: 7 } }], skippedNodeIds: [] }]);
+			expect(store.parked).toEqual([]);
+			expect(workerLogs).toEqual([]);
+		});
+
+		it("finishes a step that nothing follows", async () => {
+			const definition = workflow(
+				[
+					{ n: 1, kind: "manualTrigger" },
+					{ n: 2, kind: "delay", config: { duration: { amount: 1, unit: "seconds" } } },
+				],
+				[[1, "default", 2]],
+			);
+			const { store, worker } = setup({ definition, node: 2, input: {}, outputs: [[1, {}]], resume: { output: {} } });
+			await worker.runOnce();
+
+			expect(store.completed).toEqual([{ ...LEASE, attemptNo: 1, output: {}, next: [], skippedNodeIds: [] }]);
+		});
+
+		it("keeps the number of the attempt that asked to wait: waking up is not an attempt", async () => {
+			const { store, worker } = setupFake(counting, { attemptNo: 2, abandonedAttempts: 1, resume: { output: 5 } });
+			await worker.runOnce();
+
+			expect(store.completed[0]).toMatchObject({ attemptNo: 2, output: 5 });
+		});
+
+		it("does not hold the attempts that were lost before the wait against the step", async () => {
+			const { store, worker } = setupFake(counting, { attemptNo: 3, abandonedAttempts: 2, resume: { output: 5 }, worker: { maxAbandonedAttempts: 1 } });
+			await worker.runOnce();
+
+			expect(store.failed).toEqual([]);
+			expect(store.completed).toHaveLength(1);
+		});
+
+		it("does not renew the lease: there is no node to wait for", async () => {
+			const { store, worker } = setupFake(counting, { resume: { output: 5 } });
+			await worker.runOnce();
+
+			expect(store.renewals).toBe(0);
+		});
+
+		it("fails the step for good when its node is no longer in the workflow", async () => {
+			const { store, worker, workerLogs } = setupFake(counting, { node: 42, defaultRetry: RETRYING, resume: { output: 5 } });
+			await worker.runOnce();
+
+			expect(store.completed).toEqual([]);
+			// On the attempt that asked to wait, and never retried: nothing was executed that could go better next time.
+			expect(store.failed).toEqual([
+				{ ...LEASE, attemptNo: 1, error: expect.stringContaining(id(42)), errorCode: "WORKFLOW_INVALID", errorCategory: "configuration", retryDelayMs: undefined, runLifetimeMs: THIRTY_DAYS_MS },
+			]);
+			expect(workerLogs).toMatchObject([{ level: "error", message: "Step failed", errorCode: "WORKFLOW_INVALID" }]);
+		});
+
+		it("fails the step for good when the kind of its node is not registered any more", async () => {
+			const { store, worker } = setup({ definition: fakeFlow(), node: 2, input: {}, outputs: [[1, {}]], resume: { output: 5 } });
+			await worker.runOnce();
+
+			expect(store.completed).toEqual([]);
+			expect(store.failed[0]).toMatchObject({ errorCategory: "configuration", retryDelayMs: undefined });
+			expect(store.failed[0].error).toContain("httpRequest");
+		});
+
+		it("fails the step for good when the stored workflow is not a valid definition", async () => {
+			const { store, worker } = setup({ definition: { nodes: "nope" }, node: 2, resume: { output: 5 } });
+			await worker.runOnce();
+
+			expect(store.failed[0]).toMatchObject({ errorCode: "WORKFLOW_INVALID", errorCategory: "configuration", retryDelayMs: undefined });
+		});
+
+		it("does not turn a storage error while the step's data is loaded into a failure of the step (decision F40)", async () => {
+			const { store, worker } = setupFake(counting, { resume: { output: 5 } });
+			store.errors.loadStepContext = new Error("connection terminated");
+
+			await expect(worker.runOnce()).rejects.toThrow("connection terminated");
+			expect(store.failed).toEqual([]);
+			expect(store.completed).toEqual([]);
+		});
+
+		it("drops the work when another worker holds the job by the time the step is finished", async () => {
+			const { store, worker, workerLogs } = setupFake(counting, { resume: { output: 5 } });
+			store.errors.completeStep = new FencingError("job is held by w2");
+
+			expect(await worker.runOnce()).toBe(true);
+			expect(store.failed).toEqual([]);
+			expect(workerLogs.some((entry) => entry.level === "warn" && entry.message.includes("no longer holds"))).toBe(true);
+		});
 	});
 });
 

@@ -5,7 +5,7 @@ title: TinyFlow — Database Tables and Relations
 
 # TinyFlow Database Diagram
 
-Every table of the PostgreSQL database, every foreign key between them, every function, and every policy of row-level security, as the database stands after migrations `001_initial.sql` to `009_retry_policies.sql` (`packages/database/migrations/`).
+Every table of the PostgreSQL database, every foreign key between them, every function, and every policy of row-level security, as the database stands after migrations `001_initial.sql` to `010_waiting_steps.sql` (`packages/database/migrations/`).
 
 > **Keep this file current.** Any change to the database (a new migration, a table, a column, a foreign key, a unique key, a check, an index, a function, a policy) updates this diagram and the tables below it in the same piece of work. The line above names the last migration the file reflects.
 
@@ -100,6 +100,7 @@ erDiagram
         varchar(50) status "default pending"
         jsonb input_json "nullable"
         jsonb output_json "nullable"
+        timestamptz resume_at "nullable; when a step that waits continues"
         timestamptz created_at "nullable"
         timestamptz updated_at "nullable"
     }
@@ -186,6 +187,8 @@ Since migration 006 every table that holds a user's data has an `owner_id`. On `
 Since migration 008 the `owner_id` is what the database itself compares: the API's role reaches the rows of the user its transaction has stated, and no others. Policies are not drawn here; they are under [Row-level security](#row-level-security) at the end of this file.
 
 Migration 009 adds two columns to `step_attempts` and nothing else: no table, no key, no index, no grant, no policy. `error_category` says what kind of failure ended the attempt (`timeout`, `network`, `validation`, …; the list is `ErrorCategorySchema` in `packages/schemas`), and the retry policy of the step's node answers to it. `retry_at` is the time the step is tried again, and is empty for a failure that no retry followed. The database computes that time from its own clock and a delay the worker hands over, in the statement that closes the attempt, and copies it to `jobs.available_at`. Attempts that failed before the migration have the category `unknown`, or `abandoned` where their code is `ATTEMPT_ABANDONED`. Why: [PHASE_4_PLAN.md](PHASE_4_PLAN.md) (decisions F17, F19, and F43).
+
+Migration 010 adds one column to `step_executions` and nothing else: no table, no key, no index, no grant, no policy. `resume_at` is the time a step that waits continues. A step whose node asked to wait (the Delay node) has the status `waiting`, a new value of `step_executions.status` that needs no change to the column: its attempt is closed as succeeded, its output is stored, and its job is not due before that time. The database computes the time from its own clock, in the statement that parks the step, and copies it to `jobs.available_at`; a time in the past is stored as the moment of that statement. The column is empty for a step that never waited, and it keeps its value once the step has continued. Why: [PHASE_4_PLAN.md](PHASE_4_PLAN.md) (decision F21).
 
 ## Foreign keys
 

@@ -55,6 +55,7 @@ interface StepRow {
 	node_id: string;
 	status: string;
 	output_json: unknown;
+	resume_at: Date | null;
 	updated_at: Date;
 }
 
@@ -68,7 +69,7 @@ interface AttemptRow {
 	retry_at: Date | null;
 }
 
-const UNFINISHED = ["pending", "running", "failed_retryable"];
+const UNFINISHED = ["pending", "running", "waiting", "failed_retryable"];
 
 describe.skipIf(!url)("DatabaseClient canceling runs", () => {
 	let t: TestDatabase;
@@ -496,6 +497,115 @@ describe.skipIf(!url)("DatabaseClient canceling runs", () => {
 
 			expect(whileStopping.status).toBe("not_finished");
 			expect(afterwards.status).toBe("started");
+		});
+	});
+
+	describe("a run with a step that waits (decision F21)", () => {
+		/** Records that the step in flight asked to wait. */
+		const park = (held: Held, delayMs = 60_000) => t.worker.db.parkStep({ ...held, output: { kept: true }, delayMs });
+
+		it.each([
+			["still waits", 60_000],
+			["is due", 0],
+		])("closes a step that %s, as it closes one that waits for a retry", async (_label, delayMs) => {
+			const runId = await runAfterTrigger([NODE.yes]);
+			await park(await begin(runId, NODE.yes), delayMs);
+			const [before] = await attemptRows(runId, NODE.yes);
+			const waiting = await stepRow(runId, NODE.yes);
+
+			const run = await cancel(runId);
+
+			expect(waiting.status).toBe("waiting");
+			expect(run).toMatchObject({ status: "canceled", finishedAt: expect.any(Date) });
+			expect(await stepStatuses(runId)).toEqual({ [NODE.trigger]: "succeeded", [NODE.yes]: "failed_terminal" });
+			// What the step did stays on record: it asked to wait, with this output, until this time.
+			expect(before).toMatchObject({ attempt_no: 1, status: "succeeded", error_code: null });
+			expect(await attemptRows(runId, NODE.yes)).toEqual([before]);
+			expect(await stepRow(runId, NODE.yes)).toMatchObject({ output_json: { kept: true }, resume_at: waiting.resume_at });
+			expect(await jobCount(runId)).toBe(0);
+			expect(await t.worker.db.claimJob("late-worker", 30)).toBeNull();
+		});
+
+		it("cancels a run that waits for a delay at once: nobody is working on it (decision F16)", async () => {
+			const runId = await runAfterTrigger([NODE.yes]);
+			await park(await begin(runId, NODE.yes));
+			const waiting = await runRow(runId);
+
+			const run = await cancel(runId);
+
+			expect(waiting).toMatchObject({ status: "waiting", finished_at: null });
+			expect(run).toMatchObject({ status: "canceled", startedAt: waiting.started_at });
+			expect((await t.api.db.listRuns(alice, { limit: 10, status: "waiting" })).runs).toEqual([]);
+		});
+
+		it("is read back as a canceled run without a failed step, and without the output of the step that waited", async () => {
+			const runId = await runAfterTrigger([NODE.done]);
+			await park(await begin(runId, NODE.done));
+
+			await cancel(runId);
+
+			expect(await t.api.db.getRun(alice, runId)).toMatchObject({ status: "canceled", outputs: [], failedStep: null });
+		});
+
+		it("refuses to wake a step whose job was claimed before the cancel: the step is closed", async () => {
+			const runId = await runAfterTrigger([NODE.yes]);
+			await park(await begin(runId, NODE.yes), 0);
+			const lease = await claim(runId, NODE.yes);
+
+			const requested = await cancel(runId);
+			const attempt = await t.worker.db.beginAttempt(lease);
+
+			expect(requested).toMatchObject({ status: "running", finishedAt: null });
+			expect(attempt).toBeNull();
+			expect((await runRow(runId)).status).toBe("canceled");
+			expect(await stepStatuses(runId)).toEqual({ [NODE.trigger]: "succeeded", [NODE.yes]: "failed_terminal" });
+			expect(await attemptRows(runId, NODE.yes)).toEqual([expect.objectContaining({ attempt_no: 1, status: "succeeded" })]);
+			expect(await jobCount(runId)).toBe(0);
+		});
+
+		it("lets a worker that is waking the step finish it: the result is kept, and nothing is started after it", async () => {
+			const runId = await runAfterTrigger([NODE.yes]);
+			await park(await begin(runId, NODE.yes), 0);
+			const woken = await begin(runId, NODE.yes);
+
+			const requested = await cancel(runId);
+			await complete(woken, { output: { kept: true }, next: [NODE.done] });
+
+			expect(requested).toMatchObject({ status: "running", finishedAt: null });
+			expect((await runRow(runId)).status).toBe("canceled");
+			expect(await stepStatuses(runId)).toEqual({ [NODE.trigger]: "succeeded", [NODE.yes]: "succeeded" });
+			expect(await attemptRows(runId, NODE.yes)).toEqual([expect.objectContaining({ attempt_no: 1, status: "succeeded" })]);
+			expect(await jobCount(runId)).toBe(0);
+		});
+
+		it("does not let a step in flight begin a wait after the cancel: its output is kept, and the run is canceled", async () => {
+			const runId = await runAfterTrigger([NODE.yes]);
+			const held = await begin(runId, NODE.yes);
+			const requested = await cancel(runId);
+
+			const result = await park(held);
+
+			expect(requested.status).toBe("running");
+			expect(result).toEqual({ status: "closed" });
+			expect(await runRow(runId)).toMatchObject({ status: "canceled", finished_at: expect.any(Date) });
+			expect(await stepStatuses(runId)).toEqual({ [NODE.trigger]: "succeeded", [NODE.yes]: "failed_terminal" });
+			expect(await attemptRows(runId, NODE.yes)).toEqual([expect.objectContaining({ attempt_no: 1, status: "succeeded", error_code: null })]);
+			expect((await stepRow(runId, NODE.yes)).output_json).toEqual({ kept: true });
+			expect(await jobCount(runId)).toBe(0);
+		});
+
+		it("closes the branch that waits at once, and waits for the branch in flight", async () => {
+			const runId = await runAfterTrigger([NODE.yes, NODE.no]);
+			await park(await begin(runId, NODE.no));
+			const yes = await begin(runId, NODE.yes);
+
+			const requested = await cancel(runId);
+			const whileStopping = await stepStatuses(runId);
+			await complete(yes, { next: [NODE.done] });
+
+			expect(requested.status).toBe("running");
+			expect(whileStopping).toEqual({ [NODE.trigger]: "succeeded", [NODE.yes]: "running", [NODE.no]: "failed_terminal" });
+			expect((await runRow(runId)).status).toBe("canceled");
 		});
 	});
 

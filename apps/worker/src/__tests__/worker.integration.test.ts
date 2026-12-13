@@ -515,6 +515,285 @@ describe.skipIf(!url)("worker against PostgreSQL", { timeout: 30_000 }, () => {
 		});
 	});
 
+	describe("a step that waits (decision F21)", () => {
+		// start -> pause -> done
+		const delayFlow = (config: Record<string, unknown>): WorkflowDefinition =>
+			workflow(
+				[
+					{ n: 1, kind: "manualTrigger", name: "start" },
+					{ n: 2, kind: "delay", name: "pause", config },
+					{ n: 3, kind: "end" },
+				],
+				[
+					[1, "default", 2],
+					[2, "default", 3],
+				],
+			);
+
+		const FIVE_MINUTES = { duration: { amount: 5, unit: "minutes" } };
+
+		const age = (runId: string, interval: string) => t.pool.query("UPDATE runs SET created_at = NOW() - $2::interval WHERE id = $1", [runId, interval]);
+
+		/** Makes every wait end, as the passing of time would. */
+		const makeDue = () => t.pool.query("UPDATE jobs SET available_at = NOW() WHERE available_at > NOW()");
+
+		/** Lets the worker take every job that is due, and returns how many it took. */
+		async function drain(worker: WorkflowWorker): Promise<number> {
+			let taken = 0;
+			while (await worker.runOnce()) taken++;
+			return taken;
+		}
+
+		/** The wait of the run's delay step as the tables have it, on the database's clock. */
+		const waitOf = async (runId: string) =>
+			(
+				await t.pool.query(
+					`
+					SELECT s.status, s.resume_at, s.output_json,
+						EXTRACT(EPOCH FROM (s.resume_at - a.finished_at))::float8 AS seconds_after_the_attempt,
+						j.available_at = s.resume_at AS same_time_on_the_job,
+						j.claimed_by
+					FROM step_executions s
+					JOIN step_attempts a ON a.step_execution_id = s.id
+					LEFT JOIN jobs j ON j.step_execution_id = s.id
+					WHERE s.run_id = $1 AND s.node_id = $2
+					`,
+					[runId, id(2)],
+				)
+			).rows;
+
+		it("leaves a run with a delay waiting: its step waits until a time, and nothing is claimed before it", async () => {
+			const runId = await startRun(delayFlow(FIVE_MINUTES), { order: 7 });
+			const { worker, workerLogs } = makeWorker();
+
+			expect(await drain(worker)).toBe(2); // the trigger step, and the delay
+
+			expect(await runStatus(runId)).toBe("waiting");
+			expect(await statusesOf(runId)).toEqual({ 1: "succeeded", 2: "waiting" });
+			// One attempt, which went well; five minutes after it, on the database's clock, the job is due again.
+			expect(await waitOf(runId)).toEqual([
+				{ status: "waiting", resume_at: expect.any(Date), output_json: { order: 7 }, seconds_after_the_attempt: 300, same_time_on_the_job: true, claimed_by: null },
+			]);
+			expect(await attemptsOf((await stepsOf(runId))[2].id)).toEqual([{ attempt_no: 1, status: "succeeded", error_code: null, error_category: null }]);
+			// Nothing to do before the time, for this worker or another, and nothing is held in memory.
+			expect(await worker.runOnce()).toBe(false);
+			expect(await makeWorker().worker.runOnce()).toBe(false);
+			expect(await jobCount()).toBe(1);
+			expect(workerLogs).toEqual([]);
+		});
+
+		it("is finished by a new worker after the time: the run goes on, with one attempt in the trace of the step", async () => {
+			const runId = await startRun(delayFlow(FIVE_MINUTES), { order: 7 });
+			await drain(makeWorker().worker);
+			const { resume_at: resumeAt } = (await waitOf(runId))[0];
+
+			// The worker that parked the step is gone. Five minutes later another one is started.
+			await makeDue();
+			const later = makeWorker();
+			expect(await runUntilOver(later.worker, runId)).toBe("succeeded");
+
+			const steps = await stepsOf(runId);
+			expect(await statusesOf(runId)).toEqual({ 1: "succeeded", 2: "succeeded", 3: "succeeded" });
+			expect(steps[2]).toMatchObject({ input_json: { order: 7 }, output_json: { order: 7 } });
+			expect(steps[3].input_json).toEqual({ order: 7 });
+			expect(await attemptsOf(steps[2].id)).toEqual([{ attempt_no: 1, status: "succeeded", error_code: null, error_category: null }]);
+			// The time it was to continue stays on record.
+			expect((await t.pool.query("SELECT resume_at FROM step_executions WHERE id = $1", [steps[2].id])).rows[0].resume_at).toEqual(resumeAt);
+			expect(await jobCount()).toBe(0);
+			expect(later.workerLogs).toEqual([]);
+		});
+
+		it("does not execute the node again when the wait is over", async () => {
+			let calls = 0;
+			const pausing = fakeNode(async (_config, input) => {
+				calls++;
+				return { type: "wait", output: { seen: input, call: calls }, delayMs: 60_000 };
+			});
+			const runId = await startRun(fakeFlow, { n: 1 });
+			const { worker } = makeWorker({ nodes: [pausing] });
+			await drain(worker);
+			expect(await runStatus(runId)).toBe("waiting");
+
+			await makeDue();
+			expect(await runUntilOver(worker, runId)).toBe("succeeded");
+
+			expect(calls).toBe(1);
+			// What follows gets the output the node had when it asked to wait.
+			expect((await stepsOf(runId))[3].input_json).toEqual({ seen: { n: 1 }, call: 1 });
+		});
+
+		it("waits for real: a delay of one second ends on the database's clock, and what follows begins after it", async () => {
+			const runId = await startRun(delayFlow({ duration: { amount: 1, unit: "seconds" } }), {});
+			const { worker } = makeWorker();
+
+			expect(await runUntilOver(worker, runId)).toBe("succeeded");
+
+			const times = await t.pool.query(
+				`
+				SELECT EXTRACT(EPOCH FROM (s.resume_at - a.finished_at))::float8 AS seconds_after_the_attempt,
+					s.updated_at >= s.resume_at AS finished_after_the_wait,
+					(SELECT MIN(n.started_at) FROM step_attempts n JOIN step_executions e ON e.id = n.step_execution_id WHERE e.run_id = s.run_id AND e.node_id = $3) >= s.resume_at AS next_began_after_it
+				FROM step_executions s JOIN step_attempts a ON a.step_execution_id = s.id
+				WHERE s.run_id = $1 AND s.node_id = $2
+				`,
+				[runId, id(2), id(3)],
+			);
+			expect(times.rows).toEqual([{ seconds_after_the_attempt: 1, finished_after_the_wait: true, next_began_after_it: true }]);
+		});
+
+		it("waits on one branch while the other one runs to its end; the run waits for the delay, then succeeds", async () => {
+			const statuses: string[] = [];
+			const watching = fakeNode(async (_config, input, context) => {
+				statuses.push(await runStatus(context.runId));
+				return { type: "success", output: input, selectedPort: "default" };
+			});
+			// start -+-> pause -> late
+			//        +-> watch -> early
+			const definition = workflow(
+				[
+					{ n: 1, kind: "manualTrigger" },
+					{ n: 2, kind: "delay", config: FIVE_MINUTES },
+					{ n: 3, kind: "end" },
+					{ n: 4, kind: "httpRequest" },
+					{ n: 5, kind: "end" },
+				],
+				[
+					[1, "default", 2],
+					[2, "default", 3],
+					[1, "default", 4],
+					[4, "default", 5],
+				],
+			);
+			const runId = await startRun(definition, {});
+			const { worker } = makeWorker({ nodes: [watching] });
+
+			expect(await drain(worker)).toBe(4); // the trigger step, the delay, and the two steps of the other branch
+
+			// The other branch ran while the run was running, and its end did not end the run.
+			expect(statuses).toEqual(["running"]);
+			expect(await statusesOf(runId)).toEqual({ 1: "succeeded", 2: "waiting", 4: "succeeded", 5: "succeeded" });
+			expect(await runStatus(runId)).toBe("waiting");
+
+			await makeDue();
+			expect(await runUntilOver(worker, runId)).toBe("succeeded");
+			expect(await statusesOf(runId)).toEqual({ 1: "succeeded", 2: "succeeded", 3: "succeeded", 4: "succeeded", 5: "succeeded" });
+		});
+
+		it("is closed by a cancel during the wait: the run is canceled at once, and nothing follows the step", async () => {
+			const runId = await startRun(delayFlow(FIVE_MINUTES), { order: 7 });
+			const { worker } = makeWorker();
+			await drain(worker);
+			expect(await runStatus(runId)).toBe("waiting");
+
+			const canceled = await t.api.db.cancelRun(await ownerOf(runId), runId);
+
+			expect(canceled).toMatchObject({ status: "accepted", run: { status: "canceled" } });
+			expect(await runStatus(runId)).toBe("canceled");
+			const steps = await stepsOf(runId);
+			// Closed as a step that waits for a retry is; no step for the node after it.
+			expect(await statusesOf(runId)).toEqual({ 1: "succeeded", 2: "failed_terminal" });
+			// The attempt keeps what it recorded: it went well.
+			expect(await attemptsOf(steps[2].id)).toEqual([{ attempt_no: 1, status: "succeeded", error_code: null, error_category: null }]);
+			expect(await jobCount()).toBe(0);
+			await makeDue();
+			expect(await worker.runOnce()).toBe(false);
+		});
+
+		it("fails with RUN_LIFETIME_EXCEEDED when the delay would end after the life of the run", async () => {
+			const runId = await startRun(delayFlow({ duration: { amount: 2, unit: "hours" } }), {});
+			const { worker, workerLogs } = makeWorker();
+			await worker.runOnce(); // the trigger step
+			// One hour is left, and the delay would take two.
+			await age(runId, "29 days 23 hours");
+
+			expect(await runUntilOver(worker, runId)).toBe("failed");
+
+			const steps = await stepsOf(runId);
+			expect(await statusesOf(runId)).toEqual({ 1: "succeeded", 2: "failed_terminal" });
+			expect(await attemptsOf(steps[2].id)).toEqual([{ attempt_no: 1, status: "failed_terminal", error_code: "RUN_LIFETIME_EXCEEDED", error_category: "expired" }]);
+			expect(steps[2].output_json).toBeNull();
+			expect(await jobCount()).toBe(0);
+			expect(workerLogs).toMatchObject([{ level: "error", message: "Step failed", errorCode: "RUN_LIFETIME_EXCEEDED", errorCategory: "expired" }]);
+		});
+
+		it("waits for a delay that ends within the life of the run, however late in it", async () => {
+			const runId = await startRun(delayFlow({ duration: { amount: 30, unit: "minutes" } }), {});
+			const { worker } = makeWorker();
+			await worker.runOnce(); // the trigger step
+			await age(runId, "29 days 23 hours");
+
+			await drain(worker);
+
+			expect(await runStatus(runId)).toBe("waiting");
+			expect(await statusesOf(runId)).toEqual({ 1: "succeeded", 2: "waiting" });
+		});
+
+		it("waits until the time an expression names", async () => {
+			const sendAt = new Date(Date.now() + 60 * 60 * 1000);
+			const runId = await startRun(delayFlow({ until: "{{ trigger.sendAt }}" }), { sendAt: sendAt.toISOString() });
+			const { worker } = makeWorker();
+
+			await drain(worker);
+
+			expect(await runStatus(runId)).toBe("waiting");
+			expect(await waitOf(runId)).toMatchObject([{ status: "waiting", resume_at: sendAt, same_time_on_the_job: true, claimed_by: null }]);
+		});
+
+		it("continues at once after a time in the past, without a second execution", async () => {
+			const runId = await startRun(delayFlow({ until: "2001-01-01T00:00:00Z" }), { order: 7 });
+			const { worker } = makeWorker();
+
+			expect(await runUntilOver(worker, runId)).toBe("succeeded");
+
+			const steps = await stepsOf(runId);
+			expect(await statusesOf(runId)).toEqual({ 1: "succeeded", 2: "succeeded", 3: "succeeded" });
+			expect(await attemptsOf(steps[2].id)).toEqual([{ attempt_no: 1, status: "succeeded", error_code: null, error_category: null }]);
+			// The step waited until the moment it asked, not until the year 2001.
+			expect((await t.pool.query("SELECT resume_at >= created_at AS now FROM step_executions WHERE id = $1", [steps[2].id])).rows).toEqual([{ now: true }]);
+		});
+
+		it("fails the step for good when the time an expression names is no time", async () => {
+			const runId = await startRun(delayFlow({ until: "{{ trigger.sendAt }}" }), { sendAt: "next week" });
+			const { worker } = makeWorker();
+
+			expect(await runUntilOver(worker, runId)).toBe("failed");
+
+			const steps = await stepsOf(runId);
+			expect(await attemptsOf(steps[2].id)).toEqual([{ attempt_no: 1, status: "failed_terminal", error_code: "NODE_INPUT_INVALID", error_category: "validation" }]);
+		});
+
+		it("is handed to the next worker when the one that was finishing it is lost: nothing is executed, and nothing counts as abandoned", async () => {
+			const runId = await startRun(delayFlow(FIVE_MINUTES), {});
+			const { worker } = makeWorker();
+			await drain(worker);
+			await makeDue();
+			await loseWorker("ghost");
+
+			expect(await runUntilOver(worker, runId)).toBe("succeeded");
+
+			const steps = await stepsOf(runId);
+			expect(await attemptsOf(steps[2].id)).toEqual([{ attempt_no: 1, status: "succeeded", error_code: null, error_category: null }]);
+		});
+
+		it("starts the delay again when the worker is lost before the wait was recorded (at least once)", async () => {
+			const runId = await startRun(delayFlow(FIVE_MINUTES), {});
+			const { worker } = makeWorker();
+			await worker.runOnce(); // the trigger step
+			await loseWorker("ghost");
+
+			await drain(worker);
+
+			const steps = await stepsOf(runId);
+			expect(await statusesOf(runId)).toEqual({ 1: "succeeded", 2: "waiting" });
+			expect(await attemptsOf(steps[2].id)).toEqual([
+				{ attempt_no: 1, status: "failed_retryable", error_code: "ATTEMPT_ABANDONED", error_category: "abandoned" },
+				{ attempt_no: 2, status: "succeeded", error_code: null, error_category: null },
+			]);
+			// Five minutes from the attempt that recorded the wait.
+			expect((await waitOf(runId)).map((row) => row.seconds_after_the_attempt)).toContain(300);
+		});
+	});
+
 	describe("crash recovery", () => {
 		it("hands a step to another worker when its lease expires, and refuses the first worker's late result", async () => {
 			let releaseA: () => void = () => {};
@@ -580,7 +859,7 @@ describe.skipIf(!url)("worker against PostgreSQL", { timeout: 30_000 }, () => {
 			const job = await t.worker.db.claimJob("worker-a", 30);
 			if (!job) throw new Error("Expected a job to claim");
 			const lease = { jobId: job.id, workerId: "worker-a", leaseToken: job.lease_token, stepExecutionId: job.step_execution_id };
-			expect(await t.worker.db.beginAttempt(lease)).toEqual({ attemptNo: 1, abandonedAttempts: 0, runExpired: false });
+			expect(await t.worker.db.beginAttempt(lease)).toEqual({ attemptNo: 1, abandonedAttempts: 0, runExpired: false, resume: null });
 			await expireLease(t.pool, job.id);
 
 			expect(await runUntilOver(worker, runId)).toBe("succeeded");
@@ -687,6 +966,7 @@ describe.skipIf(!url)("worker against PostgreSQL", { timeout: 30_000 }, () => {
 			loadStepContext: (stepExecutionId) => t.worker.db.loadStepContext(stepExecutionId),
 			completeStep: (params) => t.worker.db.completeStep(params),
 			failStep: (params) => t.worker.db.failStep(params),
+			parkStep: (params) => t.worker.db.parkStep(params),
 			renewLease,
 		});
 

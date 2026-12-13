@@ -125,12 +125,50 @@ describe("NodeExecutor", () => {
 		await expect(terminalWithPort.execute("set", {}, {}, context)).rejects.toThrow(NodeOutputError);
 	});
 
-	it("passes skipped and wait results through untouched", async () => {
+	it("passes a skipped result through untouched", async () => {
 		const skipped: NodeResult = { type: "skipped", reason: "nothing to do" };
 		await expect(executorReturning(skipped).execute("set", {}, {}, context)).resolves.toEqual(skipped);
+	});
 
-		const wait: NodeResult = { type: "wait", resumeAt: new Date(0) };
-		await expect(executorReturning(wait).execute("set", {}, {}, context)).resolves.toEqual(wait);
+	describe("a node that asks to wait (decision F21)", () => {
+		it("passes the result through, with a delay or with a time", async () => {
+			const delayed: NodeResult = { type: "wait", output: { order: 7 }, delayMs: 90_000 };
+			await expect(executorReturning(delayed).execute("set", {}, {}, context)).resolves.toEqual(delayed);
+
+			const until: NodeResult = { type: "wait", output: null, resumeAt: new Date(0) };
+			await expect(executorReturning(until).execute("set", {}, {}, context)).resolves.toEqual(until);
+
+			// A node without outputs may wait too: nothing follows it.
+			await expect(executorReturning(delayed, []).execute("set", {}, {}, context)).resolves.toEqual(delayed);
+		});
+
+		it("checks the output like that of a success: it is stored when the wait begins", async () => {
+			const notJson = executorReturning({ type: "wait", output: { at: new Date(0) }, delayMs: 1000 });
+			await expect(notJson.execute("set", {}, {}, context)).rejects.toThrow(NodeOutputError);
+
+			const tooLarge = executorReturning({ type: "wait", output: { blob: "x".repeat(300 * 1024) }, delayMs: 1000 });
+			await expect(tooLarge.execute("set", {}, {}, context)).rejects.toThrow(/bytes/);
+		});
+
+		it.each([
+			["a delay below zero", { delayMs: -1 }],
+			["a delay that is not a number", { delayMs: NaN }],
+			["a delay without an end", { delayMs: Infinity }],
+			["a time that is no time", { resumeAt: new Date("never") }],
+			["neither a delay nor a time", {}],
+			["both a delay and a time", { delayMs: 1000, resumeAt: new Date(0) }],
+		])("rejects %s", async (_label, wait) => {
+			const executor = executorReturning({ type: "wait", output: {}, ...wait } as NodeResult);
+			await expect(executor.execute("set", {}, {}, context)).rejects.toThrow(NodeOutputError);
+		});
+
+		it("rejects a wait from a node with several output ports: nothing records which one it chose", async () => {
+			const executor = executorReturning({ type: "wait", output: {}, delayMs: 1000 }, ["true", "false"]);
+			const error = await executor.execute("set", {}, {}, context).catch((e: unknown) => e);
+
+			expect(error).toBeInstanceOf(NodeOutputError);
+			expect((error as Error).message).toContain("true, false");
+		});
 	});
 
 	it("lets errors thrown by the node propagate unchanged", async () => {

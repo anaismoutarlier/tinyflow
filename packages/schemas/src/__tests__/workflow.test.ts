@@ -2,9 +2,11 @@ import { describe, it, expect } from 'vitest';
 import {
   DEFAULT_RETRY_POLICY,
   ErrorCategorySchema,
+  NodeResultSchema,
   RetryableCategorySchema,
   RetryOverrideSchema,
   RetryPolicySchema,
+  StepStatusSchema,
   TRANSIENT_ERROR_CATEGORIES,
   WorkflowDefinitionSchema,
   WorkflowNodeSchema,
@@ -280,6 +282,29 @@ describe('Workflow Schemas', () => {
       ['a field it does not know', { maxAttempt: 2 }]
     ])('rejects %s', (_name, retry) => {
       expect(WorkflowNodeSchema.safeParse({ ...base, retry }).success).toBe(false);
+    });
+  });
+
+  describe('a step that waits (decision F21)', () => {
+    it('has a status of its own', () => {
+      expect(StepStatusSchema.options).toEqual(['pending', 'running', 'waiting', 'succeeded', 'failed_retryable', 'failed_terminal', 'skipped']);
+    });
+
+    it('is asked for by a node with its output, and a delay or a time', () => {
+      const until = new Date('2026-12-24T18:00:00Z');
+
+      expect(NodeResultSchema.safeParse({ type: 'wait', output: { order: 7 }, delayMs: 90_000 }).success).toBe(true);
+      expect(NodeResultSchema.safeParse({ type: 'wait', output: null, delayMs: 0 }).success).toBe(true);
+      expect(NodeResultSchema.safeParse({ type: 'wait', output: { order: 7 }, resumeAt: until }).success).toBe(true);
+    });
+
+    it.each([
+      ['neither a delay nor a time', { type: 'wait', output: {} }],
+      ['a delay below zero', { type: 'wait', output: {}, delayMs: -1 }],
+      ['a delay that is no number', { type: 'wait', output: {}, delayMs: '5m' }],
+      ['a time that is no date', { type: 'wait', output: {}, resumeAt: '2026-12-24T18:00:00Z' }]
+    ])('rejects %s', (_name, result) => {
+      expect(NodeResultSchema.safeParse(result).success).toBe(false);
     });
   });
 });

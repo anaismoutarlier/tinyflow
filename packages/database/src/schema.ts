@@ -77,9 +77,11 @@ export interface StepExecution {
   run_id: string;
   owner_id: string;
   node_id: string;
-  status: 'pending' | 'running' | 'succeeded' | 'failed_retryable' | 'failed_terminal' | 'skipped';
+  status: 'pending' | 'running' | 'waiting' | 'succeeded' | 'failed_retryable' | 'failed_terminal' | 'skipped';
   input_json: unknown;
   output_json: unknown;
+  /** When the step continues, or was to continue, after its wait, on the database's clock; null for a step that never waited. */
+  resume_at: Date | null;
   created_at: Date;
   updated_at: Date;
 }

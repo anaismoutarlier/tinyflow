@@ -416,6 +416,18 @@ describe.skipIf(!url)("DatabaseClient stating its user", () => {
 			expect(worker.sent[worker.sent.length - 1].text).toMatch(/UPDATE jobs/);
 		});
 
+		it("state no user: parking a step that waits, and finishing it when its time has come", async () => {
+			const f = await fixture();
+
+			const held = await begin();
+			expect(await workerDb.parkStep({ ...held, output: { ok: true }, delayMs: 0 })).toMatchObject({ status: "waiting" });
+			const woken = await begin();
+			await workerDb.completeStep({ ...woken, output: { ok: true }, next: [], skippedNodeIds: [] });
+
+			expect((await t.api.db.getRun(f.owner, f.runId))?.status).toBe("succeeded");
+			await expectNoUserStated();
+		});
+
 		it("state no user when the write is refused", async () => {
 			await fixture();
 

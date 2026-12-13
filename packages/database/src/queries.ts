@@ -12,6 +12,7 @@ const ABANDONED_MESSAGE = "The worker stopped before finishing this attempt (its
 
 const LIFETIME_CODE = "RUN_LIFETIME_EXCEEDED";
 const LIFETIME_MESSAGE = "The run would be over before the step could be tried again.";
+const WAIT_LIFETIME_MESSAGE = "The step asked to wait until after the end of the run's lifetime.";
 
 /**
  * Proof that a worker holds a job: the job, the worker, and the fencing token
@@ -43,12 +44,19 @@ export interface BeginAttemptOptions {
 
 /** What a worker is told when it begins an attempt. */
 export interface BegunAttempt {
-	/** The number of the attempt in the trace of the step. */
+	/** The number of the attempt in the trace of the step. For a step that waited: the attempt that asked to wait. */
 	attemptNo: number;
 	/** How many attempts of the step were lost with their worker, the one this call closed included (decision F18). */
 	abandonedAttempts: number;
 	/** The run has outlived its life. The attempt is on record: the worker fails it without executing the step. */
 	runExpired: boolean;
+	/**
+	 * The step waited and its time has come (decision F21): no attempt was
+	 * recorded, and the worker finishes the step with this output, which the
+	 * node produced when it asked to wait, without calling the node. Null for
+	 * an attempt to execute.
+	 */
+	resume: { output: unknown } | null;
 }
 
 export interface FailStepParams extends Lease {
@@ -72,6 +80,28 @@ export interface FailStepResult {
 	/** When the step is run again, on the database's clock; null if it is not. */
 	retryAt: Date | null;
 }
+
+/** A step whose node asked to wait (decision F21): for a delay, or until a time. Exactly one of the two is given. */
+export interface ParkStepParams extends Lease {
+	attemptNo: number;
+	/** What the node produced. Stored now, and handed to the next steps when the wait is over. */
+	output: unknown;
+	/** How long to wait, in milliseconds. A delay and not a time: the database adds it to its own clock. */
+	delayMs?: number;
+	/** The time to wait until. One that has passed is now. */
+	resumeAt?: Date;
+	/** As for `BeginAttemptOptions`. A wait that would end after the life of the run fails the step. */
+	runLifetimeMs?: number;
+}
+
+/** What became of a step that asked to wait. */
+export type ParkStepResult =
+	/** The step waits. Its job is due at this time, on the database's clock. */
+	| { status: "waiting"; resumeAt: Date }
+	/** The wait would end after the life of the run (decision F19): the step and the run failed with RUN_LIFETIME_EXCEEDED. */
+	| { status: "expired" }
+	/** The run is over, or is being canceled: the output is stored, and nothing waits. */
+	| { status: "closed" };
 
 /** What a worker is told when it renews the lease of a job it holds (decision F20). */
 export interface RenewedLease {
@@ -410,6 +440,8 @@ export interface StepRecord {
 	startedAt: Date | null;
 	/** When the step reached `succeeded`, `skipped`, or `failed_terminal`. null until then. */
 	finishedAt: Date | null;
+	/** When the step continues, or was to continue, after its wait; null for a step that never waited. */
+	resumeAt: Date | null;
 	/** In the order they were made. */
 	attempts: StepAttemptRecord[];
 }
@@ -564,7 +596,8 @@ export class RunNotVisibleError extends Error {
  * makes "is this the last unfinished step?" safe to ask.
  *
  * Cancellation. `cancelRun` records the request on the run and closes what
- * nobody is working on. A step that a worker is executing is left to that
+ * nobody is working on, a step that waits for a retry or for its time
+ * included. A step that a worker is executing is left to that
  * worker, which learns of the request when it next renews its lease
  * (`renewLease`) and stops the node. Whatever the worker then records, a
  * result or a failure, is kept: nothing is scheduled after it, a failure is
@@ -703,6 +736,13 @@ export class DatabaseClient {
 	 * With `runLifetimeMs` the answer also says whether the run has outlived
 	 * its life, on the database's clock. The attempt is recorded either way,
 	 * and the worker closes it with the reason.
+	 *
+	 * A step that waited and whose time has come is not executed again
+	 * (decision F21). No attempt is recorded and none is closed as abandoned:
+	 * the answer carries the output the node produced when it asked to wait
+	 * (`resume`) and the number of that attempt, and the worker finishes the
+	 * step with it. Waking up is not an attempt, so the life of the run is not
+	 * asked after here; it is for the attempts of the steps that follow.
 	 */
 	async beginAttempt(lease: Lease, options: BeginAttemptOptions = {}): Promise<BegunAttempt | null> {
 		assertDuration("runLifetimeMs", options.runLifetimeMs);
@@ -711,7 +751,7 @@ export class DatabaseClient {
 			const run = await this.lockRun(client, lease);
 			await this.assertLease(client, lease);
 
-			const step = await client.query<Pick<StepExecution, "status">>("SELECT status FROM step_executions WHERE id = $1", [lease.stepExecutionId]);
+			const step = await client.query<Pick<StepExecution, "status" | "output_json">>("SELECT status, output_json FROM step_executions WHERE id = $1", [lease.stepExecutionId]);
 			const stepFinished = ["succeeded", "skipped", "failed_terminal"].includes(step.rows[0].status);
 
 			if (isFinished(run.status) || isCanceling(run) || stepFinished) {
@@ -723,6 +763,23 @@ export class DatabaseClient {
 					await this.settleUnfinishedSteps(client, run.id);
 				}
 				return null;
+			}
+
+			if (step.rows[0].status === "waiting") {
+				const waited = await client.query<{ attempt_no: number | null }>("SELECT MAX(attempt_no) AS attempt_no FROM step_attempts WHERE step_execution_id = $1", [lease.stepExecutionId]);
+				const attemptNo = waited.rows[0].attempt_no;
+				if (attemptNo === null) {
+					throw new Error(`Step ${lease.stepExecutionId} waits but was never attempted`);
+				}
+
+				await client.query("UPDATE runs SET status = 'running', started_at = COALESCE(started_at, NOW()) WHERE id = $1 AND status IN ('queued', 'waiting')", [run.id]);
+
+				return {
+					attemptNo,
+					abandonedAttempts: await this.countAbandonedAttempts(client, lease.stepExecutionId),
+					runExpired: false,
+					resume: { output: step.rows[0].output_json },
+				};
 			}
 
 			await client.query(
@@ -748,15 +805,11 @@ export class DatabaseClient {
 			await client.query("UPDATE step_executions SET status = 'running', updated_at = NOW() WHERE id = $1", [lease.stepExecutionId]);
 			await client.query("UPDATE runs SET status = 'running', started_at = COALESCE(started_at, NOW()) WHERE id = $1 AND status IN ('queued', 'waiting')", [run.id]);
 
-			const abandoned = await client.query<{ count: number }>("SELECT COUNT(*)::int AS count FROM step_attempts WHERE step_execution_id = $1 AND error_code = $2", [
-				lease.stepExecutionId,
-				ABANDONED_CODE,
-			]);
-
 			return {
 				attemptNo: attempt.rows[0].attempt_no,
-				abandonedAttempts: abandoned.rows[0].count,
+				abandonedAttempts: await this.countAbandonedAttempts(client, lease.stepExecutionId),
 				runExpired: await this.isAfterRun(client, run.id, 0, options.runLifetimeMs),
+				resume: null,
 			};
 		});
 	}
@@ -819,19 +872,29 @@ export class DatabaseClient {
 	 * follows: no next step, no skipped branch, and the run is not marked
 	 * succeeded even if this was its last step.
 	 *
-	 * A run whose other steps all wait for a retry is `waiting` from here on.
+	 * A run whose other steps all wait, for a retry or for their time, is
+	 * `waiting` from here on, and it does not succeed while one of them waits.
+	 *
+	 * For a step that waited (decision F21) the attempt is left as it is: it
+	 * was closed when the step was parked. The worker hands back the output
+	 * that was stored then.
 	 */
 	async completeStep(params: CompleteStepParams): Promise<void> {
 		return this.transaction(async (client) => {
 			const run = await this.lockRun(client, params);
 			await this.assertLease(client, params);
 
+			const step = await client.query<Pick<StepExecution, "status">>("SELECT status FROM step_executions WHERE id = $1", [params.stepExecutionId]);
+			const waited = step.rows[0].status === "waiting";
+
 			await client.query("UPDATE step_executions SET status = $2, output_json = $3::jsonb, updated_at = NOW() WHERE id = $1", [
 				params.stepExecutionId,
 				params.status ?? "succeeded",
 				toJson(params.output),
 			]);
-			await this.finishAttempt(client, params, "succeeded", null);
+			if (!waited) {
+				await this.finishAttempt(client, params, "succeeded", null);
+			}
 			await client.query("DELETE FROM jobs WHERE id = $1", [params.jobId]);
 
 			if (isCanceling(run)) {
@@ -874,12 +937,109 @@ export class DatabaseClient {
 					AND status = 'running'
 					AND NOT EXISTS (
 						SELECT 1 FROM step_executions
-						WHERE run_id = $1 AND status IN ('pending', 'running', 'failed_retryable')
+						WHERE run_id = $1 AND status IN ('pending', 'running', 'waiting', 'failed_retryable')
 					)
 				`,
 				[run.id],
 			);
 			await this.waitIfNothingIsDue(client, run.id);
+		});
+	}
+
+	/**
+	 * Records that a step's node asked to wait (decision F21), atomically, and
+	 * says what became of the step.
+	 *
+	 * The attempt is closed as succeeded, the output is stored, the step is
+	 * `waiting` with the time it continues, and the job is released and not
+	 * due before that time: the step and the job get the same time. For a
+	 * delay the time is counted from here on the database's clock. A time that
+	 * has passed is now, so the job does not go ahead of the ones that were
+	 * due before it. A run that has nothing else to do until then is `waiting`
+	 * (decision F16). The worker that takes the job when it is due is told to
+	 * finish the step (`beginAttempt`), and does so with `completeStep`.
+	 *
+	 * A wait that would end after the life of the run is not begun (decision
+	 * F19): the step fails for good with RUN_LIFETIME_EXCEEDED, without an
+	 * output, and the run fails with it.
+	 *
+	 * In a run that is over, or that has a cancel requested, nothing waits.
+	 * What the step did is recorded as above, and the step is then closed like
+	 * any other that waits: `failed_terminal`, its attempt still succeeded.
+	 * The life of the run is not looked at.
+	 *
+	 * If the worker no longer holds the job, none of it is written
+	 * (FencingError).
+	 */
+	async parkStep(params: ParkStepParams): Promise<ParkStepResult> {
+		if ((params.delayMs === undefined) === (params.resumeAt === undefined)) {
+			throw new RangeError("A step waits for a delay or until a time: exactly one of delayMs and resumeAt must be given");
+		}
+		assertDuration("delayMs", params.delayMs);
+		if (params.resumeAt !== undefined && Number.isNaN(params.resumeAt.getTime())) {
+			throw new RangeError("resumeAt must be a valid date");
+		}
+		assertDuration("runLifetimeMs", params.runLifetimeMs);
+
+		// One reading of the clock for the whole transaction: NOW() is the time it began.
+		const resumeAtSql = "GREATEST(COALESCE($2::timestamptz, NOW() + $3::double precision * INTERVAL '1 millisecond'), NOW())";
+		const wait = [params.resumeAt ?? null, params.delayMs ?? null];
+
+		return this.transaction(async (client) => {
+			const run = await this.lockRun(client, params);
+			await this.assertLease(client, params);
+
+			const closing = isFinished(run.status) || isCanceling(run);
+
+			if (!closing && params.runLifetimeMs !== undefined) {
+				const life = await client.query<{ after: boolean }>(
+					`SELECT ${resumeAtSql} > created_at + $4::double precision * INTERVAL '1 millisecond' AS after FROM runs WHERE id = $1`,
+					[run.id, ...wait, params.runLifetimeMs],
+				);
+
+				if (life.rows[0].after) {
+					await this.finishAttempt(client, params, "failed_terminal", { error: WAIT_LIFETIME_MESSAGE, errorCode: LIFETIME_CODE, errorCategory: "expired" });
+					await client.query("UPDATE step_executions SET status = 'failed_terminal', updated_at = NOW() WHERE id = $1", [params.stepExecutionId]);
+					await client.query("DELETE FROM jobs WHERE id = $1", [params.jobId]);
+					await client.query("UPDATE runs SET status = 'failed', finished_at = NOW() WHERE id = $1", [run.id]);
+					await this.settleUnfinishedSteps(client, run.id);
+					return { status: "expired" };
+				}
+			}
+
+			await this.finishAttempt(client, params, "succeeded", null);
+			const parked = await client.query<{ resume_at: Date }>(
+				`
+				UPDATE step_executions
+				SET status = 'waiting', output_json = $4::jsonb, resume_at = ${resumeAtSql}, updated_at = NOW()
+				WHERE id = $1
+				RETURNING resume_at
+				`,
+				[params.stepExecutionId, ...wait, toJson(params.output)],
+			);
+			// The time the step was given, not a second reading of the clock.
+			await client.query(
+				`
+				UPDATE jobs j
+				SET claimed_by = NULL, lease_expires_at = NULL, available_at = s.resume_at
+				FROM step_executions s
+				WHERE j.id = $1 AND s.id = j.step_execution_id
+				`,
+				[params.jobId],
+			);
+
+			if (closing) {
+				// The job was just released, so the settling removes it and closes the step.
+				if (isCanceling(run)) {
+					await this.stopCanceledRun(client, run.id);
+				} else {
+					await this.settleUnfinishedSteps(client, run.id);
+				}
+				return { status: "closed" };
+			}
+
+			await this.waitIfNothingIsDue(client, run.id);
+			return { status: "waiting", resumeAt: parked.rows[0].resume_at };
 		});
 	}
 
@@ -1753,6 +1913,7 @@ export class DatabaseClient {
 				status: StepExecution["status"];
 				created_at: Date;
 				finished_at: Date | null;
+				resume_at: Date | null;
 				input_json: unknown;
 				output_json: unknown;
 				attempt_no: number | null;
@@ -1771,6 +1932,7 @@ export class DatabaseClient {
 					COALESCE(s.created_at, run.created_at) AS created_at,
 					-- A step is written for the last time when it reaches its last status.
 					CASE WHEN s.status IN ('succeeded', 'skipped', 'failed_terminal') THEN COALESCE(s.updated_at, s.created_at, run.created_at) END AS finished_at,
+					s.resume_at,
 					${stepId === null ? "NULL::jsonb AS input_json, NULL::jsonb AS output_json" : "s.input_json, s.output_json"},
 					a.attempt_no, a.status AS attempt_status,
 					COALESCE(a.started_at, a.created_at, s.created_at, run.created_at) AS attempt_started_at,
@@ -1802,6 +1964,7 @@ export class DatabaseClient {
 					// The rows of a step come in the order of its attempts.
 					startedAt: row.attempt_no === null ? null : row.attempt_started_at,
 					finishedAt: row.finished_at,
+					resumeAt: row.resume_at,
 					attempts: [],
 				};
 				steps.push({ step, input: row.input_json ?? null, output: row.output_json ?? null });
@@ -2024,6 +2187,15 @@ export class DatabaseClient {
 		return result.rows[0].retry_at;
 	}
 
+	/** How many attempts of a step were lost with their worker (decision F18). */
+	private async countAbandonedAttempts(client: PoolClient, stepExecutionId: string): Promise<number> {
+		const abandoned = await client.query<{ count: number }>("SELECT COUNT(*)::int AS count FROM step_attempts WHERE step_execution_id = $1 AND error_code = $2", [
+			stepExecutionId,
+			ABANDONED_CODE,
+		]);
+		return abandoned.rows[0].count;
+	}
+
 	/**
 	 * Whether the moment `delayMs` from now is after the life of the run, which
 	 * is counted from its creation. Both on the database's clock. Never, for a
@@ -2045,8 +2217,9 @@ export class DatabaseClient {
 
 	/**
 	 * Called, with the run locked, by a write that may have left the run with
-	 * nothing to do for now: a retry was scheduled, or a step ended next to
-	 * one. The run is `waiting` when it has jobs and none of them is due
+	 * nothing to do for now: a retry was scheduled, a step was parked until
+	 * its time, or a step ended next to one of those. The run is `waiting`
+	 * when it has jobs and none of them is due
 	 * (decision F16). A job that a worker holds was due when it was taken, so a
 	 * run with a step in flight stays `running`. `beginAttempt` makes the run
 	 * `running` again.
@@ -2102,7 +2275,9 @@ export class DatabaseClient {
 	 * Called once a run is over, or is being canceled. Removes the jobs nobody
 	 * is working on and closes the steps they belonged to: a step that never
 	 * ran becomes skipped; a step that ran without succeeding (waiting for a
-	 * retry, or abandoned by a dead worker) becomes failed_terminal.
+	 * retry, or abandoned by a dead worker) becomes failed_terminal, and so
+	 * does a step that waits for its time (decision F21): it keeps its output,
+	 * its time, and its attempt, which succeeded.
 	 *
 	 * A job with a live lease is left alone. Its worker is in the middle of the
 	 * step, will find the run finished or being canceled at its next write, and
@@ -2138,7 +2313,7 @@ export class DatabaseClient {
 			UPDATE step_executions s
 			SET status = CASE WHEN s.status = 'pending' THEN 'skipped' ELSE 'failed_terminal' END, updated_at = NOW()
 			WHERE s.run_id = $1
-				AND s.status IN ('pending', 'running', 'failed_retryable')
+				AND s.status IN ('pending', 'running', 'waiting', 'failed_retryable')
 				AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.step_execution_id = s.id)
 			`,
 			[runId],

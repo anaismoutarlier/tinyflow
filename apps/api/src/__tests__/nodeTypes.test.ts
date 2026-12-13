@@ -45,7 +45,7 @@ describe("GET /api/node-types", () => {
 		const offered = new Set((await catalog()).map((type) => type.kind));
 		const unimplemented = NodeKindSchema.options.filter((kind) => !builtinNodes.some((node) => node.kind === kind));
 
-		expect(unimplemented).toEqual(["webhookTrigger", "scheduleTrigger", "filter", "httpRequest", "delay"]);
+		expect(unimplemented).toEqual(["webhookTrigger", "scheduleTrigger", "filter", "httpRequest"]);
 		for (const kind of unimplemented) {
 			expect(offered.has(kind)).toBe(false);
 		}
@@ -69,6 +69,7 @@ describe("GET /api/node-types", () => {
 			{ kind: "manualTrigger", category: "trigger", ports: { inputs: [], outputs: ["default"] } },
 			{ kind: "set", category: "transform", ports: { inputs: ["default"], outputs: ["default"] } },
 			{ kind: "ifElse", category: "control", ports: { inputs: ["default"], outputs: ["true", "false"] } },
+			{ kind: "delay", category: "control", ports: { inputs: ["default"], outputs: ["default"] } },
 			{ kind: "log", category: "utility", ports: { inputs: ["default"], outputs: ["default"] } },
 			{ kind: "end", category: "control", ports: { inputs: ["default"], outputs: [] } },
 		]);
@@ -132,6 +133,21 @@ describe("GET /api/node-types", () => {
 				level: { type: "string", enum: ["debug", "info", "warn", "error"], default: "info" },
 				message: { type: "string" },
 				fields: { type: "array", items: { type: "string" }, maxItems: 100 },
+			});
+		});
+
+		it("describes the two forms of a delay, a duration and a time, and marks neither required (decision F21)", async () => {
+			const { configSchema } = await entry("delay");
+
+			expect(configSchema).not.toHaveProperty("required");
+			expect(configSchema.properties).toMatchObject({
+				duration: {
+					type: "object",
+					properties: { amount: { type: "integer", minimum: 1 }, unit: { type: "string", enum: ["seconds", "minutes", "hours", "days"] } },
+					required: ["amount", "unit"],
+					additionalProperties: false,
+				},
+				until: { type: "string" },
 			});
 		});
 

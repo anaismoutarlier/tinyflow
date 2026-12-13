@@ -15,6 +15,8 @@ export {
   type CompleteStepParams,
   type FailStepParams,
   type FailStepResult,
+  type ParkStepParams,
+  type ParkStepResult,
   type BeginAttemptOptions,
   type BegunAttempt,
   type RenewedLease,

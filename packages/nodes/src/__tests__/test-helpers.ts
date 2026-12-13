@@ -51,6 +51,20 @@ export async function runOk<TConfig>(
 	return { output: result.output, selectedPort: result.selectedPort, logs };
 }
 
+/** Runs a node that is expected to ask to wait and returns its output and what it waits for: a delay or a time. */
+export async function runWait<TConfig>(
+	node: NodeDefinition<TConfig>,
+	config: unknown,
+	input: unknown,
+	options: RunOptions = {},
+): Promise<{ output: unknown; delayMs: number | undefined; resumeAt: Date | undefined }> {
+	const { result } = await runNode(node, config, input, options);
+	if (result.type !== "wait") {
+		throw new Error(`Expected a wait result but got ${result.type}`);
+	}
+	return { output: result.output, delayMs: "delayMs" in result ? result.delayMs : undefined, resumeAt: "resumeAt" in result ? result.resumeAt : undefined };
+}
+
 /** Runs a node that is expected to fail and returns what it threw. */
 export async function runError<TConfig>(node: NodeDefinition<TConfig>, config: unknown, input: unknown, options: RunOptions = {}): Promise<unknown> {
 	try {

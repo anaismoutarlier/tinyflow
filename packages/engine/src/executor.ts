@@ -31,8 +31,33 @@ export class NodeExecutor {
 		if (result.type === "success") {
 			checkOutput(definition, result.output);
 			checkSelectedPort(definition, result.selectedPort);
+		} else if (result.type === "wait") {
+			// Stored when the wait begins, and handed to the next steps when it is over.
+			checkOutput(definition, result.output);
+			checkWait(definition, result);
 		}
 		return result;
+	}
+}
+
+// A step that waits is finished later without its node (decision F21), and
+// nothing records a port the node chose: the run continues on the node's one
+// output port. The wait itself is a delay or a time, never both.
+function checkWait(definition: NodeDefinition, wait: { delayMs?: unknown; resumeAt?: unknown }): void {
+	const { outputs } = definition.ports;
+	if (outputs.length > 1) {
+		throw new NodeOutputError(`${definition.kind} node asked to wait, which a node with several output ports cannot do (${outputs.join(", ")})`);
+	}
+
+	const { delayMs, resumeAt } = wait;
+	if ((delayMs === undefined) === (resumeAt === undefined)) {
+		throw new NodeOutputError(`${definition.kind} node asked to wait without saying how long: it must give a delay or a time, and not both`);
+	}
+	if (delayMs !== undefined && !(typeof delayMs === "number" && Number.isFinite(delayMs) && delayMs >= 0)) {
+		throw new NodeOutputError(`${definition.kind} node asked to wait for a delay that is not a number of milliseconds, 0 or more`);
+	}
+	if (resumeAt !== undefined && !(resumeAt instanceof Date && !Number.isNaN(resumeAt.getTime()))) {
+		throw new NodeOutputError(`${definition.kind} node asked to wait until a time that is not a valid date`);
 	}
 }
 

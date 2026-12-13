@@ -97,6 +97,7 @@ function toStepSummary(step: StepRecord): StepSummary {
 		createdAt: step.createdAt.toISOString(),
 		startedAt: step.startedAt?.toISOString() ?? null,
 		finishedAt: step.finishedAt?.toISOString() ?? null,
+		resumeAt: step.resumeAt?.toISOString() ?? null,
 		attempts: step.attempts.map((attempt) => ({
 			attemptNo: attempt.attemptNo,
 			status: attempt.status,
