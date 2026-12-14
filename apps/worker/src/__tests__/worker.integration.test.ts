@@ -3,7 +3,7 @@ import { FencingError } from "@tinyflow/database";
 import { assertWorkerSeesEveryRow, createTestDatabase, expireLease, seedRun, seedWorkflowVersion, type TestDatabase } from "@tinyflow/database/testing";
 import { NodeRegistry, REDACTED } from "@tinyflow/engine";
 import { registerBuiltinNodes } from "@tinyflow/nodes";
-import type { NodeDefinition, NodeLogRecord, WorkflowDefinition, WorkflowNode } from "@tinyflow/schemas";
+import type { NodeDefinition, NodeExecutionContext, NodeLogRecord, WorkflowDefinition, WorkflowNode } from "@tinyflow/schemas";
 import { RETRYING, failure, fakeNode, id, workflow } from "./test-helpers.js";
 import { WorkflowWorker, type WorkerLogEntry, type WorkerOptions, type WorkerStore } from "../worker.js";
 
@@ -71,6 +71,19 @@ describe.skipIf(!url)("worker against PostgreSQL", { timeout: 30_000 }, () => {
 		});
 		return { worker, nodeLogs, workerLogs };
 	}
+
+	/** The worker's store with some of its methods replaced: a database that answers them differently. */
+	const storeOver = (methods: Partial<WorkerStore>): WorkerStore => ({
+		claimJob: (workerId, leaseSeconds) => t.worker.db.claimJob(workerId, leaseSeconds),
+		renewLease: (lease, leaseSeconds) => t.worker.db.renewLease(lease, leaseSeconds),
+		beginAttempt: (lease, options) => t.worker.db.beginAttempt(lease, options),
+		loadStepContext: (stepExecutionId) => t.worker.db.loadStepContext(stepExecutionId),
+		completeStep: (params) => t.worker.db.completeStep(params),
+		failStep: (params) => t.worker.db.failStep(params),
+		parkStep: (params) => t.worker.db.parkStep(params),
+		appendStepLogs: (stepExecutionId, attemptNo, records) => t.worker.db.appendStepLogs(stepExecutionId, attemptNo, records),
+		...methods,
+	});
 
 	async function startRun(definition: WorkflowDefinition, payload: unknown): Promise<string> {
 		const versionId = await seedWorkflowVersion(t.pool, definition);
@@ -960,15 +973,7 @@ describe.skipIf(!url)("worker against PostgreSQL", { timeout: 30_000 }, () => {
 
 	describe("keeping the lease (decision F20)", () => {
 		/** The worker's store, with one of its methods replaced: a database that answers a renewal differently. */
-		const storeWith = (renewLease: WorkerStore["renewLease"]): WorkerStore => ({
-			claimJob: (workerId, leaseSeconds) => t.worker.db.claimJob(workerId, leaseSeconds),
-			beginAttempt: (lease, options) => t.worker.db.beginAttempt(lease, options),
-			loadStepContext: (stepExecutionId) => t.worker.db.loadStepContext(stepExecutionId),
-			completeStep: (params) => t.worker.db.completeStep(params),
-			failStep: (params) => t.worker.db.failStep(params),
-			parkStep: (params) => t.worker.db.parkStep(params),
-			renewLease,
-		});
+		const storeWith = (renewLease: WorkerStore["renewLease"]): WorkerStore => storeOver({ renewLease });
 
 		/** A node that runs until it is told to stop, and says when it began and when it was told. */
 		function stoppable() {
@@ -1383,6 +1388,279 @@ describe.skipIf(!url)("worker against PostgreSQL", { timeout: 30_000 }, () => {
 			expect(await statusesOf(runId)).toEqual({ 1: "succeeded", 2: "succeeded", 3: "pending" });
 			expect(await attemptsOf((await stepsOf(runId))[2].id)).toEqual([{ attempt_no: 1, status: "succeeded", error_code: null, error_category: null }]);
 			expect(await jobCount()).toBe(1);
+		});
+	});
+
+	describe("the log of a step (decisions F15 and F22)", () => {
+		/** The log of the run as the table has it, oldest record first, with the number of each record's node. */
+		const logsOf = async (runId: string) =>
+			(
+				await t.pool.query(
+					`
+					SELECT s.node_id, l.attempt_no, l.source, l.level, l.message, l.data
+					FROM step_logs l JOIN step_executions s ON s.id = l.step_execution_id
+					WHERE l.run_id = $1
+					ORDER BY l.id
+					`,
+					[runId],
+				)
+			).rows.map((row) => ({ node: Number(row.node_id.slice(-12)), attempt: row.attempt_no, source: row.source, level: row.level, message: row.message, data: row.data }));
+
+		/** Logs a record without data, as a node does. */
+		const say = (context: NodeExecutionContext, message: string) => context.logger.log({ level: "info", message, data: null, runId: context.runId, nodeId: context.nodeId, attempt: context.attempt });
+
+		const KEPT = "Step log could not be written; its records are kept for the next batch";
+		const DROPPED = "Step log could not be written; its records were dropped";
+		const LOST = "Worker no longer holds the job; its result was dropped";
+
+		// start -> audit -> done
+		const auditFlow = workflow(
+			[
+				{ n: 1, kind: "manualTrigger", name: "start" },
+				{ n: 2, kind: "log", name: "audit", config: { level: "warn", message: "order by {{ input.user }}\nof {{ input.amount }}" } },
+				{ n: 3, kind: "end" },
+			],
+			[
+				[1, "default", 2],
+				[2, "default", 3],
+			],
+		);
+
+		it("stores what a Log node logged with its run, its step, its attempt, and its owner, sanitized", async () => {
+			const payload = { user: "ada", amount: 250, password: "hunter2", note: "first line\nsecond line" };
+			const runId = await startRun(auditFlow, payload);
+			const { worker, nodeLogs } = makeWorker();
+
+			expect(await runUntilOver(worker, runId)).toBe("succeeded");
+
+			const data = { user: "ada", amount: 250, password: REDACTED, note: "first line\\nsecond line" };
+			// The trigger and the End node log nothing, and the worker has nothing to say about a step that went well.
+			expect(await logsOf(runId)).toEqual([{ node: 2, attempt: 1, source: "node", level: "warn", message: "order by ada\\nof 250", data }]);
+
+			const steps = await stepsOf(runId);
+			const rows = await t.pool.query(
+				`
+				SELECT l.owner_id, l.run_id, l.step_execution_id, l.created_at BETWEEN r.started_at AND r.finished_at AS dated_during_the_run
+				FROM step_logs l JOIN runs r ON r.id = l.run_id
+				`,
+			);
+			expect(rows.rows).toEqual([{ owner_id: await ownerOf(runId), run_id: runId, step_execution_id: steps[2].id, dated_during_the_run: true }]);
+			// stdout got the same record.
+			expect(nodeLogs).toEqual([{ level: "warn", message: "order by ada\\nof 250", data, runId, nodeId: id(2), attempt: 1 }]);
+		});
+
+		it("stores what the worker decided about a retry, with its time, and then what the next attempt logged", async () => {
+			const flaky = fakeNode(
+				async (_config, input, context) => {
+					if (context.attempt === 1) throw failure("ECONNRESET", "network", "connect ECONNRESET");
+					say(context, "fetched");
+					return { type: "success", output: input, selectedPort: "default" };
+				},
+				{ defaultRetry: RETRYING },
+			);
+			const runId = await startRun(fakeFlow, { n: 1 });
+			const { worker } = makeWorker({ nodes: [flaky] });
+
+			expect(await runUntilOver(worker, runId)).toBe("succeeded");
+
+			const logs = await logsOf(runId);
+			expect(logs).toEqual([
+				{
+					node: 2,
+					attempt: 1,
+					source: "worker",
+					level: "warn",
+					message: "Step failed; it will be retried",
+					data: { errorCode: "ECONNRESET", errorCategory: "network", error: "connect ECONNRESET", retryAt: expect.any(String) },
+				},
+				{ node: 2, attempt: 2, source: "node", level: "info", message: "fetched", data: null },
+			]);
+			// The time is the one the database scheduled the retry for.
+			const steps = await stepsOf(runId);
+			const { retry_at: retryAt } = (await t.pool.query("SELECT retry_at FROM step_attempts WHERE step_execution_id = $1 AND attempt_no = 1", [steps[2].id])).rows[0];
+			expect(new Date(logs[0].data.retryAt)).toEqual(retryAt);
+		});
+
+		it("stores the failure of a step that failed for good", async () => {
+			const runId = await startRun(fakeFlow, {});
+			const { worker } = makeWorker({ nodes: [fakeNode(down)] });
+
+			expect(await runUntilOver(worker, runId)).toBe("failed");
+
+			expect(await logsOf(runId)).toEqual([
+				{ node: 2, attempt: 1, source: "worker", level: "error", message: "Step failed", data: { errorCode: "HTTP_503", errorCategory: "server_error", error: "Service unavailable" } },
+			]);
+		});
+
+		it("stores a wait with its time, and its end, on the attempt that asked to wait", async () => {
+			const definition = workflow(
+				[
+					{ n: 1, kind: "manualTrigger" },
+					{ n: 2, kind: "delay", config: { duration: { amount: 5, unit: "minutes" } } },
+					{ n: 3, kind: "end" },
+				],
+				[
+					[1, "default", 2],
+					[2, "default", 3],
+				],
+			);
+			const runId = await startRun(definition, {});
+			const first = makeWorker();
+			while (await first.worker.runOnce());
+			expect(await runStatus(runId)).toBe("waiting");
+
+			const waits = { node: 2, attempt: 1, source: "worker", level: "info", message: "Step waits; it continues when its time has come", data: { resumeAt: expect.any(String) } };
+			const logs = await logsOf(runId);
+			expect(logs).toEqual([waits]);
+			const { resume_at: resumeAt } = (await t.pool.query("SELECT resume_at FROM step_executions WHERE run_id = $1 AND node_id = $2", [runId, id(2)])).rows[0];
+			expect(new Date(logs[0].data.resumeAt)).toEqual(resumeAt);
+
+			// Five minutes later, another worker.
+			await t.pool.query("UPDATE jobs SET available_at = NOW() WHERE available_at > NOW()");
+			const later = makeWorker();
+			expect(await runUntilOver(later.worker, runId)).toBe("succeeded");
+
+			expect(await logsOf(runId)).toEqual([waits, { node: 2, attempt: 1, source: "worker", level: "info", message: "Step continues; its wait is over", data: null }]);
+			// The worker's output says nothing of a wait that went as asked.
+			expect(first.workerLogs).toEqual([]);
+			expect(later.workerLogs).toEqual([]);
+		});
+
+		it("stores a lost lease for the worker that lost it, beside what the worker that took the step stored", async () => {
+			let releaseA: () => void = () => {};
+			let aIsExecuting: () => void = () => {};
+			const aStarted = new Promise<void>((resolve) => (aIsExecuting = resolve));
+			const node = fakeNode(async (_config, _input, context) => {
+				say(context, `attempt ${context.attempt} began`);
+				if (context.attempt === 1) {
+					aIsExecuting();
+					await new Promise<void>((resolve) => (releaseA = resolve));
+				}
+				return { type: "success", output: { attempt: context.attempt }, selectedPort: "default" };
+			});
+
+			const runId = await startRun(fakeFlow, {});
+			await assertWorkerSeesEveryRow(t);
+			// A worker whose renewals do not reach the database, and that does not know it.
+			const a = makeWorker({ nodes: [node], workerId: "worker-a", leaseSeconds: 0.3, store: storeOver({ renewLease: async () => ({ cancelRequested: false }) }) });
+			const b = makeWorker({ nodes: [node], workerId: "worker-b" });
+			expect(await b.worker.runOnce()).toBe(true); // the trigger step
+
+			const aRun = a.worker.runOnce();
+			await aStarted;
+			expect(await runUntilOver(b.worker, runId)).toBe("succeeded");
+			releaseA();
+			expect(await aRun).toBe(true);
+
+			// In the order they were written: at a renewal of the first worker, with the result of the second, and when the first found out.
+			expect(await logsOf(runId)).toEqual([
+				{ node: 2, attempt: 1, source: "node", level: "info", message: "attempt 1 began", data: null },
+				{ node: 2, attempt: 2, source: "node", level: "info", message: "attempt 2 began", data: null },
+				{ node: 2, attempt: 1, source: "worker", level: "warn", message: LOST, data: null },
+			]);
+			expect((await stepsOf(runId))[2].output_json).toEqual({ attempt: 2 });
+		});
+
+		it("keeps the batches an attempt wrote before its worker died", async () => {
+			let crash: () => void = () => {};
+			const crashed = new Promise<void>((resolve) => (crash = resolve));
+			const node = fakeNode(async (_config, input, context) => {
+				if (context.attempt === 1) {
+					say(context, "before the crash");
+					await crashed;
+					say(context, "after the crash");
+					// Never answers: there is nobody left to answer.
+					await new Promise(() => {});
+				}
+				say(context, "second attempt");
+				return { type: "success", output: input, selectedPort: "default" };
+			});
+
+			// A worker that reaches the database until it dies, and not after.
+			let dead = false;
+			const gone = <T>(): Promise<T> => Promise.reject(new Error("connection terminated"));
+			const store = storeOver({
+				renewLease: (lease, leaseSeconds) => (dead ? gone() : t.worker.db.renewLease(lease, leaseSeconds)),
+				appendStepLogs: (stepExecutionId, attemptNo, records) => (dead ? gone() : t.worker.db.appendStepLogs(stepExecutionId, attemptNo, records)),
+			});
+
+			const runId = await startRun(fakeFlow, {});
+			await assertWorkerSeesEveryRow(t);
+			const a = makeWorker({ nodes: [node], workerId: "worker-a", leaseSeconds: 0.3, store });
+			expect(await a.worker.runOnce()).toBe(true); // the trigger step
+			const aRun = a.worker.runOnce();
+
+			// The first renewal, a tenth of a second into the attempt, writes what the node logged so far.
+			const before = { node: 2, attempt: 1, source: "node", level: "info", message: "before the crash", data: null };
+			const deadline = Date.now() + 5_000;
+			while ((await logsOf(runId)).length === 0 && Date.now() < deadline) await sleep(10);
+			expect(await logsOf(runId)).toEqual([before]);
+			// Nothing else of the attempt is written yet: it is still running.
+			const steps = await stepsOf(runId);
+			expect(await attemptsOf(steps[2].id)).toEqual([{ attempt_no: 1, status: "running", error_code: null, error_category: null }]);
+
+			dead = true;
+			crash();
+			expect(await aRun).toBe(true);
+
+			// The lease runs out, and another worker takes the step.
+			const b = makeWorker({ nodes: [node], workerId: "worker-b" });
+			expect(await runUntilOver(b.worker, runId)).toBe("succeeded");
+
+			expect(await logsOf(runId)).toEqual([before, { node: 2, attempt: 2, source: "node", level: "info", message: "second attempt", data: null }]);
+			// What the first worker could not write is on its output: the node's later record, and that the lease ended.
+			expect(a.workerLogs.filter((entry) => entry.message === DROPPED)).toMatchObject([{ level: "warn", workerId: "worker-a", stepExecutionId: steps[2].id, attempt: 1, records: 2 }]);
+		});
+
+		it("stores 100 records of a node per attempt, then one that says the rest was cut", async () => {
+			const chatty = fakeNode(async (_config, input, context) => {
+				for (let n = 1; n <= 150; n++) say(context, `record ${n}`);
+				return { type: "success", output: input, selectedPort: "default" };
+			});
+			const runId = await startRun(fakeFlow, {});
+			const { worker, nodeLogs } = makeWorker({ nodes: [chatty] });
+
+			expect(await runUntilOver(worker, runId)).toBe("succeeded");
+
+			const logs = await logsOf(runId);
+			expect(logs).toHaveLength(101);
+			expect(logs.slice(0, 100).map((entry) => entry.message)).toEqual(Array.from({ length: 100 }, (_, n) => `record ${n + 1}`));
+			expect(logs[100]).toEqual({ node: 2, attempt: 1, source: "worker", level: "warn", message: expect.stringContaining("more than 100 records"), data: null });
+			// stdout got every record.
+			expect(nodeLogs).toHaveLength(150);
+		});
+
+		it("does not fail a step whose log cannot be written: the run goes on, and the worker's output says what was lost", async () => {
+			const runId = await startRun(auditFlow, { user: "ada", amount: 250 });
+			const { worker, workerLogs } = makeWorker({ store: storeOver({ appendStepLogs: () => Promise.reject(new Error("connection terminated")) }) });
+
+			expect(await runUntilOver(worker, runId)).toBe("succeeded");
+
+			expect(await statusesOf(runId)).toEqual({ 1: "succeeded", 2: "succeeded", 3: "succeeded" });
+			expect(await logsOf(runId)).toEqual([]);
+			const stepId = (await stepsOf(runId))[2].id;
+			expect(workerLogs).toEqual([
+				{ level: "warn", message: KEPT, workerId: worker.workerId, stepExecutionId: stepId, attempt: 1, records: 1, error: "connection terminated" },
+				{ level: "warn", message: DROPPED, workerId: worker.workerId, stepExecutionId: stepId, attempt: 1, records: 1, error: "connection terminated" },
+			]);
+		});
+
+		it("stores a record with text the database cannot hold as it is: half a surrogate pair, and a NUL character", async () => {
+			const odd = fakeNode(async (_config, input, context) => {
+				context.logger.log({ level: "info", message: "half \ud83d and \u0000", data: { text: "a\ud83d", nul: "b\u0000c" }, runId: context.runId, nodeId: context.nodeId, attempt: context.attempt });
+				say(context, "the record after it");
+				return { type: "success", output: input, selectedPort: "default" };
+			});
+			const runId = await startRun(fakeFlow, {});
+			const { worker, workerLogs } = makeWorker({ nodes: [odd] });
+
+			expect(await runUntilOver(worker, runId)).toBe("succeeded");
+
+			expect(await logsOf(runId)).toEqual([
+				{ node: 2, attempt: 1, source: "node", level: "info", message: "half � and \\u0000", data: { text: "a�", nul: "b\\u0000c" } },
+				{ node: 2, attempt: 1, source: "node", level: "info", message: "the record after it", data: null },
+			]);
+			expect(workerLogs).toEqual([]);
 		});
 	});
 });

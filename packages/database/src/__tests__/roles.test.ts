@@ -140,6 +140,7 @@ describe.skipIf(!url)("database roles", () => {
 			sessions: { api: [], worker: [] },
 			step_attempts: { api: ["SELECT", "UPDATE"], worker: ["INSERT", "SELECT", "UPDATE"] },
 			step_executions: { api: ["INSERT", "SELECT", "UPDATE"], worker: ["INSERT", "SELECT", "UPDATE"] },
+			step_logs: { api: ["SELECT"], worker: ["INSERT"] },
 			trigger_deliveries: { api: ["INSERT", "SELECT", "UPDATE"], worker: [] },
 			users: { api: [], worker: [] },
 			workflow_drafts: { api: ["INSERT", "SELECT", "UPDATE"], worker: [] },
@@ -519,8 +520,8 @@ describe.skipIf(!url)("database roles", () => {
 	// table is closed to it. Each change is made by the owner of the tables in
 	// a transaction that is rolled back, and the check is run in it as the role.
 	describe("checkRole and the policies of migration 008", () => {
-		const WORKER_TABLES = ["workflow_versions", "draft_snapshots", "runs", "step_executions", "step_attempts", "jobs"];
-		const API_TABLES = ["workflows", "workflow_drafts", "workflow_versions", "draft_snapshots", "runs", "trigger_deliveries", "step_executions", "step_attempts", "jobs"];
+		const WORKER_TABLES = ["workflow_versions", "draft_snapshots", "runs", "step_executions", "step_attempts", "step_logs", "jobs"];
+		const API_TABLES = ["workflows", "workflow_drafts", "workflow_versions", "draft_snapshots", "runs", "trigger_deliveries", "step_executions", "step_attempts", "step_logs", "jobs"];
 
 		/** What `checkRole` tells `role` after `change`, which is taken back. */
 		async function toldAfter(role: string, ...changes: string[]): Promise<string[]> {

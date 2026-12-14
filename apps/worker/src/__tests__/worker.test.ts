@@ -13,6 +13,7 @@ import {
 	type ParkStepResult,
 	type RenewedLease,
 	type StepContext,
+	type StepLogInput,
 } from "@tinyflow/database";
 import { NodeRegistry } from "@tinyflow/engine";
 import { registerBuiltinNodes } from "@tinyflow/nodes";
@@ -67,6 +68,11 @@ class FakeStore implements WorkerStore {
 	/** How often a renewal was asked for, the ones that failed included. */
 	renewals = 0;
 
+	/** The batches that were written to the log of the step. */
+	logged: Array<{ stepExecutionId: string; attemptNo: number; records: StepLogInput[] }> = [];
+	/** How often a batch was to be written, the ones that failed included. */
+	logWrites = 0;
+
 	constructor(public context: StepContext) {}
 
 	async claimJob(): Promise<Job | null> {
@@ -109,6 +115,12 @@ class FakeStore implements WorkerStore {
 		if (this.errors.renewLease) throw this.errors.renewLease;
 		this.renewed.push({ lease, leaseSeconds });
 		return this.renewal;
+	}
+
+	async appendStepLogs(stepExecutionId: string, attemptNo: number, records: StepLogInput[]): Promise<void> {
+		this.logWrites++;
+		if (this.errors.appendStepLogs) throw this.errors.appendStepLogs;
+		this.logged.push({ stepExecutionId, attemptNo, records });
 	}
 }
 
@@ -1554,5 +1566,432 @@ describe("WorkflowWorker — shutdown", () => {
 		} finally {
 			vi.useRealTimers();
 		}
+	});
+});
+
+describe("WorkflowWorker — the log of a step (decisions F15 and F22)", () => {
+	/** A record of the node as it is written to the log of its step. */
+	const fromNode = (message: string, data: unknown = null, level = "info") => ({ source: "node", level, message, data, ageMs: expect.any(Number) });
+	/** A record of the worker's own. */
+	const fromWorker = (level: string, message: unknown, data: unknown = null) => ({ source: "worker", level, message, data, ageMs: expect.any(Number) });
+
+	const LOST = expect.stringContaining("no longer holds");
+
+	/** Logs a record without data, as a node does. */
+	const say = (context: NodeExecutionContext, message: string) => context.logger.log({ level: "info", message, data: null, runId: context.runId, nodeId: context.nodeId, attempt: context.attempt });
+
+	/** A node that logs, runs until the test lets it answer, and logs again. */
+	function talking(options: { heedsSignal?: boolean } = {}) {
+		const node = hanging(options);
+		const execute: NodeDefinition["execute"] = async (config, input, context) => {
+			say(context, "before");
+			const result = await node.execute(config, input, context);
+			say(context, "after");
+			return result;
+		};
+		return { ...node, execute };
+	}
+
+	/** The step of the Log node of the order workflow. */
+	const auditStep = (options: Partial<SetupOptions> = {}) =>
+		setup({
+			node: 4,
+			input: { total: 250, password: "hunter2" },
+			outputs: [
+				[1, { amount: 250, user: "ada" }],
+				[2, { total: 250 }],
+				[3, { total: 250 }],
+			],
+			...options,
+		});
+
+	/** The messages of every batch that was written. */
+	const messagesOf = (store: FakeStore) => store.logged.map((batch) => batch.records.map((entry) => entry.message));
+
+	describe("what a node logs", () => {
+		it("writes what the Log node logged for the step and the attempt, sanitized, before it stores the result", async () => {
+			const { store, worker, nodeLogs } = auditStep({ attemptNo: 2 });
+			const writtenBefore: number[] = [];
+			const completeStep = store.completeStep.bind(store);
+			store.completeStep = async (params) => {
+				writtenBefore.push(store.logged.length);
+				return completeStep(params);
+			};
+
+			await worker.runOnce();
+
+			expect(store.logged).toEqual([{ stepExecutionId: "step-1", attemptNo: 2, records: [fromNode("large order from ada", { total: 250, password: "[REDACTED]" })] }]);
+			expect(store.completed).toHaveLength(1);
+			expect(writtenBefore).toEqual([1]);
+			// stdout keeps receiving the record, as the node logged it.
+			expect(nodeLogs).toEqual([{ level: "info", message: "large order from ada", data: { total: 250, password: "[REDACTED]" }, runId: "run-1", nodeId: id(4), attempt: 2 }]);
+		});
+
+		it("asks for no write for a step that logs nothing and succeeds", async () => {
+			const { store, worker } = setup({ node: 1, input: { amount: 250 } });
+			await worker.runOnce();
+
+			expect(store.completed).toHaveLength(1);
+			expect(store.logWrites).toBe(0);
+		});
+
+		it("writes what the node logged before it stores a failure, then what it decided", async () => {
+			const { store, worker } = setupFake(async (_config, _input, context) => {
+				say(context, "about to fail");
+				throw failure("HTTP_500", "server_error", "Internal error");
+			});
+			const writtenBefore: number[] = [];
+			const failStep = store.failStep.bind(store);
+			store.failStep = async (params) => {
+				writtenBefore.push(store.logged.length);
+				return failStep(params);
+			};
+
+			await worker.runOnce();
+
+			expect(messagesOf(store)).toEqual([["about to fail"], ["Step failed"]]);
+			expect(writtenBefore).toEqual([1]);
+		});
+
+		it("stores 100 records of a node per attempt, then one that says the rest was cut; stdout gets them all", async () => {
+			const { store, worker, nodeLogs } = setupFake(async (_config, input, context) => {
+				for (let n = 1; n <= 150; n++) say(context, `record ${n}`);
+				return { type: "success", output: input, selectedPort: "default" };
+			});
+			await worker.runOnce();
+
+			const records = store.logged.flatMap((batch) => batch.records);
+			expect(records).toHaveLength(101);
+			expect(records[99]).toEqual(fromNode("record 100"));
+			expect(records[100]).toEqual(fromWorker("warn", expect.stringContaining("more than 100 records")));
+			expect(nodeLogs).toHaveLength(150);
+			expect(store.completed).toHaveLength(1);
+		});
+	});
+
+	describe("in batches", () => {
+		beforeEach(() => {
+			vi.useFakeTimers();
+		});
+
+		afterEach(() => {
+			vi.useRealTimers();
+		});
+
+		it("writes a batch with each renewal of the lease while the node runs, and the rest before the result", async () => {
+			const node = talking();
+			const { store, worker } = setupFake(node.execute);
+			const running = worker.runOnce();
+			await node.started();
+
+			await vi.advanceTimersByTimeAsync(9_999);
+			expect(store.logged).toEqual([]);
+			await vi.advanceTimersByTimeAsync(1);
+			// Nothing is recorded for the step yet: a worker that dies now leaves this much of the attempt behind.
+			expect(store.logged).toEqual([{ stepExecutionId: "step-1", attemptNo: 1, records: [fromNode("before")] }]);
+			expect(store.completed).toEqual([]);
+
+			// A renewal with nothing new to write asks for no write.
+			await vi.advanceTimersByTimeAsync(20_000);
+			expect(store.renewed).toHaveLength(3);
+			expect(store.logWrites).toBe(1);
+
+			node.release();
+			expect(await running).toBe(true);
+			expect(messagesOf(store)).toEqual([["before"], ["after"]]);
+			expect(store.completed).toHaveLength(1);
+		});
+
+		it("writes no batch at a renewal that was not answered", async () => {
+			const node = talking();
+			const { store, worker } = setupFake(node.execute, { worker: { errorBackoffMs: 1_000 } });
+			store.errors.renewLease = new Error("connection terminated");
+			const running = worker.runOnce();
+			await node.started();
+
+			await vi.advanceTimersByTimeAsync(15_000);
+			expect(store.renewals).toBeGreaterThan(1);
+			expect(store.logWrites).toBe(0);
+
+			store.errors.renewLease = undefined;
+			await vi.advanceTimersByTimeAsync(1_000);
+			expect(messagesOf(store)).toEqual([["before"]]);
+
+			node.release();
+			await running;
+		});
+
+		it("writes what the node logged and that the lease was lost, when a renewal finds it lost", async () => {
+			const node = talking();
+			const { store, worker } = setupFake(node.execute, { attemptNo: 3 });
+			store.renewal = null;
+			const running = worker.runOnce();
+			await node.started();
+
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(await running).toBe(true);
+
+			expect(store.logged).toEqual([{ stepExecutionId: "step-1", attemptNo: 3, records: [fromNode("before"), fromWorker("warn", LOST)] }]);
+			expect(store.completed).toEqual([]);
+			expect(store.failed).toEqual([]);
+		});
+
+		it("writes that the lease ended when it could not be renewed in time", async () => {
+			const node = talking();
+			const { store, worker } = setupFake(node.execute);
+			store.errors.renewLease = new Error("connection terminated");
+			const running = worker.runOnce();
+			await node.started();
+
+			await vi.advanceTimersByTimeAsync(30_000);
+			expect(await running).toBe(true);
+
+			expect(store.logged).toEqual([{ stepExecutionId: "step-1", attemptNo: 1, records: [fromNode("before"), fromWorker("warn", expect.stringContaining("lease ended"))] }]);
+		});
+
+		it("writes a cancel that stopped the node", async () => {
+			const node = talking();
+			const { store, worker } = setupFake(node.execute);
+			store.renewal = { cancelRequested: true };
+			const running = worker.runOnce();
+			await node.started();
+
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(await running).toBe(true);
+
+			expect(store.logged.map((batch) => batch.records)).toEqual([
+				[fromNode("before")],
+				[fromWorker("info", "Step stopped; its run was canceled", { errorCode: "ATTEMPT_CANCELED", errorCategory: "canceled" })],
+			]);
+		});
+
+		it("does not store what a node logs after its attempt has ended; stdout still gets it", async () => {
+			const node = talking({ heedsSignal: false });
+			const { store, worker, nodeLogs } = setupFake(node.execute);
+			store.renewal = { cancelRequested: true };
+			const running = worker.runOnce();
+			await node.started();
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(await running).toBe(true);
+			const written = store.logWrites;
+
+			// The node ignored its signal, and answers when nobody listens any more.
+			node.release();
+			await vi.advanceTimersByTimeAsync(60_000);
+
+			expect(nodeLogs.map((entry) => entry.message)).toEqual(["before", "after"]);
+			expect(messagesOf(store).flat()).not.toContain("after");
+			expect(store.logWrites).toBe(written);
+		});
+	});
+
+	describe("what the worker decides about an attempt", () => {
+		const FIVE_MINUTES_MS = 5 * 60 * 1000;
+		const delaying: NodeDefinition["execute"] = async (_config, input) => ({ type: "wait", output: input, delayMs: FIVE_MINUTES_MS });
+
+		it("writes a retry and its time", async () => {
+			const { store, worker, workerLogs } = setupFake(down, { defaultRetry: RETRYING, attemptNo: 2 });
+			await worker.runOnce();
+
+			expect(store.logged).toEqual([
+				{
+					stepExecutionId: "step-1",
+					attemptNo: 2,
+					records: [fromWorker("warn", "Step failed; it will be retried", { errorCode: "HTTP_503", errorCategory: "server_error", error: "Service unavailable", retryAt: "2026-12-10T12:00:00.000Z" })],
+				},
+			]);
+			// stdout says what it said before.
+			expect(workerLogs).toEqual([
+				{
+					level: "warn",
+					message: "Step failed; it will be retried",
+					workerId: "w1",
+					stepExecutionId: "step-1",
+					attempt: 2,
+					errorCode: "HTTP_503",
+					errorCategory: "server_error",
+					error: "Service unavailable",
+					retryAt: "2026-12-10T12:00:00.000Z",
+				},
+			]);
+		});
+
+		it("writes a failure for good, without a time", async () => {
+			const { store, worker } = setupFake(down);
+			await worker.runOnce();
+
+			expect(store.logged.map((batch) => batch.records)).toEqual([[fromWorker("error", "Step failed", { errorCode: "HTTP_503", errorCategory: "server_error", error: "Service unavailable" })]]);
+		});
+
+		it("writes a failure for good when the database schedules no retry", async () => {
+			const { store, worker } = setupFake(down, { defaultRetry: RETRYING });
+			store.retryAt = null;
+			await worker.runOnce();
+
+			expect(store.logged.map((batch) => batch.records)).toEqual([[fromWorker("error", "Step failed", { errorCode: "HTTP_503", errorCategory: "server_error", error: "Service unavailable" })]]);
+		});
+
+		it("writes the failure of a step that was not begun: the run had outlived its life", async () => {
+			const { store, worker } = setupFake(down, { runExpired: true });
+			await worker.runOnce();
+
+			expect(store.logged.map((batch) => batch.records)).toEqual([[fromWorker("error", "Step failed", { errorCode: "RUN_LIFETIME_EXCEEDED", errorCategory: "expired", error: expect.stringContaining("lifetime") })]]);
+		});
+
+		it("writes a wait and the time it ends, and says nothing of it on stdout", async () => {
+			const { store, worker, workerLogs } = setupFake(delaying);
+			await worker.runOnce();
+
+			expect(store.logged).toEqual([{ stepExecutionId: "step-1", attemptNo: 1, records: [fromWorker("info", "Step waits; it continues when its time has come", { resumeAt: "2026-12-10T12:05:00.000Z" })] }]);
+			expect(workerLogs).toEqual([]);
+		});
+
+		it("writes a wait that would end after the life of the run as the failure it is", async () => {
+			const { store, worker } = setupFake(delaying);
+			store.parking = { status: "expired" };
+			await worker.runOnce();
+
+			expect(store.logged.map((batch) => batch.records)).toEqual([[fromWorker("error", "Step failed", { errorCode: "RUN_LIFETIME_EXCEEDED", errorCategory: "expired", error: expect.stringContaining("lifetime") })]]);
+		});
+
+		it("writes nothing about a wait when the run was over or canceled in the meantime", async () => {
+			const { store, worker } = setupFake(delaying);
+			store.parking = { status: "closed" };
+			await worker.runOnce();
+
+			expect(store.logWrites).toBe(0);
+		});
+
+		it("writes the end of a wait before it finishes the step, on the attempt that asked to wait, and says nothing of it on stdout", async () => {
+			const { store, worker, workerLogs } = setupFake(down, { attemptNo: 2, resume: { output: { kept: true } } });
+			const writtenBefore: number[] = [];
+			const completeStep = store.completeStep.bind(store);
+			store.completeStep = async (params) => {
+				writtenBefore.push(store.logged.length);
+				return completeStep(params);
+			};
+
+			await worker.runOnce();
+
+			expect(store.logged).toEqual([{ stepExecutionId: "step-1", attemptNo: 2, records: [fromWorker("info", "Step continues; its wait is over")] }]);
+			expect(writtenBefore).toEqual([1]);
+			expect(workerLogs).toEqual([]);
+		});
+
+		it("writes the end of a wait and the failure of a step that cannot continue", async () => {
+			const { store, worker } = setupFake(down, { node: 42, resume: { output: 5 } });
+			await worker.runOnce();
+
+			expect(messagesOf(store)).toEqual([["Step continues; its wait is over"], ["Step failed"]]);
+		});
+
+		it("writes that the job was lost when the result is refused because another worker holds it", async () => {
+			const { store, worker } = auditStep();
+			store.errors.completeStep = new FencingError("job is held by w2");
+			await worker.runOnce();
+
+			// The other worker's name stays out of the log of the step.
+			expect(store.logged.map((batch) => batch.records)).toEqual([[fromNode("large order from ada", { total: 250, password: "[REDACTED]" })], [fromWorker("warn", "Worker no longer holds the job; its result was dropped")]]);
+		});
+
+		it("writes nothing for a job that was lost before its attempt began: there is no attempt to write it for", async () => {
+			const { store, worker } = auditStep();
+			store.errors.beginAttempt = new FencingError("job is held by w2");
+			await worker.runOnce();
+
+			expect(store.logWrites).toBe(0);
+		});
+
+		it("writes nothing for a job whose run finished before the step could start", async () => {
+			const { store, worker } = auditStep();
+			store.attempt = null;
+			await worker.runOnce();
+
+			expect(store.logWrites).toBe(0);
+		});
+
+		it("writes nothing about a storage error: it is the worker's, not the step's", async () => {
+			const { store, worker } = setup({ node: 1, input: {} });
+			store.errors.completeStep = new Error("connection terminated");
+
+			await expect(worker.runOnce()).rejects.toThrow("connection terminated");
+			expect(store.logWrites).toBe(0);
+		});
+	});
+
+	describe("a write that fails", () => {
+		const reported = (message: string, records: number) => ({ level: "warn", message, workerId: "w1", stepExecutionId: "step-1", attempt: 1, records, error: "connection terminated" });
+		const KEPT = "Step log could not be written; its records are kept for the next batch";
+		const DROPPED = "Step log could not be written; its records were dropped";
+
+		it("does not fail the step: the result is stored, and stdout says what happened", async () => {
+			const { store, worker, workerLogs } = auditStep();
+			store.errors.appendStepLogs = new Error("connection terminated");
+
+			expect(await worker.runOnce()).toBe(true);
+
+			expect(store.completed).toHaveLength(1);
+			expect(store.failed).toEqual([]);
+			expect(store.logged).toEqual([]);
+			// Tried before the result and once more after it.
+			expect(workerLogs).toEqual([reported(KEPT, 1), reported(DROPPED, 1)]);
+		});
+
+		it("does not change what is recorded for a step that failed", async () => {
+			const { store, worker, workerLogs } = setupFake(down, { defaultRetry: RETRYING });
+			store.errors.appendStepLogs = new Error("connection terminated");
+
+			expect(await worker.runOnce()).toBe(true);
+
+			expect(store.failed).toHaveLength(1);
+			expect(workerLogs.map((entry) => entry.message)).toEqual(["Step failed; it will be retried", DROPPED]);
+		});
+
+		it("writes the records with the next batch when the database answers again", async () => {
+			const { store, worker, workerLogs } = setupFake(async (_config, _input, context) => {
+				say(context, "about to fail");
+				throw failure("HTTP_500", "server_error", "Internal error");
+			});
+			store.errors.appendStepLogs = new Error("connection terminated");
+			const failStep = store.failStep.bind(store);
+			store.failStep = async (params) => {
+				store.errors.appendStepLogs = undefined;
+				return failStep(params);
+			};
+
+			await worker.runOnce();
+
+			expect(messagesOf(store)).toEqual([["about to fail", "Step failed"]]);
+			expect(workerLogs.map((entry) => entry.message)).toEqual([KEPT, "Step failed"]);
+		});
+
+		it("reports the error without what looks like a secret in it", async () => {
+			const { store, worker, workerLogs } = auditStep();
+			store.errors.appendStepLogs = new Error("could not connect to postgres://tinyflow:hunter2@db/tinyflow");
+			await worker.runOnce();
+
+			expect(workerLogs).toHaveLength(2);
+			for (const entry of workerLogs) expect(JSON.stringify(entry)).not.toContain("hunter2");
+		});
+
+		it("does not turn a lost job into anything else", async () => {
+			const { store, worker, workerLogs } = auditStep();
+			store.errors.appendStepLogs = new Error("connection terminated");
+			store.errors.completeStep = new FencingError("job is held by w2");
+
+			expect(await worker.runOnce()).toBe(true);
+
+			expect(store.failed).toEqual([]);
+			expect(workerLogs.map((entry) => entry.message)).toEqual([KEPT, "Worker no longer holds the job; its result was dropped", DROPPED]);
+			expect(workerLogs[2]).toMatchObject({ records: 2 });
+		});
+
+		it("does not hide a storage error of the result", async () => {
+			const { store, worker } = auditStep();
+			store.errors.appendStepLogs = new Error("the log is unreachable");
+			store.errors.completeStep = new Error("connection terminated");
+
+			await expect(worker.runOnce()).rejects.toThrow("connection terminated");
+		});
 	});
 });

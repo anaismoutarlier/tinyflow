@@ -5,7 +5,7 @@ title: TinyFlow — Database Tables and Relations
 
 # TinyFlow Database Diagram
 
-Every table of the PostgreSQL database, every foreign key between them, every function, and every policy of row-level security, as the database stands after migrations `001_initial.sql` to `010_waiting_steps.sql` (`packages/database/migrations/`).
+Every table of the PostgreSQL database, every foreign key between them, every function, and every policy of row-level security, as the database stands after migrations `001_initial.sql` to `011_step_logs.sql` (`packages/database/migrations/`).
 
 > **Keep this file current.** Any change to the database (a new migration, a table, a column, a foreign key, a unique key, a check, an index, a function, a policy) updates this diagram and the tables below it in the same piece of work. The line above names the last migration the file reflects.
 
@@ -121,6 +121,19 @@ erDiagram
         timestamptz created_at "nullable"
     }
 
+    step_logs {
+        bigint id PK "identity; larger for a later record"
+        uuid owner_id FK "the owner of the step"
+        uuid run_id "the run of the step; a copy, no key"
+        uuid step_execution_id FK
+        integer attempt_no "the attempt the record was made in"
+        varchar source "node or worker"
+        varchar level "debug, info, warn or error"
+        text message
+        jsonb data "nullable"
+        timestamptz created_at "default now"
+    }
+
     jobs {
         uuid id PK
         uuid step_execution_id FK, UK "one job per step"
@@ -171,6 +184,7 @@ erDiagram
     runs ||--o{ step_executions : "run_id"
     runs |o--o{ trigger_deliveries : "run_id"
     step_executions ||--o{ step_attempts : "step_execution_id"
+    step_executions ||--o{ step_logs : "step_execution_id, owner_id"
     step_executions ||--o| jobs : "step_execution_id"
 ```
 
@@ -182,13 +196,23 @@ Migration 005 also creates the database roles `tinyflow_api` and `tinyflow_worke
 
 Migration 007 takes the API's privileges on `users` and `sessions` away again: one on `users`, four on `sessions`, so the 46 privileges of the two roles are 41. No service role has a privilege on either table since. The API reaches them through the five [functions](#functions) further down. The table in §12.1 shows the privileges as they are since.
 
-Since migration 006 every table that holds a user's data has an `owner_id`. On `workflows`, `sessions` and `credentials` it points at `users`. On the eight tables below `workflows` it is the second column of a key to the row above (`…_same_owner` under [Foreign keys](#foreign-keys)), so a row always has the owner of its workflow. These keys follow the lines that are drawn and have no line of their own. A migration that adds a table with a user's data gives it an `owner_id` and such a key. Why each row names its owner is in [PHASE_3_PLAN.md](PHASE_3_PLAN.md) (decision R1).
+Since migration 006 every table that holds a user's data has an `owner_id`. On `workflows`, `sessions` and `credentials` it points at `users`. On the nine tables below `workflows` (eight since migration 006, `step_logs` since 011) it is the second column of a key to the row above (`…_same_owner` under [Foreign keys](#foreign-keys)), so a row always has the owner of its workflow. These keys follow the lines that are drawn and have no line of their own; the key of `step_logs` is the line that is drawn, as the table has no other. A migration that adds a table with a user's data gives it an `owner_id` and such a key. Why each row names its owner is in [PHASE_3_PLAN.md](PHASE_3_PLAN.md) (decision R1).
 
 Since migration 008 the `owner_id` is what the database itself compares: the API's role reaches the rows of the user its transaction has stated, and no others. Policies are not drawn here; they are under [Row-level security](#row-level-security) at the end of this file.
 
 Migration 009 adds two columns to `step_attempts` and nothing else: no table, no key, no index, no grant, no policy. `error_category` says what kind of failure ended the attempt (`timeout`, `network`, `validation`, …; the list is `ErrorCategorySchema` in `packages/schemas`), and the retry policy of the step's node answers to it. `retry_at` is the time the step is tried again, and is empty for a failure that no retry followed. The database computes that time from its own clock and a delay the worker hands over, in the statement that closes the attempt, and copies it to `jobs.available_at`. Attempts that failed before the migration have the category `unknown`, or `abandoned` where their code is `ATTEMPT_ABANDONED`. Why: [PHASE_4_PLAN.md](PHASE_4_PLAN.md) (decisions F17, F19, and F43).
 
 Migration 010 adds one column to `step_executions` and nothing else: no table, no key, no index, no grant, no policy. `resume_at` is the time a step that waits continues. A step whose node asked to wait (the Delay node) has the status `waiting`, a new value of `step_executions.status` that needs no change to the column: its attempt is closed as succeeded, its output is stored, and its job is not due before that time. The database computes the time from its own clock, in the statement that parks the step, and copies it to `jobs.available_at`; a time in the past is stored as the moment of that statement. The column is empty for a step that never waited, and it keeps its value once the step has continued. Why: [PHASE_4_PLAN.md](PHASE_4_PLAN.md) (decision F21).
+
+Migration 011 adds the table `step_logs`: what a step said while it ran. A row is one record of one attempt of a step, written by the step's node (`source` is `node`) or by the worker about the attempt (`worker`: a retry and its time, a wait and its end, a failure, a cancel, a lost job). The worker writes the records a batch at a time, in one statement per batch, and nothing changes a record afterwards.
+
+- **`id`** is an identity column, a number that only grows. The log of a run is read in the order of the `id`, a page at a time, and the index `idx_step_logs_run` on `(run_id, id)` serves exactly that. It is `BY DEFAULT`, not `ALWAYS`, so that a row can be copied as it is; no service role has a statement that names it.
+- **`run_id`** is a copy of the step's run, kept on the row for that index. It has no key of its own: the statement that writes a batch takes it from the step, and a step does not change its run.
+- **`attempt_no`** has no key either. The end of a wait is a record of the attempt that asked to wait, and a record may arrive for an attempt whose worker lost the job since.
+- **`created_at`** is the database's own time: the worker hands over how long ago a record was made, and the statement takes that from its `NOW()`.
+- **Grants and policies.** `SELECT` for `tinyflow_api`, `INSERT` for `tinyflow_worker`, and nothing else: the 41 privileges of the two roles are 43 (28 and 15). Each role has its policy, listed under [Row-level security](#row-level-security). The table of privileges in [system-design.md §12.1](system-design.md#121-database-access) gets its row with the other documents of Phase 4.
+
+Why: [PHASE_4_PLAN.md](PHASE_4_PLAN.md) (decisions F15 and F22).
 
 ## Foreign keys
 
@@ -220,17 +244,18 @@ Migration 010 adds one column to `step_executions` and nothing else: no table, n
 | `step_executions (run_id, owner_id)` | `runs (id, owner_id)` | cascade | `step_executions_same_owner`: the step has the owner of its run. |
 | `step_attempts (step_execution_id, owner_id)` | `step_executions (id, owner_id)` | cascade | `step_attempts_same_owner`: the attempt has the owner of its step. |
 | `jobs (step_execution_id, owner_id)` | `step_executions (id, owner_id)` | cascade | `jobs_same_owner`: the job has the owner of its step. |
+| `step_logs (step_execution_id, owner_id)` | `step_executions (id, owner_id)` | cascade | `step_logs_same_owner` (migration 011): the record has the owner of its step. The only foreign key of the table. |
 
 "Refused" is PostgreSQL's default (`NO ACTION`): the referenced row cannot be deleted while a row still points at it.
 
-The eight `…_same_owner` keys (migration 006) stand beside the single-column key to the same row and delete as that one does. None of them follows an update.
+The eight `…_same_owner` keys of migration 006 stand beside the single-column key to the same row and delete as that one does. `step_logs_same_owner` stands alone. None of the nine follows an update.
 
 What follows from the table:
 
 - A workflow that has a run cannot be deleted. The delete would cascade to its versions and snapshots, and `runs` refuses to lose any of the three. The API archives workflows (`workflows.archived_at`) and has no delete.
-- A run cannot be deleted while a trigger delivery names it. Deleting a run removes its steps, their attempts and their jobs, and clears `rerun_of_run_id` on its reruns.
+- A run cannot be deleted while a trigger delivery names it. Deleting a run removes its steps, their attempts, their log records and their jobs, and clears `rerun_of_run_id` on its reruns.
 - A user who owns a workflow, a credential or another user cannot be deleted. Deleting a user removes that user's sessions.
-- A draft, a version, a snapshot, a run, a trigger delivery, a step, an attempt and a job have the owner of their workflow, whichever database role writes them: a row with another owner, or with none, is refused. The owner of such a row cannot be changed, and a workflow cannot be handed to another user while a row hangs off it. Nothing in TinyFlow changes an owner.
+- A draft, a version, a snapshot, a run, a trigger delivery, a step, an attempt, a log record and a job have the owner of their workflow, whichever database role writes them: a row with another owner, or with none, is refused. The owner of such a row cannot be changed, and a workflow cannot be handed to another user while a row hangs off it. Nothing in TinyFlow changes an owner.
 
 ## Constraints
 
@@ -248,11 +273,13 @@ Unique keys over several columns, and checks. A diagram cannot show these.
 | `step_executions` | `uq_step_executions_run_node UNIQUE (run_id, node_id)` | One step per node per run. |
 | `step_attempts` | `uq_step_attempts_execution_attempt UNIQUE (step_execution_id, attempt_no)` | Attempt numbers are a sequence per step. |
 | `jobs` | `uq_jobs_step_execution UNIQUE (step_execution_id)` | One job per step. |
+| `step_logs` | `step_logs_source_check CHECK (source IN ('node', 'worker'))` | Who wrote the record: the step's node, or the worker about the attempt. |
+| `step_logs` | `step_logs_level_check CHECK (level IN ('debug', 'info', 'warn', 'error'))` | The log is read through a filter on the level; a value the filter does not know would be a record no reader finds. |
 | `trigger_deliveries` | `UNIQUE (workflow_id, source, delivery_id)` | A delivery that arrives twice starts one run. |
 | `users` | `UNIQUE (username)` | |
 | `sessions` | `UNIQUE (token_hash)` | |
 
-Not enforced by the database: the values of the `status` columns and of `step_attempts.error_category` (plain `varchar`), and that every workflow has a draft (migration 004 added the missing ones, and the application creates the draft together with the workflow).
+Not enforced by the database: the values of the `status` columns and of `step_attempts.error_category` (plain `varchar`), that every workflow has a draft (migration 004 added the missing ones, and the application creates the draft together with the workflow), and that `step_logs.run_id` and `step_logs.attempt_no` name the run and an attempt of the record's step (the statement that writes a batch reads the run from the step, and the worker states the attempt it has begun).
 
 ## Other indexes
 
@@ -269,6 +296,7 @@ Not enforced by the database: the values of the `status` columns and of `step_at
 | `step_executions` | `idx_step_executions_run_id` | `run_id` |
 | `step_attempts` | `idx_step_attempts_step_execution_id` | `step_execution_id` |
 | `step_attempts` | `idx_step_attempts_status` | `status` |
+| `step_logs` | `idx_step_logs_run` | `run_id, id` |
 | `jobs` | `idx_jobs_available_lease` | `available_at, lease_expires_at` |
 | `jobs` | `idx_jobs_claimed_by` | `claimed_by` |
 | `trigger_deliveries` | `idx_trigger_deliveries_workflow` | `workflow_id` |
@@ -301,7 +329,7 @@ A token hash is compared as the type of the column (`char(64)`), so that the uni
 
 ## Row-level security
 
-Since migration 008 PostgreSQL decides for every row whether a service role reaches it. Row-level security is on for the twelve tables that have an `owner_id`. On such a table a role reaches a row only through a policy written for that role, and no row where it has none. This holds for every statement the role sends, whatever its `WHERE` says.
+Since migration 008 PostgreSQL decides for every row whether a service role reaches it. Row-level security is on for the thirteen tables that have an `owner_id`: twelve since migration 008, and `step_logs` since the migration that created it (011). On such a table a role reaches a row only through a policy written for that role, and no row where it has none. This holds for every statement the role sends, whatever its `WHERE` says.
 
 | Table | `tinyflow_api` | `tinyflow_worker` |
 | --- | --- | --- |
@@ -316,6 +344,7 @@ Since migration 008 PostgreSQL decides for every row whether a service role reac
 | `runs` | `api_own_rows` | `worker_all_rows` |
 | `step_executions` | `api_own_rows` | `worker_all_rows` |
 | `step_attempts` | `api_own_rows` | `worker_all_rows` |
+| `step_logs` | `api_own_rows` | `worker_all_rows` |
 | `jobs` | `api_own_rows` | `worker_all_rows` |
 
 `login_failures` and `schema_migrations` hold no user's data and have no row-level security.
@@ -332,7 +361,7 @@ How the API's policy works:
 - **A transaction states its user** in the setting `tinyflow.user_id`, for that transaction only. `DatabaseClient` does it at the start of every method that is called for a user (`asUser` in `packages/database/src/queries.ts`).
 - **Nobody stated, no row.** The setting is `NULL` on a connection that never set it and empty after a transaction that did. An `owner_id` equals neither, so a statement outside such a transaction reads nothing and changes nothing. It is not an error. A value that is no UUID is one.
 - **Rows that are written are checked too.** The policy has no `WITH CHECK`, and PostgreSQL then asks the `USING` condition of a new row as well: an `INSERT` for another user and an `UPDATE` that hands a row to another user are refused (`new row violates row-level security policy`).
-- **A policy decides which rows, a privilege which commands.** The privileges of migrations 005 and 007 are unchanged. `sessions` and `credentials` have a policy for the API although the API has no privilege on either; `users` has none because no service role is meant to read it.
+- **A policy decides which rows, a privilege which commands.** The privileges of migrations 005 and 007 are unchanged. `sessions` and `credentials` have a policy for the API although the API has no privilege on either; `users` has none because no service role is meant to read it. On `step_logs` each role has one command: the API reads the records of the user it has stated and writes none, and the worker writes records for the steps of every user and reads none.
 
 What row-level security does not apply to:
 

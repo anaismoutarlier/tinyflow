@@ -53,7 +53,7 @@ interface Method {
 
 const status = (result: { status: string }): string => result.status;
 
-/** The seventeen methods that take a user. Section 1 of PHASE_3_PLAN.md counts eleven single statements and six transactions. */
+/** The eighteen methods that take a user. Section 1 of PHASE_3_PLAN.md counts eleven single statements and six transactions; `listRunLogs` of Phase 4 is one more statement. */
 const METHODS: Method[] = [
 	{
 		name: "createWorkflow",
@@ -157,6 +157,12 @@ const METHODS: Method[] = [
 		went: true,
 		refused: (db, f) => db.getStep(f.owner, f.runId, NOT_AN_ID),
 	},
+	{
+		name: "listRunLogs",
+		call: async (db, f) => (await db.listRunLogs(f.owner, f.runId, { limit: 10 }))?.logs.length,
+		went: 0,
+		refused: (db, f) => db.listRunLogs(f.owner, NOT_AN_ID, { limit: 10 }),
+	},
 ];
 
 /**
@@ -216,7 +222,7 @@ describe.skipIf(!url)("DatabaseClient stating its user", () => {
 	}
 
 	/**
-	 * What every call of the seventeen must look like on the wire: one
+	 * What every call of the eighteen must look like on the wire: one
 	 * connection taken, `BEGIN`, the user, the method's own statements, the end
 	 * of the transaction, and the connection given back without a user on it.
 	 * Returns the method's own statements.
@@ -255,13 +261,13 @@ describe.skipIf(!url)("DatabaseClient stating its user", () => {
 	});
 
 	describe("the methods that take a user", () => {
-		it("are the seventeen of the table above, and the two private ones they go through", () => {
+		it("are the eighteen of the table above, and the two private ones they go through", () => {
 			// A method that takes a user has `ownerId` as its first parameter. One that
 			// is added and not listed here is not tested below.
 			const prototype = DatabaseClient.prototype as unknown as Record<string, unknown>;
 			const takeUser = Object.getOwnPropertyNames(prototype).filter((name) => /^(async\s+)?\w+\(\s*ownerId\b/.test(String(prototype[name])));
 
-			expect(METHODS).toHaveLength(17);
+			expect(METHODS).toHaveLength(18);
 			expect(takeUser.sort()).toEqual([...METHODS.map((method) => method.name), "asUser", "readSteps"].sort());
 		});
 
@@ -310,6 +316,7 @@ describe.skipIf(!url)("DatabaseClient stating its user", () => {
 			await expect(apiDb.listWorkflows(f.owner, { archived: false, limit: 0 })).rejects.toThrow(RangeError);
 			await expect(apiDb.listVersions(f.owner, f.workflowId, { limit: 0 })).rejects.toThrow(RangeError);
 			await expect(apiDb.listRuns(f.owner, { limit: 0 })).rejects.toThrow(RangeError);
+			await expect(apiDb.listRunLogs(f.owner, f.runId, { limit: 0 })).rejects.toThrow(RangeError);
 
 			await api.settled();
 			expect(api.sent).toEqual([]);
@@ -426,6 +433,22 @@ describe.skipIf(!url)("DatabaseClient stating its user", () => {
 
 			expect((await t.api.db.getRun(f.owner, f.runId))?.status).toBe("succeeded");
 			await expectNoUserStated();
+		});
+
+		it("state no user: writing the records of a step's log", async () => {
+			const f = await fixture();
+
+			const held = await begin();
+			await workerDb.appendStepLogs(held.stepExecutionId, held.attemptNo, [
+				{ source: "node", level: "info", message: "order received", data: { order: 7 }, ageMs: 5 },
+				{ source: "worker", level: "warn", message: "Step failed; it will be retried", ageMs: 0 },
+			]);
+
+			expect((await t.api.db.listRunLogs(f.owner, f.runId, { limit: 10 }))?.logs.map((log) => log.message)).toEqual(["order received", "Step failed; it will be retried"]);
+			await expectNoUserStated();
+			// One statement, outside of a transaction: the two of `begin` are the only ones.
+			expect(worker.sent.filter((statement) => statement.text === "BEGIN")).toHaveLength(1);
+			expect(worker.sent[worker.sent.length - 1].text).toMatch(/INSERT INTO step_logs/);
 		});
 
 		it("state no user when the write is refused", async () => {

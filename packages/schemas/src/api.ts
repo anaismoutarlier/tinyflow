@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { ErrorCategorySchema, NodeCategorySchema, NodeKindSchema, RetryPolicySchema, RunStatusSchema, StepStatusSchema, WorkflowDefinitionSchema } from "./workflow.js";
+import { ErrorCategorySchema, LogLevelSchema, NodeCategorySchema, NodeKindSchema, RetryPolicySchema, RunStatusSchema, StepStatusSchema, WorkflowDefinitionSchema } from "./workflow.js";
 
 // Request and response bodies of the HTTP API (system-design §11). They live
 // here rather than in apps/api so that the web app can parse the same shapes.
@@ -340,6 +340,33 @@ export const StepResponseSchema = StepSummarySchema.extend({
 });
 
 export type StepResponse = z.infer<typeof StepResponseSchema>;
+
+// One record of a step's log: what its node logged, or what the worker decided about an attempt (decision F22).
+export const StepLogSchema = z.object({
+	// The place of the record in the log: a whole number, larger for a later record. Text, because it may not fit a number here.
+	id: z.string().regex(/^\d+$/),
+	stepId: z.string().uuid(),
+	// The attempt the record was written in. For a step that waited: the attempt that asked to wait.
+	attemptNo: z.number().int().min(1),
+	source: z.enum(["node", "worker"]),
+	level: LogLevelSchema,
+	message: z.string(),
+	// Sanitized as on the worker's output; null for a record without data.
+	data: z.unknown(),
+	// On the database's clock.
+	createdAt: TimestampSchema,
+});
+
+export type StepLog = z.infer<typeof StepLogSchema>;
+
+// One page of the log of a run, oldest record first. A run that is executing adds records at the end.
+export const StepLogListResponseSchema = z.object({
+	logs: z.array(StepLogSchema),
+	// Null on the last page.
+	nextCursor: z.string().nullable(),
+});
+
+export type StepLogListResponse = z.infer<typeof StepLogListResponseSchema>;
 
 // --- Workflow validation ---
 

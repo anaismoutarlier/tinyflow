@@ -14,8 +14,8 @@ type Command = "SELECT" | "INSERT" | "UPDATE" | "DELETE";
 type Queryable = Pick<Pool, "query">;
 
 /**
- * The eleven tables with a policy for the API's role (migration 008), and what
- * the privileges of migrations 005 and 007 let each role send at all. `chain`
+ * The twelve tables with a policy for the API's role (migrations 008 and 011), and what
+ * the privileges of migrations 005, 007, and 011 let each role send at all. `chain`
  * marks the tables below a workflow, a parent before what hangs off it.
  */
 const TABLES: { name: string; chain: boolean; api: Command[]; worker: Command[] }[] = [
@@ -27,25 +27,26 @@ const TABLES: { name: string; chain: boolean; api: Command[]; worker: Command[] 
 	{ name: "trigger_deliveries", chain: true, api: ["SELECT", "INSERT", "UPDATE"], worker: [] },
 	{ name: "step_executions", chain: true, api: ["SELECT", "INSERT", "UPDATE"], worker: ["SELECT", "INSERT", "UPDATE"] },
 	{ name: "step_attempts", chain: true, api: ["SELECT", "UPDATE"], worker: ["SELECT", "INSERT", "UPDATE"] },
+	{ name: "step_logs", chain: true, api: ["SELECT"], worker: ["INSERT"] },
 	{ name: "jobs", chain: true, api: ["SELECT", "INSERT", "DELETE"], worker: ["SELECT", "INSERT", "UPDATE", "DELETE"] },
 	{ name: "sessions", chain: false, api: [], worker: [] },
 	{ name: "credentials", chain: false, api: [], worker: [] },
 ];
 
-/** The twelve tables with row-level security: the eleven, and `users`, which has no policy. */
-const TWELVE = [...TABLES.map((table) => table.name), "users"];
+/** The thirteen tables with row-level security: the twelve, and `users`, which has no policy. */
+const THIRTEEN = [...TABLES.map((table) => table.name), "users"];
 
 /**
  * Each test runs twice. Once on the database as the migrations leave it, for
  * every command the role may send. Once on a database where the API's role has
- * been given all four commands on the twelve tables (and the worker's role may
+ * been given all four commands on the thirteen tables (and the worker's role may
  * read them): there a missing privilege answers nothing, so every answer is
  * the policy's. That is the only way to see the policies of `sessions` and
  * `credentials`, on which the API has no privilege.
  */
 const DATABASES = [
 	{ name: "the database as migrated", widened: false },
-	{ name: "a database where the roles have privileges on all twelve tables", widened: true },
+	{ name: "a database where the roles have privileges on all thirteen tables", widened: true },
 ];
 
 const INSUFFICIENT_PRIVILEGE = "42501";
@@ -60,7 +61,7 @@ const count = async (db: Queryable, table: string): Promise<number> => (await db
 const owners = async (db: Queryable, table: string): Promise<string[]> =>
 	(await db.query<{ owner_id: string }>(`SELECT owner_id FROM ${table} ORDER BY owner_id`)).rows.map((row) => row.owner_id);
 
-/** One row in each of the eleven tables for `ownerId`: a workflow and everything below it, a session, a credential. */
+/** One row in each of the twelve tables for `ownerId`: a workflow and everything below it, a session, a credential. */
 async function seedChain(db: Queryable, ownerId: string): Promise<void> {
 	const id = async (sql: string, params: unknown[]): Promise<string> => (await db.query<{ id: string }>(sql, params)).rows[0].id;
 
@@ -76,6 +77,11 @@ async function seedChain(db: Queryable, ownerId: string): Promise<void> {
 	]);
 	const step = await id("INSERT INTO step_executions (run_id, owner_id, node_id) VALUES ($1, $2, 'trigger') RETURNING id", [run, ownerId]);
 	await db.query("INSERT INTO step_attempts (step_execution_id, owner_id, attempt_no) VALUES ($1, $2, 1)", [step, ownerId]);
+	await db.query("INSERT INTO step_logs (owner_id, run_id, step_execution_id, attempt_no, source, level, message) VALUES ($1, $2, $3, 1, 'node', 'info', 'a record')", [
+		ownerId,
+		run,
+		step,
+	]);
 	await db.query("INSERT INTO jobs (step_execution_id, owner_id) VALUES ($1, $2)", [step, ownerId]);
 	await db.query(
 		"INSERT INTO sessions (owner_id, user_id, token_hash, expires_at) VALUES ($1, $1, encode(sha256(gen_random_uuid()::text::bytea), 'hex'), now() + interval '1 hour')",
@@ -125,8 +131,8 @@ describe.skipIf(!url)("row-level security", () => {
 		beforeAll(async () => {
 			t = await createTestDatabase(url as string);
 			if (widened) {
-				await t.pool.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${TWELVE.join(", ")} TO ${API_ROLE}`);
-				await t.pool.query(`GRANT SELECT ON ${TWELVE.join(", ")} TO ${WORKER_ROLE}`);
+				await t.pool.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${THIRTEEN.join(", ")} TO ${API_ROLE}`);
+				await t.pool.query(`GRANT SELECT ON ${THIRTEEN.join(", ")} TO ${WORKER_ROLE}`);
 			}
 
 			alice = await seedUser(t.pool);
@@ -159,7 +165,7 @@ describe.skipIf(!url)("row-level security", () => {
 						AND c.relname = ANY($3)
 						AND has_table_privilege(r.role, c.oid, p.command)
 					`,
-					[t.schema, [API_ROLE, WORKER_ROLE], TWELVE],
+					[t.schema, [API_ROLE, WORKER_ROLE], THIRTEEN],
 				);
 				const granted = (role: string, table: string): Command[] =>
 					(["SELECT", "INSERT", "UPDATE", "DELETE"] as const).filter((command) => result.rows.some((row) => row.role === role && row.table === table && row.command === command));
@@ -189,7 +195,7 @@ describe.skipIf(!url)("row-level security", () => {
 					expect(await checkRole(t.worker.pool)).toEqual([]);
 				});
 			} else {
-				it("tells the API's role that users is closed to it, and names none of the eleven tables it has a policy on", async () => {
+				it("tells the API's role that users is closed to it, and names none of the twelve tables it has a policy on", async () => {
 					expect(await closedTo(t.api.pool)).toEqual(["users"]);
 				});
 
@@ -303,7 +309,7 @@ describe.skipIf(!url)("row-level security", () => {
 
 		if (widened) {
 			describe("as the API's role, with every privilege", () => {
-				it("lets a stated user add a row of their own to each of the eleven tables", async () => {
+				it("lets a stated user add a row of their own to each of the twelve tables", async () => {
 					await stated(t.api.pool, alice, async (client) => {
 						await seedChain(client, alice);
 						for (const { name } of TABLES) {
@@ -333,7 +339,7 @@ describe.skipIf(!url)("row-level security", () => {
 				});
 			});
 
-			describe("as the worker's role, allowed to read all twelve tables", () => {
+			describe("as the worker's role, allowed to read all thirteen tables", () => {
 				it.each(["users", ...TABLES.filter((table) => table.worker.length === 0).map((table) => table.name)])(
 					"finds no row in %s, where it has no policy",
 					async (name) => {
@@ -346,10 +352,11 @@ describe.skipIf(!url)("row-level security", () => {
 		}
 
 		describe("as the worker's role", () => {
-			const SIX = TABLES.filter((table) => table.worker.length > 0);
+			const SIX = TABLES.filter((table) => table.worker.includes("SELECT"));
 
-			it("has six tables", () => {
+			it("has six tables it reads, and one it only writes: the log of a step (decision F22)", () => {
 				expect(SIX.map((table) => table.name).sort()).toEqual(["draft_snapshots", "jobs", "runs", "step_attempts", "step_executions", "workflow_versions"]);
+				expect(TABLES.filter((table) => table.worker.length > 0 && !SIX.includes(table)).map((table) => table.name)).toEqual(["step_logs"]);
 			});
 
 			it.each(SIX)("reads the rows of every user in $name, with no user stated and with one", async ({ name }) => {
@@ -370,6 +377,25 @@ describe.skipIf(!url)("row-level security", () => {
 					expect([steps.rowCount, attempts.rowCount, jobs.rowCount]).toEqual([ROWS, ROWS, ROWS]);
 				});
 			});
+
+			it("adds a record to the log of a step for every user, with no user stated and with one", async () => {
+				const record = "INSERT INTO step_logs (owner_id, run_id, step_execution_id, attempt_no, source, level, message) SELECT owner_id, run_id, id, 1, 'worker', 'info', 'a record' FROM step_executions";
+
+				expect((await stated(t.worker.pool, null, (client) => client.query(record))).rowCount).toBe(ROWS);
+				expect((await stated(t.worker.pool, alice, (client) => client.query(record))).rowCount).toBe(ROWS);
+			});
+
+			if (!widened) {
+				it("reads no record of the log of a step: it has no privilege to", async () => {
+					await expect(t.worker.pool.query("SELECT * FROM step_logs")).rejects.toMatchObject(refusedByPrivilege("step_logs"));
+					await expect(t.worker.pool.query("UPDATE step_logs SET message = 'changed'")).rejects.toMatchObject(refusedByPrivilege("step_logs"));
+					await expect(t.worker.pool.query("DELETE FROM step_logs")).rejects.toMatchObject(refusedByPrivilege("step_logs"));
+				});
+			} else {
+				it("reads the log of every user's steps once it may read the table: its policy is for every row", async () => {
+					expect(await owners(t.worker.pool, "step_logs")).toEqual([alice, bob, bob].sort());
+				});
+			}
 
 			it("removes the jobs of every user", async () => {
 				const removed = await stated(t.worker.pool, null, (client) => client.query("DELETE FROM jobs"));

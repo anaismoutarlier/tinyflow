@@ -1,4 +1,4 @@
-import type { ErrorCategory } from '@tinyflow/schemas';
+import type { ErrorCategory, LogLevel } from '@tinyflow/schemas';
 
 export interface User {
   id: string;
@@ -104,6 +104,22 @@ export interface StepAttempt {
   created_at: Date;
 }
 
+export interface StepLog {
+  /** A number that only grows: the order the records were written in. PostgreSQL's BIGINT, which `pg` hands over as text. */
+  id: string;
+  owner_id: string;
+  /** The run of the step: a copy, for reading the log of a run in order. */
+  run_id: string;
+  step_execution_id: string;
+  attempt_no: number;
+  /** Who wrote the record: the step's node, or the worker about the attempt. */
+  source: 'node' | 'worker';
+  level: LogLevel;
+  message: string;
+  data: unknown;
+  created_at: Date;
+}
+
 export interface Job {
   id: string;
   step_execution_id: string;
@@ -143,6 +159,7 @@ export type DatabaseSchema = {
   runs: Run;
   step_executions: StepExecution;
   step_attempts: StepAttempt;
+  step_logs: StepLog;
   jobs: Job;
   trigger_deliveries: TriggerDelivery;
   credentials: Credential;

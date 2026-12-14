@@ -108,8 +108,9 @@ describe.skipIf(!url)("migration 007: login and sessions through functions", () 
 
 		it("takes five privileges from the API's role and none from the worker's: 46 become 41", async () => {
 			expect(await asOwner(PRIVILEGE_COUNT, [t.schema, [API_ROLE, WORKER_ROLE]])).toEqual([
-				{ role: API_ROLE, n: 27 },
-				{ role: WORKER_ROLE, n: 14 },
+				// Counted once every migration has run: 011 adds one to each role, on step_logs.
+				{ role: API_ROLE, n: 27 + 1 },
+				{ role: WORKER_ROLE, n: 14 + 1 },
 			]);
 		});
 

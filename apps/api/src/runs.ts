@@ -1,8 +1,9 @@
 import { Router, type Request, type RequestParamHandler } from "express";
 import { z } from "zod";
-import type { DatabaseClient, RunDetail, RunRecord, StepDetail, StepRecord } from "@tinyflow/database";
+import type { DatabaseClient, RunDetail, RunRecord, StepDetail, StepLogRecord, StepRecord } from "@tinyflow/database";
 import {
 	EmptyRequestSchema,
+	LogLevelSchema,
 	RerunRequestSchema,
 	RunModeSchema,
 	RunStatusSchema,
@@ -10,13 +11,15 @@ import {
 	type RunResponse,
 	type RunSummary,
 	type StepListResponse,
+	type StepLog,
+	type StepLogListResponse,
 	type StepResponse,
 	type StepSummary,
 } from "@tinyflow/schemas";
 import type { AuthenticatedRequest } from "./auth.js";
 import { ApiError } from "./errors.js";
 import { asyncHandler, parseBody, parseQuery } from "./http.js";
-import { encodeCursor, pageQuery } from "./pagination.js";
+import { encodeCursor, encodeLogCursor, logPageQuery, pageQuery } from "./pagination.js";
 import { idempotencyKeyOf, notPublished, sendRunStart, triggerOf, workflowArchived } from "./runStarts.js";
 
 export interface RunsRouterOptions {
@@ -115,6 +118,27 @@ function toStepResponse(step: StepDetail): StepResponse {
 	return { ...toStepSummary(step), input: step.input, output: step.output };
 }
 
+const ListRunLogsQuerySchema = z
+	.object({
+		...logPageQuery,
+		stepId: UuidSchema.optional(),
+		level: LogLevelSchema.optional(),
+	})
+	.strict();
+
+function toStepLog(log: StepLogRecord): StepLog {
+	return {
+		id: log.id,
+		stepId: log.stepId,
+		attemptNo: log.attemptNo,
+		source: log.source,
+		level: log.level,
+		message: log.message,
+		data: log.data,
+		createdAt: log.createdAt.toISOString(),
+	};
+}
+
 /** Run routes (system-design §11.4). The two that start a run of a workflow are in workflows.ts. */
 export function createRunsRouter({ store }: RunsRouterOptions): Router {
 	const router = Router();
@@ -179,6 +203,26 @@ export function createRunsRouter({ store }: RunsRouterOptions): Router {
 			}
 
 			res.json(toStepResponse(step));
+		}),
+	);
+
+	// The log of the run, oldest record first: what the nodes of its steps
+	// logged, and what the worker decided about each attempt (decision F22).
+	// `stepId` keeps the records of one step, `level` those of that level and
+	// above. A `stepId` the run has no step for matches no record: it is a
+	// filter, and the answer is an empty page, not a 404. A run that is still
+	// executing adds records at the end; the last page has no cursor, and the
+	// cursor of the page before it reads on from there.
+	router.get(
+		"/runs/:runId/logs",
+		asyncHandler(async (req, res) => {
+			const { limit, cursor, ...filters } = parseQuery(ListRunLogsQuerySchema, req.query);
+
+			const page = await store.listRunLogs(userOf(req), req.params.runId, { ...filters, limit, after: cursor });
+			if (!page) throw runNotFound();
+
+			const body: StepLogListResponse = { logs: page.logs.map(toStepLog), nextCursor: page.next && encodeLogCursor(page.next) };
+			res.json(body);
 		}),
 	);
 

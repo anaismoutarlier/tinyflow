@@ -54,6 +54,29 @@ export function decodeVersionCursor(text: string): number | null {
 	return version.success ? version.data : null;
 }
 
+/** The largest id a record of a step's log can have: the end of PostgreSQL's BIGINT. */
+const MAX_LOG_ID = 9223372036854775807n;
+
+/**
+ * The cursor of the log of a run, which is read in the order it was written:
+ * the id of the last record of the page. The id is a whole number as text; it
+ * may not fit a number here. A cursor of one list is not one of another.
+ */
+export function encodeLogCursor(id: string): string {
+	return encodeParts([id]);
+}
+
+/** Reads a log cursor back. Returns null for anything that is not the id of a record `encodeLogCursor` wrapped. */
+export function decodeLogCursor(text: string): string | null {
+	const parts = decodeParts(text);
+	if (parts === null || parts.length !== 1) return null;
+
+	const [id] = parts;
+	if (typeof id !== "string" || !/^[1-9]\d{0,18}$/.test(id) || BigInt(id) > MAX_LOG_ID) return null;
+
+	return id;
+}
+
 function encodeParts(parts: unknown[]): string {
 	return Buffer.from(JSON.stringify(parts)).toString("base64url");
 }
@@ -124,6 +147,22 @@ export const versionPageQuery = {
 				return z.NEVER;
 			}
 			return version;
+		})
+		.optional(),
+};
+
+/** The same two parameters for the log of a run, whose cursor is the id of a record. */
+export const logPageQuery = {
+	limit: pageQuery.limit,
+	cursor: z
+		.string()
+		.transform((text, ctx) => {
+			const id = decodeLogCursor(text);
+			if (id === null) {
+				ctx.addIssue({ code: z.ZodIssueCode.custom, message: INVALID_CURSOR });
+				return z.NEVER;
+			}
+			return id;
 		})
 		.optional(),
 };

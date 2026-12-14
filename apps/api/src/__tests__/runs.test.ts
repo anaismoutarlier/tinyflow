@@ -8,13 +8,16 @@ import {
 	RunListResponseSchema,
 	RunResponseSchema,
 	StepListResponseSchema,
+	StepLogListResponseSchema,
 	StepResponseSchema,
 	TinyFlowError,
 	type RunListResponse,
+	type StepLogListResponse,
 	type StepSummary,
 	type WorkflowDefinition,
 } from "@tinyflow/schemas";
 import { WorkflowWorker } from "@tinyflow/worker";
+import { encodeCursor } from "../pagination.js";
 import { SESSION, definition, edge, id, makeDatabaseTestApp, makeTestApp, node, type TestUser } from "./test-helpers.js";
 
 // The routes are tested against a real PostgreSQL (decision P1). Those tests are
@@ -27,15 +30,16 @@ const STEP_NOT_FOUND = { error: "Step not found", code: "NOT_FOUND" };
 
 type Method = "get" | "post" | "put" | "patch";
 
-/** The four routes of this step. `path` is given the id of a run. */
+/** The routes that read runs. `path` is given the id of a run. */
 const routes: { name: string; path: (runId: string) => string }[] = [
 	{ name: "GET /api/runs", path: () => "/api/runs" },
 	{ name: "GET /api/runs/:runId", path: (runId) => `/api/runs/${runId}` },
 	{ name: "GET /api/runs/:runId/steps", path: (runId) => `/api/runs/${runId}/steps` },
 	{ name: "GET /api/runs/:runId/steps/:stepId", path: (runId) => `/api/runs/${runId}/steps/${id(2)}` },
+	{ name: "GET /api/runs/:runId/logs", path: (runId) => `/api/runs/${runId}/logs` },
 ];
 
-/** The three that read one run. */
+/** The ones that read one run. */
 const routesOfOneRun = routes.slice(1);
 
 // The nodes of the workflow these tests run, by the number of their id.
@@ -180,6 +184,43 @@ describe("run inspection routes, before the database", () => {
 		expect(ApiErrorResponseSchema.strict().safeParse(res.body).success).toBe(true);
 		expect(res.body).toMatchObject({ error: "Query string is not valid", code: "VALIDATION_FAILED" });
 		expect(res.body.details).toEqual([{ path: [], message: expect.any(String) }]);
+	});
+
+	it.each([
+		["limit=0", ["limit"]],
+		["limit=201", ["limit"]],
+		["limit=ten", ["limit"]],
+		["limit=10&limit=20", ["limit"]],
+		["cursor=abc", ["cursor"]],
+		["cursor=", ["cursor"]],
+		["cursor=7", ["cursor"]],
+		// The cursor of a version list.
+		["cursor=WzNd", ["cursor"]],
+		["stepId=42", ["stepId"]],
+		["stepId=", ["stepId"]],
+		[`stepId=${id(1)}&stepId=${id(2)}`, ["stepId"]],
+		["level=fatal", ["level"]],
+		["level=", ["level"]],
+		["level=WARN", ["level"]],
+		["level=warn,error", ["level"]],
+		["level=warn&level=error", ["level"]],
+		["source=node", []],
+		["attemptNo=1", []],
+		["nodeId=" + id(1), []],
+	])("GET /api/runs/:runId/logs?%s is a 400 that names the parameter, before the run is looked up", async (query, path) => {
+		const res = await get(`/api/runs/${id(1)}/logs?${query}`);
+
+		expect(res.status).toBe(400);
+		expect(ApiErrorResponseSchema.strict().safeParse(res.body).success).toBe(true);
+		expect(res.body).toMatchObject({ error: "Query string is not valid", code: "VALIDATION_FAILED" });
+		expect(res.body.details).toEqual([{ path, message: expect.any(String) }]);
+	});
+
+	it("GET /api/runs/:runId/logs refuses the cursor of the list of runs", async () => {
+		const res = await get(`/api/runs/${id(1)}/logs?cursor=${encodeCursor({ createdAt: "2026-12-03T03:25:28.463401Z", id: id(1) })}`);
+
+		expect(res.status).toBe(400);
+		expect(res.body.details).toEqual([{ path: ["cursor"], message: "Cursor is not valid" }]);
 	});
 });
 
@@ -1085,6 +1126,205 @@ describe.skipIf(!url)("run inspection routes", { timeout: 30_000 }, () => {
 			expect(res.status).toBe(200);
 			expect(StepResponseSchema.strict().safeParse(res.body).success).toBe(true);
 			expect(res.body).toMatchObject({ nodeId: id(TRIGGER), nodeName: null, nodeKind: null, input: { order: 7 } });
+		});
+	});
+
+	describe("GET /api/runs/:runId/logs", () => {
+		type Level = "debug" | "info" | "warn" | "error";
+
+		const getLogs = (user: TestUser, runId: string, query = "") => as(user, "get", `/runs/${runId}/logs${query}`);
+
+		/** One page of the log of a run, as the API returns it. */
+		async function logsOf(user: TestUser, runId: string, query = ""): Promise<StepLogListResponse> {
+			const res = await getLogs(user, runId, query);
+			expect(res.status).toBe(200);
+			expect(StepLogListResponseSchema.strict().safeParse(res.body).success).toBe(true);
+			return res.body;
+		}
+
+		const messagesOf = async (user: TestUser, runId: string, query = ""): Promise<string[]> => (await logsOf(user, runId, query)).logs.map((log) => log.message);
+
+		/** Writes records to the log of a step, as the worker does: each is a level and a message. */
+		const write = (stepId: string, attemptNo: number, ...records: [Level, string][]) =>
+			t.worker.db.appendStepLogs(
+				stepId,
+				attemptNo,
+				records.map(([level, message]) => ({ source: "node" as const, level, message, ageMs: 0 })),
+			);
+
+		/** A queued run with a second step, and five records: three of the trigger step, two of the other. */
+		async function runWithLogs(user: TestUser): Promise<{ runId: string; first: string; second: string }> {
+			const runId = await newRun(user);
+			const first = await stepIdOf(runId, TRIGGER);
+			const [{ id: second }] = await rows<{ id: string }>("INSERT INTO step_executions (run_id, owner_id, node_id) SELECT id, owner_id, $2 FROM runs WHERE id = $1 RETURNING id", [
+				runId,
+				id(CHECK),
+			]);
+
+			await write(first, 1, ["debug", "one"], ["info", "two"]);
+			await write(second, 1, ["warn", "three"]);
+			await write(first, 2, ["error", "four"]);
+			await write(second, 1, ["info", "five"]);
+			return { runId, first, second };
+		}
+
+		it("returns what the Log node logged and what the worker decided about the attempts, oldest first", async () => {
+			const runId = await newRun(alice, { payload: { ok: true, user: "ada", password: "hunter2" } });
+			failLogNodeWith(reset("The connection was reset"));
+			expect(await work(runId)).toBe("succeeded");
+			const yes = await stepIdOf(runId, YES);
+
+			const page = await logsOf(alice, runId);
+
+			expect(page.nextCursor).toBeNull();
+			expect(page.logs).toEqual([
+				{
+					id: expect.stringMatching(/^\d+$/),
+					stepId: yes,
+					attemptNo: 1,
+					source: "worker",
+					level: "warn",
+					message: "Step failed; it will be retried",
+					data: { errorCode: "ECONNRESET", errorCategory: "network", error: "The connection was reset", retryAt: expect.any(String) },
+					createdAt: expect.any(String),
+				},
+				{
+					id: expect.stringMatching(/^\d+$/),
+					stepId: yes,
+					attemptNo: 2,
+					source: "node",
+					level: "info",
+					message: "",
+					// Sanitized as on the worker's output: the step itself was handed the password.
+					data: { ok: true, user: "ada", password: "[REDACTED]" },
+					createdAt: expect.any(String),
+				},
+			]);
+			expect(BigInt(page.logs[1].id)).toBeGreaterThan(BigInt(page.logs[0].id));
+			expect(Date.parse(page.logs[1].createdAt)).toBeGreaterThanOrEqual(Date.parse(page.logs[0].createdAt));
+			// The attempts the records name are the ones the step list shows.
+			const step = (await stepsOf(alice, runId)).find((listed) => listed.id === yes);
+			expect(step?.attempts.map((attempt) => [attempt.attemptNo, attempt.status])).toEqual([
+				[1, "failed_retryable"],
+				[2, "succeeded"],
+			]);
+		});
+
+		it("returns the record of a step that failed for good", async () => {
+			const runId = await newRun(alice, { payload: { ok: "maybe" } });
+			expect(await work(runId)).toBe("failed");
+
+			const page = await logsOf(alice, runId);
+
+			expect(page.logs).toMatchObject([{ stepId: await stepIdOf(runId, CHECK), attemptNo: 1, source: "worker", level: "error", message: "Step failed" }]);
+			expect(page.logs[0].data).toMatchObject({ errorCode: expect.any(String), errorCategory: expect.any(String), error: expect.any(String) });
+		});
+
+		it("returns every record of the run in the order it was written, with its step and attempt", async () => {
+			const { runId, first, second } = await runWithLogs(alice);
+
+			const page = await logsOf(alice, runId);
+
+			expect(page.logs.map((log) => [log.message, log.stepId, log.attemptNo, log.level, log.data])).toEqual([
+				["one", first, 1, "debug", null],
+				["two", first, 1, "info", null],
+				["three", second, 1, "warn", null],
+				["four", first, 2, "error", null],
+				["five", second, 1, "info", null],
+			]);
+			expect(page.nextCursor).toBeNull();
+		});
+
+		it("returns the records of one step for stepId, and none for a step the run does not have", async () => {
+			const { runId, first, second } = await runWithLogs(alice);
+			const other = await runWithLogs(alice);
+
+			expect(await messagesOf(alice, runId, `?stepId=${first}`)).toEqual(["one", "two", "four"]);
+			expect(await messagesOf(alice, runId, `?stepId=${second}`)).toEqual(["three", "five"]);
+			expect(await logsOf(alice, runId, `?stepId=${UNKNOWN_ID}`)).toEqual({ logs: [], nextCursor: null });
+			expect(await logsOf(alice, runId, `?stepId=${other.first}`)).toEqual({ logs: [], nextCursor: null });
+		});
+
+		it("takes level as the lowest level to show", async () => {
+			const { runId, first } = await runWithLogs(alice);
+
+			expect(await messagesOf(alice, runId, "?level=debug")).toEqual(["one", "two", "three", "four", "five"]);
+			expect(await messagesOf(alice, runId, "?level=info")).toEqual(["two", "three", "four", "five"]);
+			expect(await messagesOf(alice, runId, "?level=warn")).toEqual(["three", "four"]);
+			expect(await messagesOf(alice, runId, "?level=error")).toEqual(["four"]);
+			expect(await messagesOf(alice, runId, `?level=warn&stepId=${first}`)).toEqual(["four"]);
+		});
+
+		it("reads page after page with the cursor of the page before", async () => {
+			const { runId } = await runWithLogs(alice);
+
+			const read: string[][] = [];
+			let query = "?limit=2";
+			for (;;) {
+				const page = await logsOf(alice, runId, query);
+				read.push(page.logs.map((log) => log.message));
+				if (page.nextCursor === null) break;
+				expect(page.nextCursor).toMatch(/^[A-Za-z0-9_-]+$/);
+				query = `?limit=2&cursor=${page.nextCursor}`;
+			}
+
+			expect(read).toEqual([["one", "two"], ["three", "four"], ["five"]]);
+		});
+
+		it("says there is no next page when the last one is full", async () => {
+			const { runId } = await runWithLogs(alice);
+
+			const page = await logsOf(alice, runId, "?limit=5");
+
+			expect(page.logs).toHaveLength(5);
+			expect(page.nextCursor).toBeNull();
+		});
+
+		it("pages through a filter", async () => {
+			const { runId, first } = await runWithLogs(alice);
+
+			const one = await logsOf(alice, runId, `?stepId=${first}&level=info&limit=1`);
+			const two = await logsOf(alice, runId, `?stepId=${first}&level=info&limit=1&cursor=${one.nextCursor}`);
+
+			expect(one.logs.map((log) => log.message)).toEqual(["two"]);
+			expect(two.logs.map((log) => log.message)).toEqual(["four"]);
+			expect(two.nextCursor).toBeNull();
+		});
+
+		it("reads on from the end of the log once more has been written", async () => {
+			const { runId, first } = await runWithLogs(alice);
+			const all = await logsOf(alice, runId, "?limit=4");
+			const last = await logsOf(alice, runId, `?limit=4&cursor=${all.nextCursor}`);
+			expect(last.logs.map((log) => log.message)).toEqual(["five"]);
+
+			await write(first, 2, ["info", "six"]);
+
+			expect(await messagesOf(alice, runId, `?limit=4&cursor=${all.nextCursor}`)).toEqual(["five", "six"]);
+		});
+
+		it("answers an empty page for a run that has logged nothing", async () => {
+			const runId = await newRun(alice);
+
+			expect(await logsOf(alice, runId)).toEqual({ logs: [], nextCursor: null });
+		});
+
+		it("answers 404 Run not found for another user's run, whatever is asked of it", async () => {
+			const { runId, first } = await runWithLogs(alice);
+
+			for (const query of ["", `?stepId=${first}`, "?level=error", "?limit=1"]) {
+				const res = await getLogs(bob, runId, query);
+
+				expect(res.status).toBe(404);
+				expect(res.body).toEqual(RUN_NOT_FOUND);
+			}
+		});
+
+		it("does not show another user's records through a run of one's own", async () => {
+			const theirs = await runWithLogs(alice);
+			const mine = await newRun(bob);
+
+			expect(await logsOf(bob, mine, `?stepId=${theirs.first}`)).toEqual({ logs: [], nextCursor: null });
+			expect(await logsOf(bob, mine)).toEqual({ logs: [], nextCursor: null });
 		});
 	});
 });

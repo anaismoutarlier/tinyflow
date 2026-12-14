@@ -1,7 +1,7 @@
 import { Pool, Client } from 'pg';
 import { runMigrations } from './migrator.js';
 
-export type { DatabaseSchema, User, Session, Workflow, WorkflowDraft, DraftSnapshot, StepAttempt } from './schema.js';
+export type { DatabaseSchema, User, Session, Workflow, WorkflowDraft, DraftSnapshot, StepAttempt, StepLog } from './schema.js';
 export {
   DatabaseClient,
   FencingError,
@@ -53,7 +53,11 @@ export {
   type RunDetail,
   type StepAttemptRecord,
   type StepRecord,
-  type StepDetail
+  type StepDetail,
+  type StepLogInput,
+  type StepLogRecord,
+  type ListRunLogsParams,
+  type StepLogPage
 } from './queries.js';
 export { runMigrations, listMigrationFiles, defaultMigrationsDir, type MigrationResult } from './migrator.js';
 export {

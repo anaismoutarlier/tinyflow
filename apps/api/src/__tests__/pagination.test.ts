@@ -2,7 +2,19 @@ import { describe, it, expect } from "vitest";
 import { z } from "zod";
 import { ApiError } from "../errors.js";
 import { parseQuery } from "../http.js";
-import { DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, decodeCursor, decodeVersionCursor, encodeCursor, encodeVersionCursor, pageQuery, versionPageQuery } from "../pagination.js";
+import {
+	DEFAULT_PAGE_SIZE,
+	MAX_PAGE_SIZE,
+	decodeCursor,
+	decodeLogCursor,
+	decodeVersionCursor,
+	encodeCursor,
+	encodeLogCursor,
+	encodeVersionCursor,
+	logPageQuery,
+	pageQuery,
+	versionPageQuery,
+} from "../pagination.js";
 import { id } from "./test-helpers.js";
 
 const cursor = { createdAt: "2026-12-03T03:25:28.463401Z", id: id(1) };
@@ -170,5 +182,74 @@ describe("versionPageQuery", () => {
 
 	it("refuses a parameter it does not know", () => {
 		expect(refusal({ archived: "true" })).toEqual([{ path: [], message: expect.stringContaining("archived") }]);
+	});
+});
+
+describe("log cursor", () => {
+	// The id of a record is a BIGINT: the last one does not fit a number here.
+	it.each(["1", "42", "9007199254740993", "9223372036854775807"])("survives the round trip with the record %s", (record) => {
+		expect(decodeLogCursor(encodeLogCursor(record))).toBe(record);
+	});
+
+	it("is opaque text that needs no escaping in a URL", () => {
+		expect(encodeLogCursor("1234567")).toMatch(/^[A-Za-z0-9_-]+$/);
+		expect(encodeLogCursor("1234567")).not.toContain("1234567");
+	});
+
+	it.each([
+		["an empty string", ""],
+		["text that is not base64", "!!!"],
+		["a number that is not encoded", "7"],
+		["base64 of something that is not JSON", Buffer.from("not json").toString("base64url")],
+		["text outside an array", forged("7")],
+		["an object", forged({ id: "7" })],
+		["an empty array", forged([])],
+		["an array with two parts", forged(["7", "8"])],
+		["a number that is not text", forged([7])],
+		["a number with SQL after it", forged(["7 OR 1=1"])],
+		["null", forged([null])],
+		["zero", forged(["0"])],
+		["a number that starts with zero", forged(["07"])],
+		["a negative number", forged(["-1"])],
+		["a fraction", forged(["1.5"])],
+		["an empty text", forged([""])],
+		["a number above the BIGINT range", forged(["9223372036854775808"])],
+		["a number of a hundred digits", forged(["9".repeat(100)])],
+		["a cursor of the workflow list", encodeCursor(cursor)],
+		["a cursor of the version list", encodeVersionCursor(7)],
+	])("refuses %s", (_label, text) => {
+		expect(decodeLogCursor(text)).toBeNull();
+	});
+
+	it("is no cursor of another list", () => {
+		expect(decodeCursor(encodeLogCursor("7"))).toBeNull();
+		expect(decodeVersionCursor(encodeLogCursor("7"))).toBeNull();
+	});
+});
+
+describe("logPageQuery", () => {
+	const schema = z.object(logPageQuery).strict();
+	const parse = (query: unknown) => parseQuery(schema, query);
+	const refusal = (query: unknown) => refusalOf(schema, query);
+
+	it("uses a page size of 50 and no cursor when nothing is given", () => {
+		expect(parse({})).toEqual({ limit: 50 });
+	});
+
+	it("reads the limit like every collection", () => {
+		expect(parse({ limit: "200" })).toEqual({ limit: 200 });
+		expect(refusal({ limit: "201" })).toEqual([{ path: ["limit"], message: expect.any(String) }]);
+	});
+
+	it("decodes the cursor to the record the page before ended with", () => {
+		expect(parse({ cursor: encodeLogCursor("9007199254740993"), limit: "10" })).toEqual({ limit: 10, cursor: "9007199254740993" });
+	});
+
+	it.each(["", "abc", "7", forged(["0"]), encodeCursor(cursor), encodeVersionCursor(7), "A".repeat(10_000)])("refuses the cursor %j", (text) => {
+		expect(refusal({ cursor: text })).toEqual([{ path: ["cursor"], message: "Cursor is not valid" }]);
+	});
+
+	it("refuses a parameter it does not know", () => {
+		expect(refusal({ status: "failed" })).toEqual([{ path: [], message: expect.stringContaining("status") }]);
 	});
 });

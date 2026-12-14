@@ -1,6 +1,6 @@
 import type { Pool, PoolClient, QueryResult, QueryResultRow } from "pg";
-import type { ErrorCategory } from "@tinyflow/schemas";
-import type { Job, Run, StepAttempt, StepExecution } from "./schema.js";
+import type { ErrorCategory, LogLevel } from "@tinyflow/schemas";
+import type { Job, Run, StepAttempt, StepExecution, StepLog } from "./schema.js";
 
 export type { Job, Run, StepExecution, WorkflowVersion } from "./schema.js";
 
@@ -451,6 +451,52 @@ export interface StepDetail extends StepRecord {
 	input: unknown;
 	output: unknown;
 }
+
+/** One record of a step's log, as the worker hands it over (decision F22). */
+export interface StepLogInput {
+	/** Who wrote it: the step's node, or the worker about the attempt. */
+	source: StepLog["source"];
+	level: LogLevel;
+	message: string;
+	/** Anything JSON can hold. Without it, and for null, the record has no data. */
+	data?: unknown;
+	/** How long ago the record was made, in milliseconds. The database takes it from its own clock; below zero counts as zero. */
+	ageMs: number;
+}
+
+/** One record of a step's log, as the API reads it. */
+export interface StepLogRecord {
+	/** The place of the record in the log: a whole number as text, larger for a later record. */
+	id: string;
+	stepId: string;
+	attemptNo: number;
+	source: StepLog["source"];
+	level: LogLevel;
+	message: string;
+	/** null for a record without data. */
+	data: unknown;
+	createdAt: Date;
+}
+
+export interface ListRunLogsParams {
+	/** Only the records of this step. One the run does not have matches nothing. */
+	stepId?: string;
+	/** The lowest level to show: `warn` shows `warn` and `error`. */
+	level?: LogLevel;
+	limit: number;
+	/** The `next` of the page before. Omit for the first page. */
+	after?: string;
+}
+
+export interface StepLogPage {
+	/** Oldest first. */
+	logs: StepLogRecord[];
+	/** null on the last page: no record after it was there when it was read. */
+	next: string | null;
+}
+
+/** The levels of a record, lowest first. */
+const LOG_LEVELS: LogLevel[] = ["debug", "info", "warn", "error"];
 
 /**
  * The setting in which a transaction says whose rows it works on: the id of
@@ -1109,6 +1155,38 @@ export class DatabaseClient {
 			}
 			return { retryAt: null };
 		});
+	}
+
+	/**
+	 * Adds a batch of records to the log of a step, in the order of the batch
+	 * (decision F22). One statement: the whole batch is stored, or none of it.
+	 *
+	 * The owner and the run are the step's, read in the statement. A step that
+	 * is gone gets no record, and that is no error: its log went with it.
+	 *
+	 * Each record is dated on the database's clock, by how long ago the worker
+	 * made it: the worker's own clock decides the distance between two
+	 * records, never the time itself (decision F19).
+	 *
+	 * The lease is not asked for. A record is what was said or decided during
+	 * an attempt, also one whose worker lost the job since: that the lease was
+	 * lost is itself a record. Nothing a run goes on from is written here.
+	 */
+	async appendStepLogs(stepExecutionId: string, attemptNo: number, records: StepLogInput[]): Promise<void> {
+		if (records.length === 0) return;
+
+		await this.pool.query(
+			`
+			INSERT INTO step_logs (owner_id, run_id, step_execution_id, attempt_no, source, level, message, data, created_at)
+			SELECT s.owner_id, s.run_id, s.id, $2, r.record->>'source', r.record->>'level', r.record->>'message',
+				NULLIF(r.record->'data', 'null'::jsonb),
+				NOW() - GREATEST((r.record->>'ageMs')::float8, 0) * INTERVAL '1 millisecond'
+			FROM step_executions s, jsonb_array_elements($3::jsonb) WITH ORDINALITY AS r(record, n)
+			WHERE s.id = $1
+			ORDER BY r.n
+			`,
+			[stepExecutionId, attemptNo, toJson(records.map(({ source, level, message, data, ageMs }) => ({ source, level, message, data, ageMs })))],
+		);
 	}
 
 	// --- Workflows and drafts ---
@@ -1890,6 +1968,81 @@ export class DatabaseClient {
 	async getStep(ownerId: string, runId: string, stepId: string): Promise<StepDetail | null> {
 		const found = (await this.readSteps(ownerId, runId, stepId))?.[0];
 		return found ? { ...found.step, input: found.input, output: found.output } : null;
+	}
+
+	/**
+	 * One page of the log of a run, oldest record first: what the nodes of its
+	 * steps logged and what the worker decided about each attempt (decision
+	 * F22). Every filter that is given narrows the list. Returns null if the
+	 * user has no such run; a run that has logged nothing has an empty page.
+	 *
+	 * Paged by keyset on the id, the order of idx_step_logs_run: the next page
+	 * starts after the last record of this one. A run that is still executing
+	 * adds records at the end, so a reader that keeps the last `next` it was
+	 * given reads on from there.
+	 */
+	async listRunLogs(ownerId: string, runId: string, params: ListRunLogsParams): Promise<StepLogPage | null> {
+		if (!Number.isInteger(params.limit) || params.limit < 1) {
+			throw new RangeError(`limit must be a positive integer, got ${params.limit}`);
+		}
+
+		// One row more than asked for tells whether there is a next page.
+		const values: unknown[] = [ownerId, runId, params.limit + 1];
+		const conditions: string[] = [];
+		const value = (given: unknown): string => `$${values.push(given)}`;
+
+		if (params.stepId !== undefined) conditions.push(`l.step_execution_id = ${value(params.stepId)}::uuid`);
+		if (params.level !== undefined) conditions.push(`l.level = ANY(${value(LOG_LEVELS.slice(LOG_LEVELS.indexOf(params.level)))}::text[])`);
+		if (params.after !== undefined) conditions.push(`l.id > ${value(params.after)}::bigint`);
+
+		// A run without a record to return still comes back as one row, without a record.
+		const result = await this.asUser(ownerId, (client) =>
+			client.query<{
+				id: string | null;
+				step_execution_id: string;
+				attempt_no: number;
+				source: StepLog["source"];
+				level: LogLevel;
+				message: string;
+				data: unknown;
+				created_at: Date;
+			}>(
+				`
+				WITH run AS (SELECT r.id FROM runs r WHERE r.id = $2 AND r.owner_id = $1)
+				SELECT l.id, l.step_execution_id, l.attempt_no, l.source, l.level, l.message, l.data, l.created_at
+				FROM run
+				LEFT JOIN LATERAL (
+					SELECT l.id, l.step_execution_id, l.attempt_no, l.source, l.level, l.message, l.data, l.created_at
+					FROM step_logs l
+					WHERE ${["l.run_id = run.id", "l.owner_id = $1", ...conditions].join(" AND ")}
+					ORDER BY l.id
+					LIMIT $3
+				) l ON true
+				ORDER BY l.id
+				`,
+				values,
+			),
+		);
+
+		if (result.rows.length === 0) return null;
+
+		const found = result.rows.filter((row) => row.id !== null);
+		const rows = found.slice(0, params.limit);
+
+		return {
+			logs: rows.map((row) => ({
+				id: row.id as string,
+				stepId: row.step_execution_id,
+				attemptNo: row.attempt_no,
+				source: row.source,
+				level: row.level,
+				message: row.message,
+				// SQL NULL (no data) is null here.
+				data: row.data ?? null,
+				createdAt: row.created_at,
+			})),
+			next: found.length > params.limit ? (rows[rows.length - 1].id as string) : null,
+		};
 	}
 
 	async close(): Promise<void> {

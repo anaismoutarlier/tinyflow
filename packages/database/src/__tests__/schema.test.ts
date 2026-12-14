@@ -35,6 +35,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('Database Schema', () => {
       'sessions',
       'step_attempts',
       'step_executions',
+      'step_logs',
       'trigger_deliveries',
       'users',
       'workflow_drafts',

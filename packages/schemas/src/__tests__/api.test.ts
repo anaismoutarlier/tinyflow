@@ -17,6 +17,8 @@ import {
 	StartRunRequestSchema,
 	StartTestRunRequestSchema,
 	StepListResponseSchema,
+	StepLogListResponseSchema,
+	StepLogSchema,
 	StepResponseSchema,
 	StepSummarySchema,
 	UpdateWorkflowRequestSchema,
@@ -498,5 +500,35 @@ describe("response schemas", () => {
 	it("StepResponseSchema adds the input and the output", () => {
 		expect(StepResponseSchema.strict().safeParse({ ...step, input: { order: 7 }, output: [1, 2] }).success).toBe(true);
 		expect(StepResponseSchema.strict().safeParse({ ...skipped, input: null, output: null }).success).toBe(true);
+	});
+
+	const log = { id: "42", stepId: NODE_ID, attemptNo: 1, source: "node", level: "info", message: "order received", data: { order: 7 }, createdAt: at };
+
+	it("StepLogSchema describes one record of a step's log (decision F22)", () => {
+		const { data: _data, ...withoutData } = log;
+
+		expect(StepLogSchema.strict().safeParse(log).success).toBe(true);
+		// What the worker says about an attempt, and a record without data.
+		expect(StepLogSchema.strict().safeParse({ ...log, source: "worker", level: "warn", data: null }).success).toBe(true);
+		expect(StepLogSchema.strict().safeParse(withoutData).success).toBe(true);
+		expect(issuePaths(StepLogSchema, { ...log, source: "api" })).toEqual(["source"]);
+		expect(issuePaths(StepLogSchema, { ...log, level: "fatal" })).toEqual(["level"]);
+		expect(issuePaths(StepLogSchema, { ...log, attemptNo: 0 })).toEqual(["attemptNo"]);
+		expect(issuePaths(StepLogSchema, { ...log, stepId: "the first" })).toEqual(["stepId"]);
+		expect(issuePaths(StepLogSchema, { ...log, createdAt: "today" })).toEqual(["createdAt"]);
+	});
+
+	it("StepLogSchema has the id as text: a number of the database that may not fit a number here", () => {
+		expect(StepLogSchema.safeParse({ ...log, id: "9007199254740993" }).success).toBe(true);
+		expect(issuePaths(StepLogSchema, { ...log, id: 42 })).toEqual(["id"]);
+		expect(issuePaths(StepLogSchema, { ...log, id: "4.2" })).toEqual(["id"]);
+		expect(issuePaths(StepLogSchema, { ...log, id: "" })).toEqual(["id"]);
+	});
+
+	it("StepLogListResponseSchema is a page of the log, with the cursor of the next", () => {
+		expect(StepLogListResponseSchema.strict().safeParse({ logs: [log], nextCursor: "b3BhcXVl" }).success).toBe(true);
+		expect(StepLogListResponseSchema.strict().safeParse({ logs: [], nextCursor: null }).success).toBe(true);
+		expect(issuePaths(StepLogListResponseSchema, { logs: [] })).toEqual(["nextCursor"]);
+		expect(issuePaths(StepLogListResponseSchema, { nextCursor: null })).toEqual(["logs"]);
 	});
 });

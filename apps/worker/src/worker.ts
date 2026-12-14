@@ -11,6 +11,7 @@ import type {
 	ParkStepResult,
 	RenewedLease,
 	StepContext,
+	StepLogInput,
 } from "@tinyflow/database";
 import {
 	GraphPlanner,
@@ -37,6 +38,7 @@ import {
 	type WorkflowNode,
 } from "@tinyflow/schemas";
 import { createWorkerLog, type WorkerLog } from "./logger.js";
+import { StepLog } from "./stepLog.js";
 
 export type { WorkerLog, WorkerLogEntry } from "./logger.js";
 
@@ -52,6 +54,7 @@ export interface WorkerStore {
 	completeStep(params: CompleteStepParams): Promise<void>;
 	failStep(params: FailStepParams): Promise<FailStepResult>;
 	parkStep(params: ParkStepParams): Promise<ParkStepResult>;
+	appendStepLogs(stepExecutionId: string, attemptNo: number, records: StepLogInput[]): Promise<void>;
 }
 
 /** How many attempts of one step may be lost with their worker before the step fails (decision F18). */
@@ -131,6 +134,11 @@ interface HeldJob {
 	 * reason says which.
 	 */
 	controller: AbortController;
+	/**
+	 * The log of the attempt (decision F22), from when the attempt has begun:
+	 * what its node logs, and what the worker says about the attempt.
+	 */
+	stepLog?: StepLog;
 }
 
 /**
@@ -183,6 +191,17 @@ const noop = () => {};
  *
  * The worker holds up to `concurrency` jobs at a time (decision F11), each
  * with its own renewals.
+ *
+ * An attempt has a log (decisions F15 and F22): what its node logs, and what
+ * the worker decides about it (a retry and its time, a wait and its end, a
+ * failure, a cancel, a lost job). The records go to stdout as before, and
+ * to the database in batches, each a storage call of its own
+ * (`appendStepLogs`): with every renewal that kept the lease, before the
+ * result, and once more when the worker is done with the job. An attempt
+ * whose worker dies keeps the batches that were written. A batch that cannot
+ * be written is reported on stdout and never changes what becomes of the
+ * step. What the worker decides is written after the result it describes,
+ * so a worker that dies between the two leaves the result without its record.
  *
  * Whether a failed step is tried again is the answer of its retry policy to
  * the category of the error: the policy of the node's kind, with what the
@@ -372,6 +391,7 @@ export class WorkflowWorker {
 		} catch (error) {
 			if (error instanceof JobGivenUp) {
 				this.log({ level: "warn", message: error.message, workerId: this.workerId, jobId: lease.jobId, stepExecutionId: lease.stepExecutionId });
+				job.stepLog?.note("warn", error.message);
 				return;
 			}
 			if (!isFencingError(error)) throw error;
@@ -385,7 +405,30 @@ export class WorkflowWorker {
 				stepExecutionId: lease.stepExecutionId,
 				error: sanitizeErrorMessage(error),
 			});
+			// Without the error: it names the worker that holds the job now.
+			job.stepLog?.note("warn", LEASE_LOST);
+		} finally {
+			// What is left of the attempt's log, and what was said about its end.
+			// The log of an attempt is not its result: it is written whoever holds the job.
+			await job.stepLog?.close();
 		}
+	}
+
+	/** The log of an attempt that has begun. A batch that cannot be written is the worker's to report, not the step's to fail for. */
+	private openStepLog(lease: Lease, attemptNo: number): StepLog {
+		return new StepLog(
+			(records) => this.store.appendStepLogs(lease.stepExecutionId, attemptNo, records),
+			({ error, records, kept }) =>
+				this.log({
+					level: "warn",
+					message: kept ? "Step log could not be written; its records are kept for the next batch" : "Step log could not be written; its records were dropped",
+					workerId: this.workerId,
+					stepExecutionId: lease.stepExecutionId,
+					attempt: attemptNo,
+					records,
+					error: sanitizeErrorMessage(error),
+				}),
+		);
 	}
 
 	/**
@@ -434,10 +477,25 @@ export class WorkflowWorker {
 		if (!attempt) return; // The run finished, or a cancel was requested, in the meantime; the job is gone.
 		const { attemptNo } = attempt;
 
+		// There is an attempt to keep a log for from here on.
+		const stepLog = this.openStepLog(lease, attemptNo);
+		job.stepLog = stepLog;
+
 		// Storage errors from here on are deliberately not caught by `execute`:
 		// neither a step whose data could not be read nor a result that could
 		// not be written must be turned into a failure of the step.
-		const outcome = attempt.resume ? await this.finishWait(lease, attempt.resume.output) : await this.execute(job, attempt);
+		let outcome: StepOutcome;
+		if (attempt.resume) {
+			outcome = await this.finishWait(lease, attempt.resume.output);
+			// For the log of the step only: a wait that went as asked is nothing the worker's output reports.
+			stepLog.note("info", "Step continues; its wait is over");
+		} else {
+			outcome = await this.execute(job, attempt);
+		}
+
+		// Before the result (decision F22): once the result is stored, the next
+		// step may begin, and its records must come after these.
+		await stepLog.flush();
 
 		if (outcome.type === "complete") {
 			const { type: _type, ...result } = outcome;
@@ -449,18 +507,14 @@ export class WorkflowWorker {
 			const { type: _type, ...wait } = outcome;
 			const parked = await this.store.parkStep({ ...lease, attemptNo, ...wait, runLifetimeMs: this.runLifetimeMs });
 
+			if (parked.status === "waiting") {
+				stepLog.note("info", "Step waits; it continues when its time has come", { resumeAt: parked.resumeAt.toISOString() });
+			}
 			// The database's answer, as for a retry: it begins no wait that would end after the run.
 			if (parked.status === "expired") {
-				this.log({
-					level: "error",
-					message: "Step failed",
-					workerId: this.workerId,
-					stepExecutionId: lease.stepExecutionId,
-					attempt: attemptNo,
-					errorCode: "RUN_LIFETIME_EXCEEDED",
-					errorCategory: "expired",
-					error: "The step asked to wait until after the end of the run's lifetime",
-				});
+				const failure = { errorCode: "RUN_LIFETIME_EXCEEDED", errorCategory: "expired", error: "The step asked to wait until after the end of the run's lifetime" };
+				this.log({ level: "error", message: "Step failed", workerId: this.workerId, stepExecutionId: lease.stepExecutionId, attempt: attemptNo, ...failure });
+				stepLog.note("error", "Step failed", failure);
 			}
 			return;
 		}
@@ -475,34 +529,31 @@ export class WorkflowWorker {
 			runLifetimeMs: this.runLifetimeMs,
 		});
 
+		// What the worker's output says of the step, and the log of the step
+		// with it: the same, without what the log of a step already knows.
+		const about = { workerId: this.workerId, stepExecutionId: lease.stepExecutionId, attempt: attemptNo };
+
 		// A cancel that went as asked is no error of the worker's.
 		if (outcome.errorCategory === "canceled") {
-			this.log({
-				level: "info",
-				message: "Step stopped; its run was canceled",
-				workerId: this.workerId,
-				stepExecutionId: lease.stepExecutionId,
-				attempt: attemptNo,
-				errorCode: outcome.errorCode,
-				errorCategory: outcome.errorCategory,
-			});
+			const canceled = { errorCode: outcome.errorCode, errorCategory: outcome.errorCategory };
+			this.log({ level: "info", message: "Step stopped; its run was canceled", ...about, ...canceled });
+			stepLog.note("info", "Step stopped; its run was canceled", canceled);
 			return;
 		}
 
 		// After the write: whether the step is tried again is the database's
 		// answer. It schedules no retry that would come after the end of the
 		// run, and none for a run that is being canceled.
-		this.log({
-			level: retryAt ? "warn" : "error",
-			message: retryAt ? "Step failed; it will be retried" : "Step failed",
-			workerId: this.workerId,
-			stepExecutionId: lease.stepExecutionId,
-			attempt: attemptNo,
+		const level = retryAt ? "warn" : "error";
+		const message = retryAt ? "Step failed; it will be retried" : "Step failed";
+		const failure = {
 			errorCode: outcome.errorCode,
 			errorCategory: outcome.errorCategory,
 			error: outcome.error,
 			...(retryAt ? { retryAt: retryAt.toISOString() } : {}),
-		});
+		};
+		this.log({ level, message, ...about, ...failure });
+		stepLog.note(level, message, failure);
 	}
 
 	/**
@@ -631,6 +682,15 @@ export class WorkflowWorker {
 			Math.min(this.attemptTimeoutMs, MAX_TIMER_MS),
 		);
 
+		// stdout keeps receiving every record (decision F15); the log of the attempt gets it too, for as long as the attempt lasts.
+		const { stepLog } = job;
+		const logger: NodeLogger = {
+			log: (record) => {
+				this.logger.log(record);
+				stepLog?.logger.log(record);
+			},
+		};
+
 		try {
 			const running = this.executor.execute(node.kind, node.config, step.input, {
 				runId: step.runId,
@@ -640,7 +700,7 @@ export class WorkflowWorker {
 				idempotencyKey: `${step.runId}:${step.nodeId}`,
 				signal,
 				scope: this.buildScope(definition, step),
-				logger: this.logger,
+				logger,
 			});
 			// A node may answer long after it was told to stop. Nobody listens by then.
 			running.catch(noop);
@@ -721,6 +781,10 @@ export class WorkflowWorker {
 			} else {
 				endLeaseAt(sentAt + leaseMs);
 				renewIn(sentAt + every - Date.now());
+				// With each renewal (decision F22), and not waited for: a worker that
+				// dies from here on leaves what its node logged so far. Only when the
+				// job is kept: one that is let go writes its log at its end.
+				void job.stepLog?.flush();
 			}
 		};
 
