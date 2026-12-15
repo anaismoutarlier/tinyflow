@@ -1,4 +1,6 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { createServer, type IncomingHttpHeaders, type Server, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import { describe, it, expect, beforeAll, beforeEach, afterAll, afterEach, vi } from "vitest";
 import {
 	FencingError,
 	RunNotVisibleError,
@@ -16,7 +18,7 @@ import {
 	type StepLogInput,
 } from "@tinyflow/database";
 import { NodeRegistry } from "@tinyflow/engine";
-import { registerBuiltinNodes } from "@tinyflow/nodes";
+import { createHttpRequestNode, registerBuiltinNodes } from "@tinyflow/nodes";
 import type { NodeDefinition, NodeExecutionContext, NodeLogRecord, RetryPolicy, WorkflowDefinition, WorkflowNode } from "@tinyflow/schemas";
 import { RETRYING, failure, fakeNode, id, workflow } from "./test-helpers.js";
 import { WorkflowWorker, type WorkerLogEntry, type WorkerOptions, type WorkerStore } from "../worker.js";
@@ -811,6 +813,61 @@ describe("WorkflowWorker — failures", () => {
 		expect(once.store.failed[0]).toMatchObject({ errorCategory: "server_error", retryDelayMs: undefined });
 	});
 
+	describe("when the error says how long the other side asked to wait (decision F46)", () => {
+		const busy = (retryAfterMs: unknown) => async () => {
+			throw Object.assign(failure("HTTP_ERROR_STATUS", "rate_limited", "POST api.example.com answered 429"), { retryAfterMs });
+		};
+		const delayOf = async (retryAfterMs: unknown, options: Parameters<typeof setupFake>[1] = {}): Promise<number | undefined> => {
+			const { store, worker } = setupFake(busy(retryAfterMs), { defaultRetry: RETRYING, worker: { random: () => 0.5 }, ...options });
+			await worker.runOnce();
+			expect(store.failed).toHaveLength(1);
+			return store.failed[0].retryDelayMs;
+		};
+
+		it("waits that long when it is longer than the backoff, and the backoff when it is not", async () => {
+			// The backoff: half of the first delay of one second.
+			expect(await delayOf(30_000)).toBe(30_000);
+			expect(await delayOf(200)).toBe(500);
+			expect(await delayOf(0)).toBe(500);
+		});
+
+		it("waits one hour at most", async () => {
+			expect(await delayOf(3_600_000)).toBe(3_600_000);
+			expect(await delayOf(86_400_000)).toBe(3_600_000);
+		});
+
+		it("never retries for it: the policy decides that", async () => {
+			// A kind without a policy, the last attempt of the policy, and a policy that does not name the category.
+			const { store, worker } = setupFake(busy(30_000));
+			await worker.runOnce();
+			expect(store.failed[0]).toMatchObject({ errorCategory: "rate_limited", retryDelayMs: undefined });
+
+			expect(await delayOf(30_000, { attemptNo: 3 })).toBeUndefined();
+			expect(await delayOf(30_000, { retry: { retryOn: ["server_error"] } })).toBeUndefined();
+		});
+
+		it.each([-1, Number.NaN, Number.POSITIVE_INFINITY, "30000", null])("takes no notice of %s", async (retryAfterMs) => {
+			expect(await delayOf(retryAfterMs)).toBe(500);
+		});
+
+		it("records nothing but the delay: the attempt has the code, the category, and the message of the error", async () => {
+			const { store, worker } = setupFake(busy(30_000), { defaultRetry: RETRYING, worker: { random: () => 0.5 } });
+			await worker.runOnce();
+
+			expect(store.failed).toEqual([
+				{
+					...LEASE,
+					attemptNo: 1,
+					error: "POST api.example.com answered 429",
+					errorCode: "HTTP_ERROR_STATUS",
+					errorCategory: "rate_limited",
+					retryDelayMs: 30_000,
+					runLifetimeMs: THIRTY_DAYS_MS,
+				},
+			]);
+		});
+	});
+
 	it("fails the step for good, without executing it, when its stored retry policy is out of bounds", async () => {
 		let executed = false;
 		const { store, worker } = setupFake(
@@ -1205,12 +1262,20 @@ describe("WorkflowWorker — a step that waits (decision F21)", () => {
 		});
 
 		it("fails the step for good when the kind of its node is not registered any more", async () => {
-			const { store, worker } = setup({ definition: fakeFlow(), node: 2, input: {}, outputs: [[1, {}]], resume: { output: 5 } });
+			// A kind that the workflow schema knows and that no built-in node has.
+			const definition = workflow(
+				[
+					{ n: 1, kind: "manualTrigger" },
+					{ n: 2, kind: "filter" },
+				],
+				[[1, "default", 2]],
+			);
+			const { store, worker } = setup({ definition, node: 2, input: {}, outputs: [[1, {}]], resume: { output: 5 } });
 			await worker.runOnce();
 
 			expect(store.completed).toEqual([]);
 			expect(store.failed[0]).toMatchObject({ errorCategory: "configuration", retryDelayMs: undefined });
-			expect(store.failed[0].error).toContain("httpRequest");
+			expect(store.failed[0].error).toContain("filter");
 		});
 
 		it("fails the step for good when the stored workflow is not a valid definition", async () => {
@@ -1993,5 +2058,141 @@ describe("WorkflowWorker — the log of a step (decisions F15 and F22)", () => {
 
 			await expect(worker.runOnce()).rejects.toThrow("connection terminated");
 		});
+	});
+});
+
+describe("WorkflowWorker — the HTTP Request node (decisions F14, F17, and F46)", () => {
+	/** What the server of the test was sent, and what it answers next. */
+	const received: Array<{ method: string; url: string; headers: IncomingHttpHeaders; body: string }> = [];
+	let answer: (res: ServerResponse) => void;
+	let server: Server;
+	let origin: string;
+	let node: NodeDefinition;
+
+	beforeAll(async () => {
+		server = createServer((req, res) => {
+			const chunks: Buffer[] = [];
+			req.on("data", (chunk: Buffer) => chunks.push(chunk));
+			req.on("end", () => {
+				received.push({ method: req.method ?? "", url: req.url ?? "", headers: req.headers, body: Buffer.concat(chunks).toString("utf8") });
+				answer(res);
+			});
+		});
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+
+		const { port } = server.address() as AddressInfo;
+		origin = `http://127.0.0.1:${port}`;
+		// The test server is on this machine: an exception, as an installation states one (decision F7).
+		node = createHttpRequestNode({ allowedPrivateHosts: [`127.0.0.1:${port}`] });
+	});
+
+	afterAll(async () => {
+		await new Promise((resolve) => server.close(resolve));
+	});
+
+	beforeEach(() => {
+		received.length = 0;
+	});
+
+	const status = (code: number, headers: Record<string, string> = {}) => {
+		answer = (res) => {
+			res.writeHead(code, { "content-type": "application/json", ...headers });
+			res.end(JSON.stringify({ code }));
+		};
+	};
+
+	const calling = (config: Record<string, unknown>, options: Partial<SetupOptions> = {}) =>
+		setup({
+			definition: workflow(
+				[
+					{ n: 1, kind: "manualTrigger", name: "start" },
+					{ n: 2, kind: "httpRequest", name: "call", config },
+					{ n: 3, kind: "end" },
+				],
+				[
+					[1, "default", 2],
+					[2, "default", 3],
+				],
+			),
+			node: 2,
+			input: { order: 7 },
+			outputs: [[1, { order: 7 }]],
+			extraNodes: [node],
+			worker: { random: () => 0.5 },
+			...options,
+		});
+
+	it("sends the request with the key of the step, and stores the answer as the step's output", async () => {
+		status(201);
+		const { store, worker } = calling({ method: "POST", url: `${origin}/orders/{{ input.order }}`, body: { order: "{{ input.order }}" } });
+		await worker.runOnce();
+
+		expect(store.failed).toEqual([]);
+		expect(received).toHaveLength(1);
+		expect(received[0]).toMatchObject({ method: "POST", url: "/orders/7", body: JSON.stringify({ order: 7 }) });
+		// The same for every attempt of the step, so that the other side can tell a repetition (decision F14).
+		expect(received[0].headers["idempotency-key"]).toBe(`run-1:${id(2)}`);
+
+		expect(store.completed).toHaveLength(1);
+		expect(store.completed[0].output).toMatchObject({ status: 201, body: { code: 201 } });
+	});
+
+	it("waits as long as the other side asked before it tries a 429 again", async () => {
+		status(429, { "retry-after": "30" });
+		const { store, worker } = calling({ url: `${origin}/orders` });
+		await worker.runOnce();
+
+		expect(store.completed).toEqual([]);
+		expect(store.failed).toHaveLength(1);
+		// Without the header it would be the backoff: half of the first delay of one second.
+		expect(store.failed[0]).toMatchObject({ errorCode: "HTTP_ERROR_STATUS", errorCategory: "rate_limited", retryDelayMs: 30_000 });
+		expect(store.failed[0].error).toBe(`GET 127.0.0.1:${new URL(origin).port} answered 429`);
+	});
+
+	it("tries a 503 again after the backoff of its kind, three times in all", async () => {
+		status(503);
+		const delays: Array<number | undefined> = [];
+		for (const attemptNo of [1, 2, 3]) {
+			const { store, worker } = calling({ url: `${origin}/orders` }, { attemptNo });
+			await worker.runOnce();
+			expect(store.failed[0]).toMatchObject({ errorCode: "HTTP_ERROR_STATUS", errorCategory: "server_error" });
+			delays.push(store.failed[0].retryDelayMs);
+		}
+
+		expect(delays).toEqual([500, 1000, undefined]);
+		expect(received).toHaveLength(3);
+	});
+
+	it("does not try again what trying again cannot fix: a 404, and an address that is not called", async () => {
+		status(404, { "retry-after": "30" });
+		const missing = calling({ url: `${origin}/orders` });
+		await missing.worker.runOnce();
+		expect(missing.store.failed[0]).toMatchObject({ errorCode: "HTTP_ERROR_STATUS", errorCategory: "client_error", retryDelayMs: undefined });
+
+		received.length = 0;
+		const refused = calling({ url: "{{ input.url }}" }, { input: { url: "http://127.0.0.1:9/" } });
+		await refused.worker.runOnce();
+		expect(refused.store.failed[0]).toMatchObject({ errorCode: "HTTP_ADDRESS_REFUSED", errorCategory: "refused", retryDelayMs: undefined });
+		expect(received).toEqual([]);
+	});
+
+	it("follows what the node states over the policy of the kind", async () => {
+		status(503);
+		const once = setup({
+			definition: workflow(
+				[
+					{ n: 1, kind: "manualTrigger" },
+					{ n: 2, kind: "httpRequest", config: { url: `${origin}/orders` }, retry: { maxAttempts: 1 } },
+				],
+				[[1, "default", 2]],
+			),
+			node: 2,
+			input: {},
+			outputs: [[1, {}]],
+			extraNodes: [node],
+		});
+		await once.worker.runOnce();
+
+		expect(once.store.failed[0]).toMatchObject({ errorCategory: "server_error", retryDelayMs: undefined });
 	});
 });

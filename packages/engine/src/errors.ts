@@ -8,6 +8,12 @@ export interface ErrorClassification {
 	category: ErrorCategory;
 	/** Sanitized, length-bounded text that is safe to persist. */
 	message: string;
+	/**
+	 * How long the other side asked to wait before the next try, when the error
+	 * states it (decision F46). It never asks for a retry: the policy decides
+	 * that, and this only makes the wait of a retry longer.
+	 */
+	retryAfterMs?: number;
 }
 
 const CATEGORIES: ReadonlySet<unknown> = new Set(ErrorCategorySchema.options);
@@ -23,25 +29,28 @@ const CATEGORIES: ReadonlySet<unknown> = new Set(ErrorCategorySchema.options);
  *   default policy retries it; a node that knows better states a category.
  *
  * It does not say whether the step is retried: that is the policy's answer
- * (see shouldRetry), not the error's.
+ * (see shouldRetry), not the error's. An error may state how long the other
+ * side asked to wait (`retryAfterMs`, decision F46), which is passed on for
+ * the case that the policy retries.
  *
  * Detection is structural rather than `instanceof` so that it keeps working
  * when two copies of a package are loaded.
  */
 export function classifyError(error: unknown): ErrorClassification {
 	const message = sanitizeErrorMessage(error);
-	const fields = typeof error === "object" && error !== null ? (error as { code?: unknown; category?: unknown; name?: unknown }) : {};
+	const fields = typeof error === "object" && error !== null ? (error as { code?: unknown; category?: unknown; name?: unknown; retryAfterMs?: unknown }) : {};
 	const code = typeof fields.code === "string" && fields.code !== "" ? fields.code : undefined;
+	const wait = typeof fields.retryAfterMs === "number" && Number.isFinite(fields.retryAfterMs) && fields.retryAfterMs >= 0 ? { retryAfterMs: fields.retryAfterMs } : {};
 
 	if (CATEGORIES.has(fields.category)) {
-		return { code: code ?? "UNKNOWN_ERROR", category: fields.category as ErrorCategory, message };
+		return { code: code ?? "UNKNOWN_ERROR", category: fields.category as ErrorCategory, message, ...wait };
 	}
 
 	if (fields.name === "ZodError") {
 		return { code: "VALIDATION_FAILED", category: "validation", message };
 	}
 
-	return { code: code ?? "UNKNOWN_ERROR", category: "unknown", message };
+	return { code: code ?? "UNKNOWN_ERROR", category: "unknown", message, ...wait };
 }
 
 /**

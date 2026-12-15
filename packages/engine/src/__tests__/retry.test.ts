@@ -51,6 +51,36 @@ describe("retryDelayMs", () => {
 			expect(delay).toBeLessThanOrEqual(2000);
 		}
 	});
+
+	describe("when the other side said how long to wait (decisions F19 and F46)", () => {
+		const half = () => 0.5;
+
+		it("is the larger of that and the backoff", () => {
+			expect(retryDelayMs(steady, 1, half, 5000)).toBe(5000);
+			expect(retryDelayMs(steady, 3, half, 1500)).toBe(4000);
+			// Against the backoff as it is after jitter, so the step never comes back before the other side asked.
+			expect(retryDelayMs(http, 1, half, 800)).toBe(800);
+			expect(retryDelayMs(http, 1, half, 300)).toBe(500);
+			expect(retryDelayMs(http, 1, () => 0, 0)).toBe(0);
+		});
+
+		it("may be longer than the longest delay of the policy, and is one hour at most", () => {
+			expect(retryDelayMs(steady, 1, half, 120_000)).toBe(120_000);
+			expect(retryDelayMs(steady, 1, half, 3_600_000)).toBe(3_600_000);
+			expect(retryDelayMs(steady, 1, half, 3_600_001)).toBe(3_600_000);
+			expect(retryDelayMs(steady, 1, half, 86_400_000)).toBe(3_600_000);
+			expect(retryDelayMs(steady, 1, half, Number.MAX_VALUE)).toBe(3_600_000);
+		});
+
+		it("is a whole number of milliseconds, and never shorter than what was asked", () => {
+			expect(retryDelayMs(steady, 1, half, 1200.2)).toBe(1201);
+		});
+
+		it.each([undefined, -1, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY])("is the backoff alone for %s", (retryAfterMs) => {
+			expect(retryDelayMs(steady, 2, half, retryAfterMs)).toBe(2000);
+			expect(retryDelayMs(http, 2, half, retryAfterMs)).toBe(1000);
+		});
+	});
 });
 
 describe("shouldRetry", () => {

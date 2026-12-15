@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { attemptTimeoutMsFrom, concurrencyFrom, maxAbandonedAttemptsFrom, runLifetimeMsFrom, shutdownGraceMsFrom } from "../config.js";
+import { allowedPrivateHostsFrom, attemptTimeoutMsFrom, concurrencyFrom, maxAbandonedAttemptsFrom, runLifetimeMsFrom, shutdownGraceMsFrom } from "../config.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -82,4 +82,27 @@ describe("shutdownGraceMsFrom", () => {
 	it.each(["0", "-1", "1.5", "1e3", "a while", "30s", "Infinity", "86401"])("refuses %j instead of guessing what was meant", (value) => {
 		expect(() => shutdownGraceMsFrom({ SHUTDOWN_GRACE_SECONDS: value })).toThrow(/SHUTDOWN_GRACE_SECONDS must be a whole number of seconds, between 1 and 86400/);
 	});
+});
+
+describe("allowedPrivateHostsFrom", () => {
+	it.each([[undefined], [""], ["  "], [" , "]])("is no exception for %j: the HTTP Request node calls public addresses only (decision F7)", (value) => {
+		expect(allowedPrivateHostsFrom({ HTTP_ALLOWED_PRIVATE_HOSTS: value })).toEqual([]);
+	});
+
+	it("reads pairs of a host and a port, separated by commas", () => {
+		expect(allowedPrivateHostsFrom({ HTTP_ALLOWED_PRIVATE_HOSTS: "localhost:8080" })).toEqual(["localhost:8080"]);
+		expect(allowedPrivateHostsFrom({ HTTP_ALLOWED_PRIVATE_HOSTS: " localhost:8080 , 10.0.0.5:443,[::1]:3000 " })).toEqual(["localhost:8080", "10.0.0.5:443", "[::1]:3000"]);
+	});
+
+	it("writes a host as the URL of a request will write it, and names a pair once", () => {
+		expect(allowedPrivateHostsFrom({ HTTP_ALLOWED_PRIVATE_HOSTS: "Internal.Example:8443,internal.example:8443" })).toEqual(["internal.example:8443"]);
+	});
+
+	it.each(["localhost", "localhost:", ":8080", "localhost:0", "localhost:65536", "http://localhost:8080", "localhost:8080/path", "10.0.0.0/8:80", "*:8080", "::1:3000"])(
+		"refuses %j instead of guessing what was meant",
+		(value) => {
+			expect(() => allowedPrivateHostsFrom({ HTTP_ALLOWED_PRIVATE_HOSTS: value })).toThrow(/HTTP_ALLOWED_PRIVATE_HOSTS must be a list of host:port pairs/);
+			expect(() => allowedPrivateHostsFrom({ HTTP_ALLOWED_PRIVATE_HOSTS: `localhost:8080,${value}` })).toThrow(/HTTP_ALLOWED_PRIVATE_HOSTS/);
+		},
+	);
 });

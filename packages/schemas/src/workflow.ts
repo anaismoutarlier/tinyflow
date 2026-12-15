@@ -18,7 +18,7 @@ export const NodeKindSchema = z.enum([
 export type NodeKind = z.infer<typeof NodeKindSchema>;
 
 // How a node is grouped in the node catalog (and, later, in the editor's palette)
-export const NodeCategorySchema = z.enum(["trigger", "transform", "control", "utility"]);
+export const NodeCategorySchema = z.enum(["trigger", "transform", "control", "utility", "action"]);
 
 export type NodeCategory = z.infer<typeof NodeCategorySchema>;
 

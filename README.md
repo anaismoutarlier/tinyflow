@@ -272,7 +272,7 @@ docs/           Specification, design documents, phase status
 
 ## Development
 
-Requires Node.js 18 or newer and pnpm 8 or newer.
+Requires Node.js 22.19 or newer and pnpm 8 or newer.
 
 ```bash
 pnpm install

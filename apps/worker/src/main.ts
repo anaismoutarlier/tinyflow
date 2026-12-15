@@ -2,7 +2,7 @@ import { Pool } from "pg";
 import { DatabaseClient, checkRole, resolveConnectionString } from "@tinyflow/database";
 import { NodeRegistry } from "@tinyflow/engine";
 import { registerBuiltinNodes } from "@tinyflow/nodes";
-import { attemptTimeoutMsFrom, concurrencyFrom, maxAbandonedAttemptsFrom, runLifetimeMsFrom, shutdownGraceMsFrom } from "./config.js";
+import { allowedPrivateHostsFrom, attemptTimeoutMsFrom, concurrencyFrom, maxAbandonedAttemptsFrom, runLifetimeMsFrom, shutdownGraceMsFrom } from "./config.js";
 import { createNodeLogger, createWorkerLog } from "./logger.js";
 import { WorkflowWorker, type WorkerOptions } from "./worker.js";
 
@@ -22,6 +22,7 @@ if (!connectionString) {
 
 // A setting that cannot be read stops the worker here, before it takes a job.
 let settings: Pick<WorkerOptions, "concurrency" | "attemptTimeoutMs" | "shutdownGraceMs" | "maxAbandonedAttempts" | "runLifetimeMs">;
+let allowedPrivateHosts: string[];
 try {
 	settings = {
 		concurrency: concurrencyFrom(process.env),
@@ -30,6 +31,7 @@ try {
 		maxAbandonedAttempts: maxAbandonedAttemptsFrom(process.env),
 		runLifetimeMs: runLifetimeMsFrom(process.env),
 	};
+	allowedPrivateHosts = allowedPrivateHostsFrom(process.env);
 } catch (error) {
 	log({ level: "error", message: error instanceof Error ? error.message : String(error) });
 	process.exit(1);
@@ -39,11 +41,21 @@ const pool = new Pool({ connectionString });
 const db = new DatabaseClient(pool);
 const worker = new WorkflowWorker({
 	store: db,
-	registry: registerBuiltinNodes(new NodeRegistry()),
+	// The HTTP Request node reads no environment: the exceptions to its address rules are handed to it here (decision F7).
+	registry: registerBuiltinNodes(new NodeRegistry(), { allowedPrivateHosts }),
 	logger: createNodeLogger(),
 	log,
 	...settings,
 });
+
+// Said at every start: with an exception, a workflow can reach a system that is not meant for the people who write workflows.
+if (allowedPrivateHosts.length > 0) {
+	log({
+		level: "warn",
+		message: `HTTP_ALLOWED_PRIVATE_HOSTS is set: the HTTP Request node may call ${allowedPrivateHosts.join(", ")}, whatever address that is. Every workflow can.`,
+		workerId: worker.workerId,
+	});
+}
 
 let shuttingDown = false;
 

@@ -489,6 +489,15 @@ describe("response schemas", () => {
 		expect(issuePaths(NodeTypeSchema, { ...type, defaultRetry: { ...defaultRetry, maxAttempts: 11 } })).toEqual(["defaultRetry.maxAttempts"]);
 	});
 
+	it("NodeTypeSchema knows the category of a node that acts on another system (decision F24)", () => {
+		const type = { kind: "httpRequest", ports: { inputs: ["default"], outputs: ["default"] }, configSchema: { type: "object" }, defaultRetry: { maxAttempts: 1, initialDelayMs: 1000, multiplier: 2, maxDelayMs: 60_000, jitter: "full", retryOn: [] } };
+
+		for (const category of ["trigger", "transform", "control", "utility", "action"]) {
+			expect(NodeTypeSchema.strict().safeParse({ ...type, category }).success).toBe(true);
+		}
+		expect(issuePaths(NodeTypeSchema, { ...type, category: "integration" })).toEqual(["category"]);
+	});
+
 	it("StepListResponseSchema is all the steps of a run: it has no cursor", () => {
 		expect(StepListResponseSchema.strict().safeParse({ steps: [step, skipped] }).success).toBe(true);
 		expect(StepListResponseSchema.strict().safeParse({ steps: [] }).success).toBe(true);

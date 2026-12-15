@@ -1,7 +1,7 @@
 import type { Express } from "express";
 import { seedUser, type TestDatabase } from "@tinyflow/database/testing";
 import { NodeRegistry } from "@tinyflow/engine";
-import { registerBuiltinNodes } from "@tinyflow/nodes";
+import { registerBuiltinNodes, type HttpRequestNodeOptions } from "@tinyflow/nodes";
 import type { NodeKind, WorkflowDefinition, WorkflowEdge, WorkflowNode } from "@tinyflow/schemas";
 import { SESSION_COOKIE, type LoginLimiterLike, type SessionLike } from "../auth.js";
 import { createApp } from "../main.js";
@@ -32,8 +32,8 @@ export interface TestApp {
  * user, and a database that answers every query with no rows. For requests
  * that are answered before a workflow or a run is looked up.
  */
-export function makeTestApp(): TestApp {
-	const registry = registerBuiltinNodes(new NodeRegistry());
+export function makeTestApp(nodeOptions?: HttpRequestNodeOptions): TestApp {
+	const registry = registerBuiltinNodes(new NodeRegistry(), nodeOptions);
 	const sessions: SessionLike = {
 		async create() {
 			return { token: "valid-session", expiresAt: new Date(Date.now() + 60_000) };

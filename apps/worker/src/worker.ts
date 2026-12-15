@@ -22,6 +22,7 @@ import {
 	retryDelayMs,
 	sanitizeErrorMessage,
 	shouldRetry,
+	type ErrorClassification,
 	type NodeRegistry,
 } from "@tinyflow/engine";
 import type { ExpressionScope } from "@tinyflow/expressions";
@@ -599,9 +600,10 @@ export class WorkflowWorker {
 
 			// What the policy has seen: the attempts of the trace without the ones that were lost with their worker.
 			const attemptsUsed = attemptNo - abandonedAttempts;
-			const failure = toFailure(error);
-			const retry = shouldRetry(policy, failure.errorCategory, attemptsUsed);
-			return { ...failure, retryDelayMs: retry ? retryDelayMs(policy, attemptsUsed, this.random) : undefined };
+			const classification = classifyError(error);
+			const retry = shouldRetry(policy, classification.category, attemptsUsed);
+			// What the other side asked to wait makes the wait of a retry longer. It never causes one (decision F46).
+			return { ...failureOf(classification), retryDelayMs: retry ? retryDelayMs(policy, attemptsUsed, this.random, classification.retryAfterMs) : undefined };
 		}
 	}
 
@@ -879,7 +881,10 @@ function parseDefinition(definition: unknown): WorkflowDefinition {
 
 /** The failure of a step as it is recorded, without a retry: the caller adds one where the policy allows it. */
 function toFailure(error: unknown): StepOutcome & { type: "fail" } {
-	const { code, category, message } = classifyError(error);
+	return failureOf(classifyError(error));
+}
+
+function failureOf({ code, category, message }: ErrorClassification): StepOutcome & { type: "fail" } {
 	return { type: "fail", error: message, errorCode: code, errorCategory: category, retryDelayMs: undefined };
 }
 

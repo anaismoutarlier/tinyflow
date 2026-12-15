@@ -45,7 +45,7 @@ describe("GET /api/node-types", () => {
 		const offered = new Set((await catalog()).map((type) => type.kind));
 		const unimplemented = NodeKindSchema.options.filter((kind) => !builtinNodes.some((node) => node.kind === kind));
 
-		expect(unimplemented).toEqual(["webhookTrigger", "scheduleTrigger", "filter", "httpRequest"]);
+		expect(unimplemented).toEqual(["webhookTrigger", "scheduleTrigger", "filter"]);
 		for (const kind of unimplemented) {
 			expect(offered.has(kind)).toBe(false);
 		}
@@ -70,17 +70,32 @@ describe("GET /api/node-types", () => {
 			{ kind: "set", category: "transform", ports: { inputs: ["default"], outputs: ["default"] } },
 			{ kind: "ifElse", category: "control", ports: { inputs: ["default"], outputs: ["true", "false"] } },
 			{ kind: "delay", category: "control", ports: { inputs: ["default"], outputs: ["default"] } },
+			{ kind: "httpRequest", category: "action", ports: { inputs: ["default"], outputs: ["default"] } },
 			{ kind: "log", category: "utility", ports: { inputs: ["default"], outputs: ["default"] } },
 			{ kind: "end", category: "control", ports: { inputs: ["default"], outputs: [] } },
 		]);
 	});
 
 	describe("defaultRetry (decision F42)", () => {
-		it("is one attempt for every node there is today: none of them is retried", async () => {
-			for (const type of await catalog()) {
+		it("is one attempt for every node that calls no other system: none of them is retried", async () => {
+			const local = (await catalog()).filter((type) => type.kind !== "httpRequest");
+
+			expect(local).toHaveLength(builtinNodes.length - 1);
+			for (const type of local) {
 				expect(type.defaultRetry).toEqual(DEFAULT_RETRY_POLICY);
 				expect(type.defaultRetry.maxAttempts).toBe(1);
 			}
+		});
+
+		it("is three attempts for the HTTP Request node, on the errors that trying again can fix (decision F17)", async () => {
+			expect((await entry("httpRequest")).defaultRetry).toEqual({
+				maxAttempts: 3,
+				initialDelayMs: 1000,
+				multiplier: 2,
+				maxDelayMs: 60_000,
+				jitter: "full",
+				retryOn: ["timeout", "network", "rate_limited", "server_error"],
+			});
 		});
 
 		it("is the policy a node kind states", async () => {
@@ -148,6 +163,31 @@ describe("GET /api/node-types", () => {
 					additionalProperties: false,
 				},
 				until: { type: "string" },
+			});
+		});
+
+		it("describes an HTTP request: its method, its limits, and what it does by default (decision F24)", async () => {
+			const { configSchema } = await entry("httpRequest");
+
+			expect(configSchema.required).toEqual(["url"]);
+			expect(Object.keys(configSchema.properties as object).sort()).toEqual(
+				["body", "failOnErrorStatus", "followRedirects", "headers", "idempotencyKey", "method", "query", "timeoutMs", "url"].sort(),
+			);
+			expect(configSchema.properties).toMatchObject({
+				method: { type: "string", enum: ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"], default: "GET" },
+				url: { type: "string" },
+				query: { type: "object", additionalProperties: { anyOf: [{ type: "string" }, { type: "number" }, { type: "boolean" }] } },
+				headers: { type: "object", additionalProperties: { type: "string" } },
+				body: {},
+				timeoutMs: { type: "integer", minimum: 100, maximum: 120_000, default: 30_000 },
+				followRedirects: { type: "boolean", default: true },
+				failOnErrorStatus: { type: "boolean", default: true },
+				idempotencyKey: {
+					type: "object",
+					properties: { enabled: { type: "boolean", default: true }, header: { type: "string", default: "Idempotency-Key" } },
+					additionalProperties: false,
+					default: {},
+				},
 			});
 		});
 

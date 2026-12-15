@@ -186,6 +186,71 @@ describe("sanitizeLogMessage", () => {
 		expect(sanitizeLogMessage("calling with Bearer abc.def.ghi")).toBe("calling with Bearer [REDACTED]");
 		expect(sanitizeLogMessage("z".repeat(3000)).length).toBeLessThanOrEqual(LIMITS.logStringLength + 40);
 	});
+
+	// F44: the patterns run on the first 4,000 characters only.
+	const INPUT_CAP = 4 * LIMITS.logStringLength;
+
+	it("sanitizes a message of 200,000 word characters in well under a second", () => {
+		const started = performance.now();
+		const result = sanitizeLogMessage("z".repeat(200_000));
+		const elapsed = performance.now() - started;
+
+		expect(elapsed).toBeLessThan(500);
+		expect(result).toBe(`${"z".repeat(LIMITS.logStringLength)}…[truncated 199000 chars]`);
+	});
+
+	it("reads a message of up to 4,000 characters as it did before", () => {
+		const short = `${"a".repeat(900)} done`;
+		expect(sanitizeLogMessage(short)).toBe(short);
+
+		expect(sanitizeLogMessage("z".repeat(INPUT_CAP))).toBe(`${"z".repeat(LIMITS.logStringLength)}…[truncated 3000 chars]`);
+
+		// The secret sits at the very end of the 4,000 characters and is still found.
+		const secretAtEnd = `token=${"x".repeat(INPUT_CAP - 6)}`;
+		expect(secretAtEnd).toHaveLength(INPUT_CAP);
+		expect(sanitizeLogMessage(secretAtEnd)).toBe("token=[REDACTED]");
+
+		const withLineBreaks = "line\n".repeat(800);
+		expect(withLineBreaks).toHaveLength(INPUT_CAP);
+		expect(sanitizeLogMessage(withLineBreaks)).toBe(`${"line\\n".repeat(166)}line…[truncated 3800 chars]`);
+	});
+
+	it("counts every character that was left out in the marker of a longer message", () => {
+		expect(sanitizeLogMessage("z".repeat(INPUT_CAP + 1))).toBe(
+			`${"z".repeat(LIMITS.logStringLength)}…[truncated 3001 chars]`,
+		);
+
+		// What stays of the first 4,000 characters is shorter than the limit: only the cut is counted.
+		const shrinks = `token=${"x".repeat(INPUT_CAP - 6)}${" and more".repeat(100)}`;
+		expect(sanitizeLogMessage(shrinks)).toBe("token=[REDACTED]…[truncated 900 chars]");
+	});
+
+	it.each([
+		["a value without quotes", `token=${"abc123".repeat(1000)} rest`, "abc123"],
+		["a bearer token", `Authorization failed for Bearer ${"abc123".repeat(1000)} rest`, "abc123"],
+		["a value in double quotes", `password="${"hunter2 ".repeat(800)}" rest`, "hunter2"],
+		["a value in single quotes", `{'client_secret': '${"hunter2 ".repeat(800)}'}`, "hunter2"],
+		["the password of a URL", `connect https://ada:${"p4ss".repeat(1500)}@db.internal/app failed`, "p4ss"],
+		[
+			"a secret that follows one that was removed",
+			`token=${"x".repeat(3900)} then password="${"hunter2 ".repeat(100)}"`,
+			"hunter2",
+		],
+	])("does not show a secret that lies across the cut: %s", (_name, message, secret) => {
+		expect(message.length).toBeGreaterThan(INPUT_CAP);
+
+		const result = sanitizeLogMessage(message);
+
+		expect(result).not.toContain(secret);
+		expect(result).toContain("[REDACTED]");
+		expect(result).toMatch(/…\[truncated \d+ chars\]$/);
+	});
+
+	it("leaves the end of a cut message alone when no secret is open there", () => {
+		const message = `${"word ".repeat(100)}"quoted and never closed ${"z".repeat(INPUT_CAP)}`;
+
+		expect(sanitizeLogMessage(message)).toBe(`${message.slice(0, LIMITS.logStringLength)}…[truncated 3525 chars]`);
+	});
 });
 
 describe("redactText", () => {

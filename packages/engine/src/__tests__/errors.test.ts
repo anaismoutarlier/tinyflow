@@ -59,6 +59,20 @@ describe("classifyError", () => {
 		expect(classifyError(error)).toMatchObject({ code: "ECONNRESET", category: "unknown" });
 	});
 
+	it("passes on how long the other side asked to wait (decision F46)", () => {
+		const error = Object.assign(new TinyFlowError("HTTP_ERROR_STATUS", "POST api.example.com answered 429", { category: "rate_limited" }), { retryAfterMs: 30_000 });
+		expect(classifyError(error)).toEqual({ code: "HTTP_ERROR_STATUS", category: "rate_limited", message: "POST api.example.com answered 429", retryAfterMs: 30_000 });
+
+		expect(classifyError(Object.assign(new TinyFlowError("X", "now", { category: "server_error" }), { retryAfterMs: 0 }))).toMatchObject({ retryAfterMs: 0 });
+		// Read from the value like the category, whatever the class of the error.
+		expect(classifyError(Object.assign(new Error("busy"), { category: "rate_limited", retryAfterMs: 1500 }))).toMatchObject({ category: "rate_limited", retryAfterMs: 1500 });
+	});
+
+	it.each([undefined, null, -1, Number.NaN, Number.POSITIVE_INFINITY, "30", true, { ms: 30 }])("states no wait for an error whose retryAfterMs is %s", (retryAfterMs) => {
+		const error = Object.assign(new TinyFlowError("SOME_CODE", "it failed", { category: "rate_limited" }), { retryAfterMs });
+		expect(classifyError(error)).toEqual({ code: "SOME_CODE", category: "rate_limited", message: "it failed" });
+	});
+
 	it("sanitizes the message", () => {
 		const error = new Error("failed with password=hunter2\nsecond line " + "x".repeat(2000));
 		const { message } = classifyError(error);

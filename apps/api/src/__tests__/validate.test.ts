@@ -58,7 +58,7 @@ describe("POST /api/workflows/validate", () => {
 	});
 
 	it("reports all errors of a definition, not only the first", async () => {
-		const codes = await codesFor(definition([node(1, "manualTrigger"), node(2, "set"), node(3, "httpRequest")], [edge(1, 1, 2)]));
+		const codes = await codesFor(definition([node(1, "manualTrigger"), node(2, "set"), node(3, "filter")], [edge(1, 1, 2)]));
 
 		expect(codes.sort()).toEqual(["INVALID_NODE_CONFIG", "UNKNOWN_NODE_KIND", "UNREACHABLE_NODE"]);
 	});
@@ -72,6 +72,48 @@ describe("POST /api/workflows/validate", () => {
 		const res = await validate({ definition: { ...valid, id: id(123456) } });
 
 		expect(res.body).toEqual({ valid: true, errors: [] });
+	});
+
+	describe("an HTTP request (decisions F25 and F47)", () => {
+		const calling = (config: Record<string, unknown>): WorkflowDefinition =>
+			definition([node(1, "manualTrigger", { name: "start" }), node(2, "httpRequest", { config }), node(3, "end")], [edge(1, 1, 2), edge(2, 2, 3)]);
+
+		it("is valid for a public address, written out or with a part read from the run", async () => {
+			expect(await codesFor(calling({ url: "https://api.example.com/orders" }))).toEqual([]);
+			expect(await codesFor(calling({ method: "POST", url: "https://api.example.com/orders/{{ trigger.id }}", body: { total: "{{ input.total }}" } }))).toEqual([]);
+		});
+
+		it.each([
+			"http://localhost:8080/orders",
+			"http://127.0.0.1/",
+			"http://10.0.0.5/internal",
+			"http://169.254.169.254/latest/meta-data",
+			"http://[::1]:3000/",
+			"ftp://files.example.com/report.csv",
+			"https://user:secret@api.example.com/",
+		])("is an error of the node's config for %s", async (url) => {
+			const res = await validate({ definition: calling({ url }) });
+
+			expect(res.status).toBe(200);
+			expect(res.body.errors).toEqual([{ code: "INVALID_NODE_CONFIG", message: expect.stringContaining("url: "), nodeId: id(2) }]);
+			// The error says what is wrong with the URL and never repeats what stands before the @.
+			expect(res.body.errors[0].message).not.toContain("secret");
+		});
+
+		it("is valid for a private address that the installation states as an exception, and for no other", async () => {
+			const { app } = makeTestApp({ allowedPrivateHosts: ["localhost:8080", "10.0.0.5:80"] });
+			const codes = async (url: string): Promise<string[]> => {
+				const res = await request(app).post(VALIDATE).set("Cookie", SESSION).send({ definition: calling({ url }) });
+				expect(res.status).toBe(200);
+				return res.body.errors.map((error: { code: string }) => error.code);
+			};
+
+			expect(await codes("http://localhost:8080/orders")).toEqual([]);
+			expect(await codes("http://10.0.0.5/internal")).toEqual([]);
+			// The exception is a host and a port: another port of the same host is not one.
+			expect(await codes("http://localhost:8081/orders")).toEqual(["INVALID_NODE_CONFIG"]);
+			expect(await codes("http://10.0.0.6/internal")).toEqual(["INVALID_NODE_CONFIG"]);
+		});
 	});
 
 	describe("every validator code can be reached through the route", () => {
@@ -94,7 +136,7 @@ describe("POST /api/workflows/validate", () => {
 					[edge(1, 1, 2), edge(2, 2, 3, { from: "true" }), edge(3, 2, 3, { from: "false" })],
 				),
 			],
-			["UNKNOWN_NODE_KIND", definition([trigger, node(2, "httpRequest")], [edge(1, 1, 2)])],
+			["UNKNOWN_NODE_KIND", definition([trigger, node(2, "filter")], [edge(1, 1, 2)])],
 			["INVALID_NODE_CONFIG", definition([trigger, node(2, "ifElse", { config: { condition: "{{ input.a" } })], [edge(1, 1, 2)])],
 			["INVALID_REFERENCE", definition([trigger, node(2, "end", { config: { output: "{{ nodes.missing.output }}" } })], [edge(1, 1, 2)])],
 			["INVALID_SOURCE_PORT", definition([trigger, node(2, "end")], [edge(1, 1, 2, { from: "true" })])],

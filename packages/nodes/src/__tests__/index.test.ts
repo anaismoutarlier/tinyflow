@@ -1,12 +1,12 @@
 import { describe, it, expect } from "vitest";
 import { NodeRegistry, validateWorkflow } from "@tinyflow/engine";
 import type { WorkflowDefinition } from "@tinyflow/schemas";
-import { builtinNodes, delayNode, endNode, ifElseNode, logNode, manualTriggerNode, registerBuiltinNodes, setNode } from "../index.js";
+import { builtinNodes, delayNode, endNode, httpRequestNode, ifElseNode, logNode, manualTriggerNode, registerBuiltinNodes, setNode } from "../index.js";
 
 describe("built-in nodes", () => {
-	it("exports the five Phase 1 nodes and the Delay node of Phase 4", () => {
-		expect(builtinNodes).toEqual([manualTriggerNode, setNode, ifElseNode, delayNode, logNode, endNode]);
-		expect(builtinNodes.map((node) => node.kind)).toEqual(["manualTrigger", "set", "ifElse", "delay", "log", "end"]);
+	it("exports the five Phase 1 nodes, and the Delay and HTTP Request nodes of Phase 4", () => {
+		expect(builtinNodes).toEqual([manualTriggerNode, setNode, ifElseNode, delayNode, httpRequestNode, logNode, endNode]);
+		expect(builtinNodes.map((node) => node.kind)).toEqual(["manualTrigger", "set", "ifElse", "delay", "httpRequest", "log", "end"]);
 	});
 
 	it("registers all of them", () => {
@@ -16,8 +16,29 @@ describe("built-in nodes", () => {
 		}
 	});
 
+	it("registers an HTTP Request node that knows the exceptions of the installation (decision F7)", () => {
+		const url = "http://localhost:8080/orders";
+		const registry = registerBuiltinNodes(new NodeRegistry(), { allowedPrivateHosts: ["localhost:8080"] });
+		const node = registry.get("httpRequest");
+
+		expect(httpRequestNode.configSchema.safeParse({ url }).success).toBe(false);
+		expect(node?.configSchema.safeParse({ url }).success).toBe(true);
+		expect(node?.configSchema.safeParse({ url: "http://localhost:8081/orders" }).success).toBe(false);
+
+		// Every other node is the one that is exported.
+		for (const other of builtinNodes.filter((builtin) => builtin.kind !== "httpRequest")) {
+			expect(registry.get(other.kind)).toBe(other);
+		}
+		expect(registry.all().map((registered) => registered.kind)).toEqual(builtinNodes.map((builtin) => builtin.kind));
+	});
+
 	it.each(builtinNodes.map((node) => [node.kind, node] as const))("%s rejects unknown config keys", (_kind, node) => {
-		const minimal: Record<string, unknown> = { set: { fields: [] }, ifElse: { condition: true }, delay: { duration: { amount: 1, unit: "seconds" } } };
+		const minimal: Record<string, unknown> = {
+			set: { fields: [] },
+			ifElse: { condition: true },
+			delay: { duration: { amount: 1, unit: "seconds" } },
+			httpRequest: { url: "https://example.com" },
+		};
 		const config = minimal[node.kind] ?? {};
 
 		expect(node.configSchema.safeParse(config).success).toBe(true);
@@ -104,6 +125,51 @@ describe("built-in nodes in a workflow", () => {
 
 			expect(codes({ duration: { amount: 31, unit: "days" } })).toEqual([`INVALID_NODE_CONFIG:${id(2)}`]);
 			expect(codes({ until: "{{ nodes.missing.output.sendAt }}" })).toEqual([`INVALID_REFERENCE:${id(2)}`]);
+		});
+	});
+
+	describe("with an HTTP request (decision F24)", () => {
+		const calling = (config: Record<string, unknown>): WorkflowDefinition => ({
+			schemaVersion: 1,
+			id: id(300),
+			version: 1,
+			nodes: [
+				{ id: id(1), name: "start", kind: "manualTrigger", config: {}, position },
+				{ id: id(2), name: "call", kind: "httpRequest", config, position },
+				{ id: id(3), kind: "end", config: { output: "{{ nodes.call.output.body }}" }, position },
+			],
+			edges: [
+				{ id: id(11), from: { nodeId: id(1), port: "default" }, to: { nodeId: id(2), port: "default" } },
+				{ id: id(12), from: { nodeId: id(2), port: "default" }, to: { nodeId: id(3), port: "default" } },
+			],
+		});
+		const codes = (config: Record<string, unknown>) => validateWorkflow(calling(config), registry).errors.map((error) => `${error.code}:${error.nodeId}`);
+
+		it("passes validation for a request whose URL, query, headers, and body read from a node upstream", () => {
+			const config = {
+				method: "POST",
+				url: "https://api.example.com/orders/{{ nodes.start.output.orderId }}",
+				query: { expand: "{{ trigger.expand }}" },
+				headers: { "X-Request-Source": "{{ nodes.start.output.source }}" },
+				body: { total: "{{ input.total }}", lines: ["{{ nodes.start.output.line }}"] },
+			};
+
+			expect(validateWorkflow(calling(config), registry)).toEqual({ valid: true, errors: [] });
+		});
+
+		it("fails validation for an address that is not called and for a header the client sets", () => {
+			expect(codes({ url: "http://169.254.169.254/latest/meta-data" })).toEqual([`INVALID_NODE_CONFIG:${id(2)}`]);
+			expect(codes({ url: "http://localhost:8080/orders" })).toEqual([`INVALID_NODE_CONFIG:${id(2)}`]);
+			expect(codes({ url: "https://api.example.com", headers: { Host: "other.example.com" } })).toEqual([`INVALID_NODE_CONFIG:${id(2)}`]);
+		});
+
+		it("fails validation for a value read from a node that is not upstream, wherever it is written", () => {
+			const url = "https://api.example.com";
+
+			expect(codes({ url: "https://api.example.com/{{ nodes.missing.output.id }}" })).toEqual([`INVALID_REFERENCE:${id(2)}`]);
+			expect(codes({ url, query: { q: "{{ nodes.missing.output.id }}" } })).toEqual([`INVALID_REFERENCE:${id(2)}`]);
+			expect(codes({ url, headers: { "X-A": "{{ nodes.missing.output.id }}" } })).toEqual([`INVALID_REFERENCE:${id(2)}`]);
+			expect(codes({ url, method: "POST", body: { deep: [{ id: "{{ nodes.missing.output.id }}" }] } })).toEqual([`INVALID_REFERENCE:${id(2)}`]);
 		});
 	});
 });

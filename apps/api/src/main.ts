@@ -7,7 +7,7 @@ import { DatabaseClient, checkRole, resolveConnectionString } from '@tinyflow/da
 import { NodeRegistry } from '@tinyflow/engine';
 import { registerBuiltinNodes } from '@tinyflow/nodes';
 import { createAuthRouter, requireAuth, LoginLimiterLike, SessionLike } from './auth.js';
-import { secureCookiesFrom, trustProxyFrom } from './config.js';
+import { allowedPrivateHostsFrom, secureCookiesFrom, trustProxyFrom } from './config.js';
 import { errorHandler } from './errors.js';
 import { jsonBody, notFound, requireJsonBody } from './http.js';
 import { createNodeTypesRouter } from './nodeTypes.js';
@@ -94,9 +94,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 
   let secureCookies: boolean;
   let trustProxy: false | number | string[];
+  let allowedPrivateHosts: string[];
   try {
     secureCookies = secureCookiesFrom(process.env);
     trustProxy = trustProxyFrom(process.env);
+    allowedPrivateHosts = allowedPrivateHostsFrom(process.env);
   } catch (error) {
     console.error(error instanceof Error ? error.message : error);
     process.exit(1);
@@ -105,7 +107,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const db = new Pool({ connectionString });
   const sessions = new SessionStore(db);
   const loginLimiter = new LoginLimiter(db);
-  const registry = registerBuiltinNodes(new NodeRegistry());
+  // The API executes no node. It knows the worker's exceptions so that a workflow which calls one of them passes validation (decision F47).
+  const registry = registerBuiltinNodes(new NodeRegistry(), { allowedPrivateHosts });
 
   const app = createApp({ db, store: new DatabaseClient(db), sessions, registry, loginLimiter, secureCookies, trustProxy });
   const port = parseInt(process.env.PORT || '3000', 10);
@@ -114,6 +117,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.log(`✓ API server listening on http://localhost:${port}`);
     if (!secureCookies) {
       console.warn('! COOKIE_SECURE=false: the session cookie is sent over plain HTTP. For localhost only.');
+    }
+    if (allowedPrivateHosts.length > 0) {
+      console.warn(`! HTTP_ALLOWED_PRIVATE_HOSTS is set: a workflow that calls ${allowedPrivateHosts.join(', ')} can be published.`);
     }
   });
 

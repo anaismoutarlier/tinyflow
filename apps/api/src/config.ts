@@ -3,7 +3,19 @@
  * Pure functions, so that every reading of a setting can be tested; a value
  * that cannot be read is an error at startup, never a silent default.
  */
+import { parseAllowedPrivateHosts } from "@tinyflow/nodes";
+
 type Env = Record<string, string | undefined>;
+
+/**
+ * The private addresses the HTTP Request node may call (decision F7), set as
+ * HTTP_ALLOWED_PRIVATE_HOSTS: the list the worker reads. The API sends no
+ * request with it. It reads the list so that a workflow which calls one of
+ * these addresses can be published (decision F47).
+ */
+export function allowedPrivateHostsFrom(env: Env): string[] {
+	return parseAllowedPrivateHosts(env.HTTP_ALLOWED_PRIVATE_HOSTS);
+}
 
 /**
  * Whether the session cookie is marked `Secure` (sent over HTTPS only).

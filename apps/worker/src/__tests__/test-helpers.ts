@@ -54,10 +54,11 @@ export const RETRYING: RetryPolicy = {
 export const failure = (code: string, category: ErrorCategory, message: string): TinyFlowError => new TinyFlowError(code, message, { category });
 
 /**
- * A node whose behavior the test supplies. Registered under a kind that has
- * no real implementation yet, so it can sit in a workflow that passes the
- * workflow schema. Without `defaultRetry` the kind has the policy of a kind
- * that states none: one attempt.
+ * A node whose behavior the test supplies. Registered under the kind of the
+ * HTTP Request node, whose place it takes in the registry of the test, so it
+ * can sit in a workflow that passes the workflow schema. Without
+ * `defaultRetry` the kind has the policy of a kind that states none: one
+ * attempt.
  */
 export function fakeNode(execute: NodeDefinition["execute"], options: { kind?: NodeKind; defaultRetry?: RetryPolicy } = {}): NodeDefinition {
 	return {

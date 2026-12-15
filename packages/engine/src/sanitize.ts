@@ -220,8 +220,38 @@ export function sanitizeForLog(value: unknown, options: BoundOptions = {}): unkn
 	return bound(neutralized, options);
 }
 
+/** The longest text `sanitizeLogMessage` runs the patterns of `redactText` on: four times what it keeps. */
+const LOG_MESSAGE_INPUT_LENGTH = LIMITS.logStringLength * 4;
+
+// A secret that the cut of a long message left open at its end. `redactText`
+// does not see these two: a value in quotes needs its closing quote there, and
+// the password of a URL its `@`.
+const OPEN_QUOTED_VALUE =
+	/((?:password|passwd|secret|token|api[-_]?key|authorization|credential|private[-_]?key)[\w.-]*["']?\s*[=:]\s*)(?:"[^"]*|'[^']*)$/i;
+const OPEN_URL_PASSWORD = /(\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:)[^\s/@]*$/i;
+
+/**
+ * A log message as it may be written: credentials removed, control characters
+ * neutralized, at most `LIMITS.logStringLength` characters and a marker that
+ * counts what was left out.
+ *
+ * The patterns take time that grows with the square of the length on a long
+ * run of word characters, so they run on the first 4,000 characters only. A
+ * message up to that length reads as if there were no such limit.
+ */
 export function sanitizeLogMessage(message: string): string {
-	return truncate(stripControlChars(redactText(message)), LIMITS.logStringLength);
+	const head = message.slice(0, LOG_MESSAGE_INPUT_LENGTH);
+	const cutOff = message.length - head.length;
+
+	let redacted = redactText(head);
+	if (cutOff > 0) {
+		redacted = redacted.replace(OPEN_QUOTED_VALUE, `$1${REDACTED}`).replace(OPEN_URL_PASSWORD, `$1${REDACTED}`);
+	}
+	const cleaned = stripControlChars(redacted);
+
+	const leftOut = Math.max(0, cleaned.length - LIMITS.logStringLength) + cutOff;
+	if (leftOut === 0) return cleaned;
+	return `${cleaned.slice(0, LIMITS.logStringLength)}…[truncated ${leftOut} chars]`;
 }
 
 /**

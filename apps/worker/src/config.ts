@@ -6,6 +6,8 @@
  * A setting that is not set is `undefined` here: the default is the worker's
  * (see WorkerOptions).
  */
+import { parseAllowedPrivateHosts } from "@tinyflow/nodes";
+
 type Env = Record<string, string | undefined>;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -53,6 +55,16 @@ export function attemptTimeoutMsFrom(env: Env): number | undefined {
  */
 export function shutdownGraceMsFrom(env: Env): number | undefined {
 	return secondsFrom(env, "SHUTDOWN_GRACE_SECONDS");
+}
+
+/**
+ * The private addresses the HTTP Request node may call (decision F7): pairs
+ * of a host and a port, set as HTTP_ALLOWED_PRIVATE_HOSTS and separated by
+ * commas. None when the variable is not set: the node then calls public
+ * addresses only.
+ */
+export function allowedPrivateHostsFrom(env: Env): string[] {
+	return parseAllowedPrivateHosts(env.HTTP_ALLOWED_PRIVATE_HOSTS);
 }
 
 /** A time in whole seconds, a day at most: a timer cannot wait much longer than three weeks, and nothing here should. */

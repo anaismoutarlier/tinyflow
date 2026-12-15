@@ -59,6 +59,8 @@ services:
       # Passed through as they are. Not set means: Secure cookies, no trusted proxy.
       COOKIE_SECURE: ${COOKIE_SECURE:-}
       TRUST_PROXY: ${TRUST_PROXY:-}
+      # The same list as the worker's. The API sends no request: it lets a workflow that calls one of these be published.
+      HTTP_ALLOWED_PRIVATE_HOSTS: ${HTTP_ALLOWED_PRIVATE_HOSTS:-}
     depends_on:
       postgres:
         condition: service_healthy
@@ -73,6 +75,8 @@ services:
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-5}
       ATTEMPT_TIMEOUT_SECONDS: ${ATTEMPT_TIMEOUT_SECONDS:-300}
       SHUTDOWN_GRACE_SECONDS: ${SHUTDOWN_GRACE_SECONDS:-30}
+      # Not set means: the HTTP Request node calls public addresses only.
+      HTTP_ALLOWED_PRIVATE_HOSTS: ${HTTP_ALLOWED_PRIVATE_HOSTS:-}
     # Longer than SHUTDOWN_GRACE_SECONDS: the worker is given the time to let
     # its jobs end before it is killed. Raise the two together.
     stop_grace_period: 45s

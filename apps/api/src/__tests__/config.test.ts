@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { secureCookiesFrom, trustProxyFrom } from "../config.js";
+import { allowedPrivateHostsFrom, secureCookiesFrom, trustProxyFrom } from "../config.js";
 
 describe("secureCookiesFrom", () => {
 	it("marks the session cookie Secure unless told otherwise", () => {
@@ -44,5 +44,19 @@ describe("trustProxyFrom", () => {
 
 	it.each(["-1", "1.5", "+1", "1e3"])("refuses the number %j", (value) => {
 		expect(() => trustProxyFrom({ TRUST_PROXY: value })).toThrow(/TRUST_PROXY/);
+	});
+});
+
+describe("allowedPrivateHostsFrom", () => {
+	it.each([[undefined], [""], ["  "]])("is no exception for %j: a private address written into a workflow is refused at publish (decision F47)", (value) => {
+		expect(allowedPrivateHostsFrom({ HTTP_ALLOWED_PRIVATE_HOSTS: value })).toEqual([]);
+	});
+
+	it("reads the same list as the worker: pairs of a host and a port, separated by commas", () => {
+		expect(allowedPrivateHostsFrom({ HTTP_ALLOWED_PRIVATE_HOSTS: " localhost:8080 , 10.0.0.5:443,[::1]:3000 " })).toEqual(["localhost:8080", "10.0.0.5:443", "[::1]:3000"]);
+	});
+
+	it.each(["localhost", "localhost:0", "http://localhost:8080", "*:8080"])("refuses %j instead of guessing what was meant", (value) => {
+		expect(() => allowedPrivateHostsFrom({ HTTP_ALLOWED_PRIVATE_HOSTS: value })).toThrow(/HTTP_ALLOWED_PRIVATE_HOSTS must be a list of host:port pairs/);
 	});
 });
