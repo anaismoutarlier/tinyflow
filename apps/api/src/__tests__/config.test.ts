@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
-import { allowedPrivateHostsFrom, secureCookiesFrom, trustProxyFrom } from "../config.js";
+import { generateKeyPair, readOpeningKey } from "@tinyflow/credentials/open";
+import { allowedPrivateHostsFrom, credentialsKeyFrom, secureCookiesFrom, trustProxyFrom } from "../config.js";
 
 describe("secureCookiesFrom", () => {
 	it("marks the session cookie Secure unless told otherwise", () => {
@@ -58,5 +59,56 @@ describe("allowedPrivateHostsFrom", () => {
 
 	it.each(["localhost", "localhost:0", "http://localhost:8080", "*:8080"])("refuses %j instead of guessing what was meant", (value) => {
 		expect(() => allowedPrivateHostsFrom({ HTTP_ALLOWED_PRIVATE_HOSTS: value })).toThrow(/HTTP_ALLOWED_PRIVATE_HOSTS must be a list of host:port pairs/);
+	});
+});
+
+// Decision F26: the API holds the public key of the pair, and seals with it.
+describe("credentialsKeyFrom", () => {
+	const pair = generateKeyPair();
+
+	it.each([[undefined], [""], ["  "]])("is no key for %j: the API starts, and its credential routes say that they are not set up", (value) => {
+		expect(credentialsKeyFrom({ CREDENTIALS_PUBLIC_KEY: value })).toBeNull();
+	});
+
+	it("reads the public key the wizard printed, and knows the pair by the ID the private key has too", () => {
+		const key = credentialsKeyFrom({ CREDENTIALS_PUBLIC_KEY: pair.publicKey });
+
+		expect(key?.keyId).toMatch(/^[0-9a-f]{16}$/);
+		expect(key?.keyId).toBe(readOpeningKey(pair.privateKey).keyId);
+		expect(key?.publicKey.type).toBe("public");
+	});
+
+	it("takes the line with white space around it, as a file of variables may hold it", () => {
+		expect(credentialsKeyFrom({ CREDENTIALS_PUBLIC_KEY: `  ${pair.publicKey}\n` })?.keyId).toBe(readOpeningKey(pair.privateKey).keyId);
+	});
+
+	it("looks at no other variable: the private key is the worker's", () => {
+		expect(credentialsKeyFrom({ CREDENTIALS_PRIVATE_KEY: pair.privateKey })).toBeNull();
+	});
+
+	it("refuses the private key of the pair, and repeats nothing of it", () => {
+		const refusal = (): unknown => {
+			try {
+				credentialsKeyFrom({ CREDENTIALS_PUBLIC_KEY: pair.privateKey });
+			} catch (error) {
+				return error;
+			}
+		};
+
+		const error = refusal();
+
+		expect(error).toBeInstanceOf(Error);
+		expect((error as Error).message).toMatch(/^CREDENTIALS_PUBLIC_KEY cannot be read: .*not a public key/);
+		expect((error as Error).message).not.toContain(pair.privateKey.slice(0, 24));
+		expect((error as Error).message.length).toBeLessThan(300);
+	});
+
+	it.each([
+		["text that is no key", "not-a-key!", /not base64 on one line/],
+		["a key in the PEM form", "-----BEGIN PUBLIC KEY-----\nMIIB\n-----END PUBLIC KEY-----", /not base64 on one line/],
+		["base64 of something else", Buffer.from("just some text, no key at all").toString("base64"), /not a public key/],
+	])("refuses %s instead of starting without a key", (_, value, message) => {
+		expect(() => credentialsKeyFrom({ CREDENTIALS_PUBLIC_KEY: value })).toThrow(message);
+		expect(() => credentialsKeyFrom({ CREDENTIALS_PUBLIC_KEY: value })).toThrow(/^CREDENTIALS_PUBLIC_KEY cannot be read: /);
 	});
 });

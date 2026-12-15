@@ -6,11 +6,14 @@
     "build": "tsc",
     "test": "vitest run",
     "test:watch": "vitest",
-    "setup": "tsx src/main.ts"
+    "setup": "tsx src/main.ts",
+    "credentials-keygen": "tsx src/main.ts credentials-keygen",
+    "credentials-reseal": "tsx src/main.ts credentials-reseal"
   },
   "dependencies": {
     "@inquirer/prompts": "^7.2.0",
     "@tinyflow/auth": "workspace:*",
+    "@tinyflow/credentials": "workspace:*",
     "@tinyflow/database": "workspace:*",
     "pg": "^8.11.3"
   },

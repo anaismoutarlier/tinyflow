@@ -9,6 +9,7 @@
 	"include": ["src"],
 	"references": [
 		{ "path": "../../packages/auth" },
+		{ "path": "../../packages/credentials" },
 		{ "path": "../../packages/database" }
 	]
 }

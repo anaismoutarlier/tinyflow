@@ -14,6 +14,7 @@ COPY apps/cli/package.json apps/cli/
 COPY apps/web/package.json apps/web/
 COPY apps/worker/package.json apps/worker/
 COPY packages/auth/package.json packages/auth/
+COPY packages/credentials/package.json packages/credentials/
 COPY packages/database/package.json packages/database/
 COPY packages/engine/package.json packages/engine/
 COPY packages/expressions/package.json packages/expressions/

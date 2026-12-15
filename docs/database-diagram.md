@@ -5,7 +5,7 @@ title: TinyFlow — Database Tables and Relations
 
 # TinyFlow Database Diagram
 
-Every table of the PostgreSQL database, every foreign key between them, every function, and every policy of row-level security, as the database stands after migrations `001_initial.sql` to `011_step_logs.sql` (`packages/database/migrations/`).
+Every table of the PostgreSQL database, every foreign key between them, every function, and every policy of row-level security, as the database stands after migrations `001_initial.sql` to `012_credentials.sql` (`packages/database/migrations/`).
 
 > **Keep this file current.** Any change to the database (a new migration, a table, a column, a foreign key, a unique key, a check, an index, a function, a policy) updates this diagram and the tables below it in the same piece of work. The line above names the last migration the file reflects.
 
@@ -38,9 +38,13 @@ erDiagram
     credentials {
         uuid id PK
         uuid owner_id FK
-        varchar(255) provider
-        bytea encrypted_secret
-        timestamptz created_at "nullable"
+        varchar(64) name "unique per owner; how a workflow refers to it"
+        varchar(255) kind "'apiKey'"
+        text[] allowed_hosts "exact hosts, with a port where it is not 443"
+        varchar(64) key_id "which public key the secret is sealed for"
+        bytea encrypted_secret "the sealed secret; the API cannot read it"
+        timestamptz created_at
+        timestamptz updated_at "the last time the secret was replaced"
     }
 
     workflows {
@@ -214,6 +218,20 @@ Migration 011 adds the table `step_logs`: what a step said while it ran. A row i
 
 Why: [PHASE_4_PLAN.md](PHASE_4_PLAN.md) (decisions F15 and F22).
 
+Migration 012 makes `credentials` the table a user keeps secrets in. Until then it was a table of migration 001 that nothing used: an owner, a provider, a sealed secret, and no privilege for any service role. The migration needs the table empty, and stops with a message that says so where a row was put there by hand.
+
+- **`kind`** is the old `provider` under the name the design gives it. There is one kind, `apiKey`. The list of kinds is the registry in `packages/credentials`, not a check here.
+- **`name`** is how a workflow refers to the credential: `credentials.<name>`. A user has one credential of a name (`credentials_owner_name_key`), told apart by its capitals, and no service role can change it.
+- **`allowed_hosts`** is the list of exact hosts the secret may be sent to, in the spelling `packages/credentials` stores: `api.example.com` for port 443, `api.example.com:8443` for another port.
+- **`key_id`** says which public key the secret is sealed for: the start of the SHA-256 of that key. No key is in any table.
+- **`encrypted_secret`** holds the envelope of `packages/credentials`: the secret sealed for a public key that only the worker has the private half of. Its bytes authenticate the row's `id`, `owner_id`, `name`, `kind` and `allowed_hosts`, so a row that was changed around its secret does not open.
+- **`updated_at`** is the last time the secret was replaced. `created_at` no longer allows `NULL`.
+- **The index `idx_credentials_owner` is gone.** The index of the unique key begins with the owner and finds a user's credentials as well.
+- **Grants.** The first privileges on single columns in the schema. `tinyflow_api` gets `SELECT` on every column but `encrypted_secret`, `INSERT` and `DELETE` on the table, and `UPDATE` on `allowed_hosts`, `key_id`, `encrypted_secret` and `updated_at`. A statement of the API that reads the secret or the whole row (`SELECT *`, `RETURNING *`), or that sets another column, is refused. `tinyflow_worker` gets nothing: it will be handed one credential at a time, for a run that exists, by a function of a later migration. Counted table by table, the 43 privileges of the two roles are 45 (30 and 15); the privileges on columns are beside that count. A privilege on single columns is enough to lock a row: the API can take a credential `FOR SHARE` or `FOR UPDATE`.
+- **Policies.** Unchanged: the API's policy of migration 008, and none for the worker.
+
+Why: [PHASE_4_PLAN.md](PHASE_4_PLAN.md) (decisions F26, F27, and F29) and [system-design.md §12.2](system-design.md) (decisions C1 to C11).
+
 ## Foreign keys
 
 | From | To | On delete | Notes |
@@ -276,10 +294,11 @@ Unique keys over several columns, and checks. A diagram cannot show these.
 | `step_logs` | `step_logs_source_check CHECK (source IN ('node', 'worker'))` | Who wrote the record: the step's node, or the worker about the attempt. |
 | `step_logs` | `step_logs_level_check CHECK (level IN ('debug', 'info', 'warn', 'error'))` | The log is read through a filter on the level; a value the filter does not know would be a record no reader finds. |
 | `trigger_deliveries` | `UNIQUE (workflow_id, source, delivery_id)` | A delivery that arrives twice starts one run. |
+| `credentials` | `credentials_owner_name_key UNIQUE (owner_id, name)` | A workflow refers to a credential by its name: a user has one of each (migration 012). Its index also finds a user's credentials. |
 | `users` | `UNIQUE (username)` | |
 | `sessions` | `UNIQUE (token_hash)` | |
 
-Not enforced by the database: the values of the `status` columns and of `step_attempts.error_category` (plain `varchar`), that every workflow has a draft (migration 004 added the missing ones, and the application creates the draft together with the workflow), and that `step_logs.run_id` and `step_logs.attempt_no` name the run and an attempt of the record's step (the statement that writes a batch reads the run from the step, and the worker states the attempt it has begun).
+Not enforced by the database: the values of the `status` columns, of `step_attempts.error_category` and of `credentials.kind` (plain `varchar`), the shape of a credential's name and of its hosts (the API checks both before it seals the secret for them), that every workflow has a draft (migration 004 added the missing ones, and the application creates the draft together with the workflow), and that `step_logs.run_id` and `step_logs.attempt_no` name the run and an attempt of the record's step (the statement that writes a batch reads the run from the step, and the worker states the attempt it has begun).
 
 ## Other indexes
 
@@ -300,7 +319,6 @@ Not enforced by the database: the values of the `status` columns and of `step_at
 | `jobs` | `idx_jobs_available_lease` | `available_at, lease_expires_at` |
 | `jobs` | `idx_jobs_claimed_by` | `claimed_by` |
 | `trigger_deliveries` | `idx_trigger_deliveries_workflow` | `workflow_id` |
-| `credentials` | `idx_credentials_owner` | `owner_id` |
 | `sessions` | `idx_sessions_user_id` | `user_id` |
 | `sessions` | `idx_sessions_expires_at` | `expires_at` |
 | `login_failures` | `idx_login_failures_address_failed_at` | `address, failed_at` |
@@ -361,7 +379,7 @@ How the API's policy works:
 - **A transaction states its user** in the setting `tinyflow.user_id`, for that transaction only. `DatabaseClient` does it at the start of every method that is called for a user (`asUser` in `packages/database/src/queries.ts`).
 - **Nobody stated, no row.** The setting is `NULL` on a connection that never set it and empty after a transaction that did. An `owner_id` equals neither, so a statement outside such a transaction reads nothing and changes nothing. It is not an error. A value that is no UUID is one.
 - **Rows that are written are checked too.** The policy has no `WITH CHECK`, and PostgreSQL then asks the `USING` condition of a new row as well: an `INSERT` for another user and an `UPDATE` that hands a row to another user are refused (`new row violates row-level security policy`).
-- **A policy decides which rows, a privilege which commands.** The privileges of migrations 005 and 007 are unchanged. `sessions` and `credentials` have a policy for the API although the API has no privilege on either; `users` has none because no service role is meant to read it. On `step_logs` each role has one command: the API reads the records of the user it has stated and writes none, and the worker writes records for the steps of every user and reads none.
+- **A policy decides which rows, a privilege which commands.** Migration 008 changed no privilege. `sessions` has a policy for the API although the API has no privilege on it, and `credentials` had one for as long before migration 012 gave the API its privileges there; `users` has none because no service role is meant to read it. On `credentials` the privileges go further than the commands: the API reads and changes single columns of the rows of its user, and never reads the sealed secret. On `step_logs` each role has one command: the API reads the records of the user it has stated and writes none, and the worker writes records for the steps of every user and reads none.
 
 What row-level security does not apply to:
 

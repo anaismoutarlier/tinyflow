@@ -131,7 +131,7 @@ describe.skipIf(!url)("database roles", () => {
 		// table makes this test fail until someone has decided who may do what
 		// with it, and has written the grants.
 		const EXPECTED: Record<string, { api: string[]; worker: string[] }> = {
-			credentials: { api: [], worker: [] },
+			credentials: { api: ["DELETE", "INSERT"], worker: [] },
 			draft_snapshots: { api: ["INSERT", "SELECT"], worker: ["SELECT"] },
 			jobs: { api: ["DELETE", "INSERT", "SELECT"], worker: ["DELETE", "INSERT", "SELECT", "UPDATE"] },
 			login_failures: { api: ["DELETE", "INSERT", "SELECT"], worker: [] },
@@ -171,16 +171,25 @@ describe.skipIf(!url)("database roles", () => {
 			expect(granted).toEqual(EXPECTED);
 		});
 
-		it("grants nothing on single columns that the table does not grant", async () => {
-			const result = await t.pool.query("SELECT table_name, column_name, grantee FROM information_schema.column_privileges WHERE table_schema = $1 AND grantee = ANY($2)", [
-				t.schema,
-				[API_ROLE, WORKER_ROLE],
-			]);
-			const beyondTheTable = result.rows.filter((row) => {
-				const table = EXPECTED[row.table_name as string];
-				return !table || (row.grantee === API_ROLE ? table.api : table.worker).length === 0;
+		// A privilege on a single column does not show in the list above: has_table_privilege
+		// asks about the table as a whole. Migration 012 grants the only ones there are: the API's
+		// role reads every column of a credential but the sealed secret, and changes four.
+		it("grants on single columns what the table does not grant only on credentials, to the API's role", async () => {
+			const result = await t.pool.query<{ table_name: string; column_name: string; grantee: string; privilege_type: string }>(
+				"SELECT table_name, column_name, grantee, privilege_type FROM information_schema.column_privileges WHERE table_schema = $1 AND grantee = ANY($2) ORDER BY table_name, grantee, privilege_type, column_name",
+				[t.schema, [API_ROLE, WORKER_ROLE]],
+			);
+			const beyondTheTable: Record<string, string[]> = {};
+			for (const row of result.rows) {
+				const table = EXPECTED[row.table_name];
+				if (table && (row.grantee === API_ROLE ? table.api : table.worker).includes(row.privilege_type)) continue;
+				(beyondTheTable[`${row.grantee} ${row.privilege_type} on ${row.table_name}`] ??= []).push(row.column_name);
+			}
+
+			expect(beyondTheTable).toEqual({
+				[`${API_ROLE} SELECT on credentials`]: ["allowed_hosts", "created_at", "id", "key_id", "kind", "name", "owner_id", "updated_at"],
+				[`${API_ROLE} UPDATE on credentials`]: ["allowed_hosts", "encrypted_secret", "key_id", "updated_at"],
 			});
-			expect(beyondTheTable).toEqual([]);
 		});
 
 		it("keeps both roles out of users and sessions: no statement of theirs reads, adds, changes, or removes a row", async () => {
@@ -228,12 +237,21 @@ describe.skipIf(!url)("database roles", () => {
 			await refused(t.worker.pool, sql);
 		});
 
-		it("keeps both roles out of credentials and of the migration record", async () => {
+		it("keeps both roles from reading a credential with its sealed secret, and out of the migration record", async () => {
 			for (const { pool } of roles()) {
 				await refused(pool, "SELECT * FROM credentials");
+				await refused(pool, "SELECT encrypted_secret FROM credentials");
 				await refused(pool, "SELECT * FROM schema_migrations");
 				await refused(pool, "INSERT INTO schema_migrations (filename) VALUES ('999_intruder.sql')");
 			}
+		});
+
+		// Migration 012: the worker has no privilege on the table. It gets one credential at a time, through a function (decision F30).
+		it("keeps the worker's role out of credentials altogether", async () => {
+			await refused(t.worker.pool, "SELECT id FROM credentials");
+			await refused(t.worker.pool, "SELECT count(*) FROM credentials");
+			await refused(t.worker.pool, "UPDATE credentials SET updated_at = now()");
+			await refused(t.worker.pool, "DELETE FROM credentials");
 		});
 
 		it("lets no role delete a workflow, a version, or a run", async () => {
@@ -521,7 +539,7 @@ describe.skipIf(!url)("database roles", () => {
 	// a transaction that is rolled back, and the check is run in it as the role.
 	describe("checkRole and the policies of migration 008", () => {
 		const WORKER_TABLES = ["workflow_versions", "draft_snapshots", "runs", "step_executions", "step_attempts", "step_logs", "jobs"];
-		const API_TABLES = ["workflows", "workflow_drafts", "workflow_versions", "draft_snapshots", "runs", "trigger_deliveries", "step_executions", "step_attempts", "step_logs", "jobs"];
+		const API_TABLES = ["workflows", "workflow_drafts", "workflow_versions", "draft_snapshots", "runs", "trigger_deliveries", "step_executions", "step_attempts", "step_logs", "jobs", "credentials"];
 
 		/** What `checkRole` tells `role` after `change`, which is taken back. */
 		async function toldAfter(role: string, ...changes: string[]): Promise<string[]> {
@@ -565,7 +583,7 @@ describe.skipIf(!url)("database roles", () => {
 			expect(await toldAfter(WORKER_ROLE, `DROP POLICY api_own_rows ON ${table}`)).toEqual([]);
 		});
 
-		it.each(["sessions", "credentials"])("has nothing to tell the API's role when the policy of %s is gone: it has no privilege there, and a statement is refused", async (table) => {
+		it.each(["sessions"])("has nothing to tell the API's role when the policy of %s is gone: it has no privilege there, and a statement is refused", async (table) => {
 			expect(await toldAfter(API_ROLE, `DROP POLICY api_own_rows ON ${table}`)).toEqual([]);
 			await refused(t.api.pool, `SELECT * FROM ${table}`);
 		});

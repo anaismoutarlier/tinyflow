@@ -3,6 +3,7 @@
  * Pure functions, so that every reading of a setting can be tested; a value
  * that cannot be read is an error at startup, never a silent default.
  */
+import { CredentialKeyError, readSealingKey, type SealingKey } from "@tinyflow/credentials";
 import { parseAllowedPrivateHosts } from "@tinyflow/nodes";
 
 type Env = Record<string, string | undefined>;
@@ -61,4 +62,25 @@ export function trustProxyFrom(env: Env): false | number | string[] {
 		.split(",")
 		.map((entry) => entry.trim())
 		.filter((entry) => entry !== "");
+}
+
+/**
+ * The key the API seals credentials with (decision F26): the public key of
+ * the pair, set as CREDENTIALS_PUBLIC_KEY the way `credentials-keygen` prints
+ * it. Null when it is not set: the API starts, and its credential routes
+ * answer that credentials are not set up.
+ *
+ * The API reads no other key. A value that is no public key is refused, and
+ * the message does not repeat it: it may be the private key, set by mistake.
+ */
+export function credentialsKeyFrom(env: Env): SealingKey | null {
+	const value = (env.CREDENTIALS_PUBLIC_KEY ?? "").trim();
+	if (value === "") return null;
+
+	try {
+		return readSealingKey(value);
+	} catch (error) {
+		if (error instanceof CredentialKeyError) throw new Error(`CREDENTIALS_PUBLIC_KEY cannot be read: ${error.message}`);
+		throw error;
+	}
 }

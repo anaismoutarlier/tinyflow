@@ -1,0 +1,277 @@
+import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
+import { randomUUID } from "node:crypto";
+import type { CreateCredentialParams, CredentialRecord } from "../queries.js";
+import { createTestDatabase, seedUser, type TestDatabase } from "../testing.js";
+
+// Integration tests: need a real PostgreSQL. Skipped unless TEST_DATABASE_URL
+// points at a disposable server (see testing.ts).
+const url = process.env.TEST_DATABASE_URL;
+
+const UNKNOWN_ID = "00000000-0000-4000-8000-00000000dead";
+const LOCK_NOT_AVAILABLE = "55P03";
+
+/** What the API hands over for a new credential. The database does not look into the sealed secret: any bytes do. */
+const credential = (name: string, rest: Partial<CreateCredentialParams> = {}): CreateCredentialParams => ({
+	id: randomUUID(),
+	name,
+	kind: "apiKey",
+	allowedHosts: ["api.example.com"],
+	keyId: "0123456789abcdef",
+	encryptedSecret: Buffer.from(`sealed for ${name}`),
+	...rest,
+});
+
+interface CredentialRow {
+	id: string;
+	owner_id: string;
+	kind: string;
+	name: string;
+	allowed_hosts: string[];
+	key_id: string;
+	encrypted_secret: Buffer;
+	created_at: Date;
+	updated_at: Date;
+}
+
+/**
+ * Step 6 of Phase 4 (decisions C6, C9, F27): the four methods the API keeps a
+ * user's credentials with. They run as the API's role, which cannot read the
+ * sealed secret: what a method wrote there is looked at as the owner of the
+ * tables.
+ */
+describe.skipIf(!url)("DatabaseClient and credentials", () => {
+	let t: TestDatabase;
+	let alice: string;
+	let bob: string;
+	let carol: string;
+
+	const rowOf = async (id: string): Promise<CredentialRow | undefined> => (await t.pool.query<CredentialRow>("SELECT * FROM credentials WHERE id = $1", [id])).rows[0];
+
+	/** A credential of `ownerId`, made through the method. */
+	async function created(ownerId: string, params: CreateCredentialParams): Promise<CredentialRecord> {
+		const result = await t.api.db.createCredential(ownerId, params);
+		if (result.status !== "created") throw new Error(`Expected a credential to be created, got ${result.status}`);
+		return result.credential;
+	}
+
+	beforeAll(async () => {
+		t = await createTestDatabase(url as string);
+		alice = await seedUser(t.pool);
+		bob = await seedUser(t.pool);
+		carol = await seedUser(t.pool);
+	});
+
+	afterAll(async () => {
+		await t?.destroy();
+	});
+
+	beforeEach(async () => {
+		await t.pool.query("DELETE FROM credentials");
+	});
+
+	describe("createCredential", () => {
+		it("writes the credential under the ID it is handed, for the user, and answers it without its secret", async () => {
+			const params = credential("stripe_live", { allowedHosts: ["api.stripe.com", "files.stripe.com:8443"] });
+
+			const result = await t.api.db.createCredential(alice, params);
+
+			expect(result).toEqual({
+				status: "created",
+				credential: {
+					id: params.id,
+					name: "stripe_live",
+					kind: "apiKey",
+					allowedHosts: ["api.stripe.com", "files.stripe.com:8443"],
+					keyId: "0123456789abcdef",
+					createdAt: expect.any(Date),
+					updatedAt: expect.any(Date),
+				},
+			});
+			const row = await rowOf(params.id);
+			expect(row).toMatchObject({ owner_id: alice, name: "stripe_live", kind: "apiKey", allowed_hosts: ["api.stripe.com", "files.stripe.com:8443"], key_id: "0123456789abcdef" });
+			expect(row?.encrypted_secret).toEqual(params.encryptedSecret);
+			expect(row?.updated_at).toEqual(row?.created_at);
+		});
+
+		it("writes the bytes of the sealed secret as they are, also bytes that are no text", async () => {
+			const bytes = Buffer.from([0x01, 0x00, 0xff, 0x5c, 0x27, 0x00, 0x80]);
+			const params = credential("binary", { encryptedSecret: bytes });
+
+			await created(alice, params);
+
+			expect((await rowOf(params.id))?.encrypted_secret).toEqual(bytes);
+		});
+
+		// Decision C9: a workflow refers to a credential by its name.
+		it("says that the name is taken when the user has a credential of it, and writes nothing", async () => {
+			const first = await created(alice, credential("stripe_live"));
+			const second = credential("stripe_live", { allowedHosts: ["evil.example.com"], encryptedSecret: Buffer.from("another") });
+
+			expect(await t.api.db.createCredential(alice, second)).toEqual({ status: "name_taken" });
+
+			expect(await rowOf(second.id)).toBeUndefined();
+			expect(await rowOf(first.id)).toMatchObject({ allowed_hosts: ["api.example.com"], encrypted_secret: Buffer.from("sealed for stripe_live") });
+			expect(await t.api.db.listCredentials(alice)).toHaveLength(1);
+		});
+
+		it("lets two users each have a credential of one name", async () => {
+			await created(alice, credential("stripe_live"));
+
+			expect(await t.api.db.createCredential(bob, credential("stripe_live"))).toMatchObject({ status: "created" });
+		});
+
+		it("lets one of two calls with one name through when they come at the same time", async () => {
+			const results = await Promise.all([1, 2, 3, 4].map((n) => t.api.db.createCredential(alice, credential("raced", { keyId: `key ${n}` }))));
+
+			expect(results.map((result) => result.status).sort()).toEqual(["created", "name_taken", "name_taken", "name_taken"]);
+			expect(await t.api.db.listCredentials(alice)).toHaveLength(1);
+		});
+	});
+
+	describe("listCredentials", () => {
+		it("answers the user's credentials by name, and no other user's", async () => {
+			await created(alice, credential("gamma"));
+			await created(alice, credential("alpha"));
+			await created(bob, credential("beta"));
+			await created(alice, credential("delta", { allowedHosts: ["a.example.com", "b.example.com:8443"] }));
+
+			const ofAlice = await t.api.db.listCredentials(alice);
+
+			expect(ofAlice.map((entry) => entry.name)).toEqual(["alpha", "delta", "gamma"]);
+			expect(ofAlice[1]).toMatchObject({ kind: "apiKey", allowedHosts: ["a.example.com", "b.example.com:8443"], keyId: "0123456789abcdef" });
+			expect((await t.api.db.listCredentials(bob)).map((entry) => entry.name)).toEqual(["beta"]);
+			expect(await t.api.db.listCredentials(carol)).toEqual([]);
+		});
+
+		it("answers nothing of the secret, sealed or not", async () => {
+			await created(alice, credential("stripe_live"));
+
+			const [entry] = await t.api.db.listCredentials(alice);
+
+			expect(Object.keys(entry).sort()).toEqual(["allowedHosts", "createdAt", "id", "keyId", "kind", "name", "updatedAt"]);
+			expect(JSON.stringify(entry)).not.toContain("sealed for");
+		});
+	});
+
+	describe("updateCredential", () => {
+		it("hands over the credential as it is, and replaces the hosts, the key, and the sealed secret with what it gets back", async () => {
+			const before = await created(alice, credential("stripe_live"));
+			const seen: CredentialRecord[] = [];
+
+			const after = await t.api.db.updateCredential(alice, before.id, (current) => {
+				seen.push(current);
+				return { allowedHosts: ["new.example.com:8443"], keyId: "fedcba9876543210", encryptedSecret: Buffer.from("sealed again") };
+			});
+
+			expect(seen).toEqual([before]);
+			expect(after).toEqual({ ...before, allowedHosts: ["new.example.com:8443"], keyId: "fedcba9876543210", updatedAt: expect.any(Date) });
+			// Asked of the database: its times are finer than a Date's.
+			expect((await t.pool.query("SELECT updated_at > created_at AS later FROM credentials WHERE id = $1", [before.id])).rows).toEqual([{ later: true }]);
+			expect(await rowOf(before.id)).toMatchObject({
+				owner_id: alice,
+				name: "stripe_live",
+				kind: "apiKey",
+				allowed_hosts: ["new.example.com:8443"],
+				key_id: "fedcba9876543210",
+				encrypted_secret: Buffer.from("sealed again"),
+				created_at: before.createdAt,
+				updated_at: after?.updatedAt,
+			});
+		});
+
+		it("answers null for a credential that does not exist, and for another user's, and asks for no secret", async () => {
+			const ofBob = await created(bob, credential("github"));
+			let asked = 0;
+			const change = () => {
+				asked++;
+				return { allowedHosts: ["evil.example.com"], keyId: "k", encryptedSecret: Buffer.from("evil") };
+			};
+
+			expect(await t.api.db.updateCredential(alice, UNKNOWN_ID, change)).toBeNull();
+			expect(await t.api.db.updateCredential(alice, ofBob.id, change)).toBeNull();
+
+			expect(asked).toBe(0);
+			expect(await rowOf(ofBob.id)).toMatchObject({ allowed_hosts: ["api.example.com"], encrypted_secret: Buffer.from("sealed for github") });
+		});
+
+		it("writes nothing when what it asked for the new secret throws", async () => {
+			const before = await created(alice, credential("stripe_live"));
+			const broken = new Error("sealing broke");
+
+			await expect(
+				t.api.db.updateCredential(alice, before.id, () => {
+					throw broken;
+				}),
+			).rejects.toBe(broken);
+
+			expect(await rowOf(before.id)).toMatchObject({ allowed_hosts: ["api.example.com"], encrypted_secret: Buffer.from("sealed for stripe_live"), updated_at: before.updatedAt });
+		});
+
+		// The secret is sealed for the row as it is read. Nobody may change or remove the row before it is written.
+		it("holds the credential for itself from the moment it reads it until it has written it", async () => {
+			const before = await created(alice, credential("stripe_live"));
+			let whileHeld: unknown;
+
+			await t.api.db.updateCredential(alice, before.id, async () => {
+				whileHeld = await t.pool.query("SELECT id FROM credentials WHERE id = $1 FOR SHARE NOWAIT", [before.id]).catch((err: unknown) => err);
+				return { allowedHosts: ["new.example.com"], keyId: "k", encryptedSecret: Buffer.from("new") };
+			});
+
+			expect(whileHeld).toMatchObject({ code: LOCK_NOT_AVAILABLE });
+			expect((await t.pool.query("SELECT id FROM credentials WHERE id = $1 FOR SHARE NOWAIT", [before.id])).rows).toHaveLength(1);
+		});
+
+		it("lets two calls at the same time each see what the other wrote or what was there before, and keeps one call's hosts with that call's secret", async () => {
+			const before = await created(alice, credential("stripe_live"));
+			const seen: string[][] = [];
+			const call = (n: number) =>
+				t.api.db.updateCredential(alice, before.id, async (current) => {
+					seen.push(current.allowedHosts);
+					await new Promise((resolve) => setTimeout(resolve, 20));
+					return { allowedHosts: [`host${n}.example.com`], keyId: `key ${n}`, encryptedSecret: Buffer.from(`secret ${n}`) };
+				});
+
+			await Promise.all([call(1), call(2)]);
+
+			const row = await rowOf(before.id);
+			const last = /^host(\d)\.example\.com$/.exec(row?.allowed_hosts[0] ?? "")?.[1];
+			expect(row).toMatchObject({ allowed_hosts: [`host${last}.example.com`], key_id: `key ${last}`, encrypted_secret: Buffer.from(`secret ${last}`) });
+			// The second one waited for the first: it saw the first one's hosts.
+			expect(seen[0]).toEqual(["api.example.com"]);
+			expect(seen[1]).toEqual([`host${last === "1" ? 2 : 1}.example.com`]);
+		});
+	});
+
+	describe("deleteCredential", () => {
+		it("removes the user's credential", async () => {
+			const kept = await created(alice, credential("kept"));
+			const gone = await created(alice, credential("gone"));
+
+			expect(await t.api.db.deleteCredential(alice, gone.id)).toEqual({ status: "deleted" });
+
+			expect(await rowOf(gone.id)).toBeUndefined();
+			expect((await t.api.db.listCredentials(alice)).map((entry) => entry.id)).toEqual([kept.id]);
+		});
+
+		it("finds nothing to remove the second time, for an ID that does not exist, or for another user's credential", async () => {
+			const own = await created(alice, credential("stripe_live"));
+			const ofBob = await created(bob, credential("github"));
+			await t.api.db.deleteCredential(alice, own.id);
+
+			expect(await t.api.db.deleteCredential(alice, own.id)).toEqual({ status: "not_found" });
+			expect(await t.api.db.deleteCredential(alice, UNKNOWN_ID)).toEqual({ status: "not_found" });
+			expect(await t.api.db.deleteCredential(alice, ofBob.id)).toEqual({ status: "not_found" });
+
+			expect(await rowOf(ofBob.id)).toBeDefined();
+		});
+
+		it("frees the name for a new credential", async () => {
+			const first = await created(alice, credential("stripe_live"));
+			await t.api.db.deleteCredential(alice, first.id);
+
+			const second = await created(alice, credential("stripe_live"));
+
+			expect(second.id).not.toBe(first.id);
+		});
+	});
+});

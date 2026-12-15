@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
+import { randomUUID } from "node:crypto";
 import { DatabaseClient, USER_ID_SETTING, type Lease, type StartedRun } from "../queries.js";
 import { createTestDatabase, seedUser, type TestDatabase } from "../testing.js";
 import { recordingPool, type RecordingPool, type SentStatement } from "./recordingPool.js";
@@ -32,7 +33,7 @@ const STATE_USER = "SELECT set_config('tinyflow.user_id', $1, true)";
 /** A setting that holds no user: never set on the connection, or set for a transaction that is over. */
 const NO_USER = [null, ""];
 
-/** What a call works on: one user with a workflow (draft at revision 1, version 1), a queued run of it, and a canceled one. */
+/** What a call works on: one user with a workflow (draft at revision 1, version 1), a queued run of it, a canceled one, and a credential. */
 interface Fixture {
 	owner: string;
 	workflowId: string;
@@ -40,6 +41,7 @@ interface Fixture {
 	/** The trigger step of `runId`, pending. */
 	stepId: string;
 	finishedRunId: string;
+	credentialId: string;
 }
 
 interface Method {
@@ -49,11 +51,19 @@ interface Method {
 	went: unknown;
 	/** A call the database refuses in the middle: an id that is none, a cursor that is no time, a name that is too long. */
 	refused: (db: DatabaseClient, f: Fixture) => Promise<unknown>;
+	/** The user the refused call states, where it is not the fixture's: a method that takes nothing but a user is refused for a user that is none. */
+	refusedAs?: string;
 }
 
 const status = (result: { status: string }): string => result.status;
 
-/** The eighteen methods that take a user. Section 1 of PHASE_3_PLAN.md counts eleven single statements and six transactions; `listRunLogs` of Phase 4 is one more statement. */
+/** What a credential is replaced with. The database does not look into the sealed secret. */
+const resealed = () => ({ allowedHosts: ["api.example.com:8443"], keyId: "another key", encryptedSecret: Buffer.from("sealed again") });
+
+/**
+ * The twenty-two methods that take a user. Section 1 of PHASE_3_PLAN.md counts eleven single statements and six transactions;
+ * `listRunLogs` of Phase 4 is one more statement, and the four of credentials are three statements and one transaction.
+ */
 const METHODS: Method[] = [
 	{
 		name: "createWorkflow",
@@ -163,6 +173,31 @@ const METHODS: Method[] = [
 		went: 0,
 		refused: (db, f) => db.listRunLogs(f.owner, NOT_AN_ID, { limit: 10 }),
 	},
+	{
+		name: "listCredentials",
+		call: async (db, f) => (await db.listCredentials(f.owner)).length,
+		went: 1,
+		refused: (db) => db.listCredentials(NOT_AN_ID),
+		refusedAs: NOT_AN_ID,
+	},
+	{
+		name: "createCredential",
+		call: async (db, f) => status(await db.createCredential(f.owner, { ...resealed(), id: nodeId(7), name: "github", kind: "apiKey" })),
+		went: "created",
+		refused: (db, f) => db.createCredential(f.owner, { ...resealed(), id: nodeId(7), name: "x".repeat(65), kind: "apiKey" }),
+	},
+	{
+		name: "updateCredential",
+		call: async (db, f) => (await db.updateCredential(f.owner, f.credentialId, resealed))?.allowedHosts,
+		went: ["api.example.com:8443"],
+		refused: (db, f) => db.updateCredential(f.owner, NOT_AN_ID, resealed),
+	},
+	{
+		name: "deleteCredential",
+		call: async (db, f) => status(await db.deleteCredential(f.owner, f.credentialId)),
+		went: "deleted",
+		refused: (db, f) => db.deleteCredential(f.owner, NOT_AN_ID),
+	},
 ];
 
 /**
@@ -196,6 +231,7 @@ describe.skipIf(!url)("DatabaseClient stating its user", () => {
 
 	beforeEach(async () => {
 		await t.pool.query("TRUNCATE workflows CASCADE");
+		await t.pool.query("DELETE FROM credentials");
 	});
 
 	function runOf(result: { status: string; run?: StartedRun }): string {
@@ -216,13 +252,16 @@ describe.skipIf(!url)("DatabaseClient stating its user", () => {
 		const runId = runOf(await t.api.db.startRun(owner, workflowId, { payload: { n: 1 }, findTrigger }));
 		const step = await t.pool.query<{ id: string }>("SELECT id FROM step_executions WHERE run_id = $1", [runId]);
 
+		const credentialId = randomUUID();
+		await t.api.db.createCredential(owner, { id: credentialId, name: "stripe_live", kind: "apiKey", allowedHosts: ["api.example.com"], keyId: "a key", encryptedSecret: Buffer.from("sealed") });
+
 		api.clear();
 		worker.clear();
-		return { owner, workflowId, runId, stepId: step.rows[0].id, finishedRunId };
+		return { owner, workflowId, runId, stepId: step.rows[0].id, finishedRunId, credentialId };
 	}
 
 	/**
-	 * What every call of the eighteen must look like on the wire: one
+	 * What every call of the twenty-two must look like on the wire: one
 	 * connection taken, `BEGIN`, the user, the method's own statements, the end
 	 * of the transaction, and the connection given back without a user on it.
 	 * Returns the method's own statements.
@@ -261,17 +300,17 @@ describe.skipIf(!url)("DatabaseClient stating its user", () => {
 	});
 
 	describe("the methods that take a user", () => {
-		it("are the eighteen of the table above, and the two private ones they go through", () => {
+		it("are the twenty-two of the table above, and the two private ones they go through", () => {
 			// A method that takes a user has `ownerId` as its first parameter. One that
 			// is added and not listed here is not tested below.
 			const prototype = DatabaseClient.prototype as unknown as Record<string, unknown>;
 			const takeUser = Object.getOwnPropertyNames(prototype).filter((name) => /^(async\s+)?\w+\(\s*ownerId\b/.test(String(prototype[name])));
 
-			expect(METHODS).toHaveLength(18);
+			expect(METHODS).toHaveLength(22);
 			expect(takeUser.sort()).toEqual([...METHODS.map((method) => method.name), "asUser", "readSteps"].sort());
 		});
 
-		describe.each(METHODS)("$name", ({ call, went, refused }) => {
+		describe.each(METHODS)("$name", ({ call, went, refused, refusedAs }) => {
 			it("states the user after BEGIN and before anything else, on one connection, and leaves no user behind", async () => {
 				const f = await fixture();
 
@@ -289,7 +328,7 @@ describe.skipIf(!url)("DatabaseClient stating its user", () => {
 
 				await expect(refused(apiDb, f)).rejects.toMatchObject({ code: expect.stringMatching(/^(22|23)/) });
 
-				await expectOneTransactionOf(f.owner, "ROLLBACK");
+				await expectOneTransactionOf(refusedAs ?? f.owner, "ROLLBACK");
 				expect(api.sent.some((statement) => statement.text === "COMMIT")).toBe(false);
 			});
 		});

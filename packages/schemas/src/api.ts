@@ -1,5 +1,15 @@
 import { z } from "zod";
-import { ErrorCategorySchema, LogLevelSchema, NodeCategorySchema, NodeKindSchema, RetryPolicySchema, RunStatusSchema, StepStatusSchema, WorkflowDefinitionSchema } from "./workflow.js";
+import {
+	ErrorCategorySchema,
+	LogLevelSchema,
+	NodeCategorySchema,
+	NodeKindSchema,
+	RetryPolicySchema,
+	RunStatusSchema,
+	StepStatusSchema,
+	WorkflowDefinitionSchema,
+	identifierNameSchema,
+} from "./workflow.js";
 
 // Request and response bodies of the HTTP API (system-design §11). They live
 // here rather than in apps/api so that the web app can parse the same shapes.
@@ -20,11 +30,13 @@ export const ApiErrorCodeSchema = z.enum([
 	"TRIGGER_NOT_MANUAL", // 409: the version does not start with a manual trigger, so it cannot be started by hand
 	"RUN_NOT_FINISHED", // 409: the run is still in progress and cannot be rerun yet
 	"RUN_FINISHED", // 409: the run has succeeded or failed and can no longer be canceled
+	"CREDENTIAL_NAME_TAKEN", // 409: the user has a credential of that name already
 	"PAYLOAD_TOO_LARGE", // 413: the request body, or the trigger payload in it
 	"UNSUPPORTED_MEDIA_TYPE", // 415: a body that is not application/json
 	"WORKFLOW_INVALID", // 422: the draft has structural errors and cannot be published or run
 	"RATE_LIMITED", // 429: too many failed logins from this address; the Retry-After header says when to try again
 	"INTERNAL_ERROR", // 500
+	"CREDENTIALS_NOT_CONFIGURED", // 503: the installation has no key to seal a credential with (CREDENTIALS_PUBLIC_KEY)
 ]);
 
 export type ApiErrorCode = z.infer<typeof ApiErrorCodeSchema>;
@@ -367,6 +379,82 @@ export const StepLogListResponseSchema = z.object({
 });
 
 export type StepLogListResponse = z.infer<typeof StepLogListResponseSchema>;
+
+// --- Credentials ---
+
+// What a credential holds. One kind so far: a single secret text, such as an API key or a token.
+export const CredentialKindSchema = z.enum(["apiKey"]);
+
+export type CredentialKind = z.infer<typeof CredentialKindSchema>;
+
+// The limits of decision F27.
+export const CREDENTIAL_MAX_HOSTS = 20;
+export const CREDENTIAL_SECRET_MIN_LENGTH = 8;
+export const CREDENTIAL_SECRET_MAX_LENGTH = 4096;
+
+// A workflow refers to a credential by this name, as credentials.<name>, and the
+// name never changes (decision C9). One user cannot have two of the same name.
+export const CredentialNameSchema = identifierNameSchema("Credential name");
+
+// The secret goes into the value of a header, as it is. A header carries
+// printable ASCII, and loses a space at either end on its way: such a secret
+// would be sent as another text than the one that is removed from what a step
+// stores. The lower bound keeps that removal from cutting short, common texts
+// out of outputs. No message repeats the secret.
+const secretSchema = (required: string) =>
+	z
+		.string({ required_error: required })
+		.min(CREDENTIAL_SECRET_MIN_LENGTH, `Secret must be at least ${CREDENTIAL_SECRET_MIN_LENGTH} characters`)
+		.max(CREDENTIAL_SECRET_MAX_LENGTH, "Secret must be at most 4,096 characters")
+		.regex(/^[ -~]*$/, "Secret must contain only printable ASCII characters: no line break, no tab, no accented letter")
+		.refine((secret) => !secret.startsWith(" ") && !secret.endsWith(" "), "Secret must not begin or end with a space");
+
+export const CredentialSecretSchema = secretSchema("Secret is required");
+
+// The hosts the secret may be sent to (decisions C4, F13): 1 to 20 entries, each
+// a name with or without a port. What an entry may look like is checked by the
+// route, with the parser of @tinyflow/credentials. 261 characters hold the
+// longest name with the longest port.
+export const CredentialHostsSchema = z
+	.array(z.string().min(1, "Host must not be empty").max(261, "Host must be at most 261 characters"))
+	.min(1, "A credential needs at least one host")
+	.max(CREDENTIAL_MAX_HOSTS, `A credential can have at most ${CREDENTIAL_MAX_HOSTS} hosts`);
+
+export const CreateCredentialRequestSchema = z.object({ name: CredentialNameSchema, allowedHosts: CredentialHostsSchema, secret: CredentialSecretSchema }).strict();
+
+export type CreateCredentialRequest = z.infer<typeof CreateCredentialRequestSchema>;
+
+// A new secret, or new hosts with the secret. The hosts are sealed in with the
+// secret (decision C8), and the API cannot open what it has stored: to change
+// the hosts it has to be given the secret again. The name does not change (C9).
+export const UpdateCredentialRequestSchema = z
+	.object({
+		secret: secretSchema("Secret is required: the hosts are sealed together with it, so changing the hosts needs the secret again"),
+		allowedHosts: CredentialHostsSchema.optional(),
+		name: z.undefined({ invalid_type_error: "A credential's name cannot be changed: workflows refer to it" }).optional(),
+	})
+	.strict();
+
+export type UpdateCredentialRequest = z.infer<typeof UpdateCredentialRequestSchema>;
+
+// Everything the API ever says about a credential. The secret is in no response, sealed or not.
+export const CredentialMetadataSchema = z.object({
+	id: z.string().uuid(),
+	name: z.string(),
+	kind: CredentialKindSchema,
+	// As they are compared with a request: lower case, and a port only where it is not 443.
+	allowedHosts: z.array(z.string()),
+	createdAt: TimestampSchema,
+	// Last change of the secret or the hosts.
+	updatedAt: TimestampSchema,
+});
+
+export type CredentialMetadata = z.infer<typeof CredentialMetadataSchema>;
+
+// All the credentials of the user, by name. This list is not paged.
+export const CredentialListResponseSchema = z.object({ credentials: z.array(CredentialMetadataSchema) });
+
+export type CredentialListResponse = z.infer<typeof CredentialListResponseSchema>;
 
 // --- Workflow validation ---
 

@@ -10,6 +10,10 @@
 # The setup service is behind a profile so plain `docker compose up` never
 # starts it; it only runs when invoked explicitly.
 #
+# Credentials need a pair of keys, made once with the credentials-keygen
+# command of the setup service (see .env.example). The API gets the public
+# key and the worker the private one. Without the pair everything else works.
+#
 # Three database roles, three connection strings. Only setup connects as
 # POSTGRES_USER, which owns the tables. The API and the worker connect as
 # tinyflow_api and tinyflow_worker, which may read and write the tables they
@@ -45,6 +49,9 @@ services:
       TINYFLOW_WORKER_DB_PASSWORD: ${TINYFLOW_WORKER_DB_PASSWORD:?set TINYFLOW_WORKER_DB_PASSWORD in .env}
       TINYFLOW_ADMIN_USERNAME: ${TINYFLOW_ADMIN_USERNAME:?set TINYFLOW_ADMIN_USERNAME in .env}
       TINYFLOW_ADMIN_PASSWORD: ${TINYFLOW_ADMIN_PASSWORD:?set TINYFLOW_ADMIN_PASSWORD in .env}
+      # Only for the credentials-reseal command, after a new pair of keys was made. Empty the rest of the time.
+      CREDENTIALS_OLD_PRIVATE_KEY: ${CREDENTIALS_OLD_PRIVATE_KEY:-}
+      CREDENTIALS_NEW_PUBLIC_KEY: ${CREDENTIALS_NEW_PUBLIC_KEY:-}
     depends_on:
       postgres:
         condition: service_healthy
@@ -61,6 +68,9 @@ services:
       TRUST_PROXY: ${TRUST_PROXY:-}
       # The same list as the worker's. The API sends no request: it lets a workflow that calls one of these be published.
       HTTP_ALLOWED_PRIVATE_HOSTS: ${HTTP_ALLOWED_PRIVATE_HOSTS:-}
+      # The public key of the pair: the API seals the secret of a credential with it and cannot open one.
+      # The private key is not handed to this service. Not set means: no credentials (503).
+      CREDENTIALS_PUBLIC_KEY: ${CREDENTIALS_PUBLIC_KEY:-}
     depends_on:
       postgres:
         condition: service_healthy
@@ -77,6 +87,8 @@ services:
       SHUTDOWN_GRACE_SECONDS: ${SHUTDOWN_GRACE_SECONDS:-30}
       # Not set means: the HTTP Request node calls public addresses only.
       HTTP_ALLOWED_PRIVATE_HOSTS: ${HTTP_ALLOWED_PRIVATE_HOSTS:-}
+      # The private key of the pair: only the worker opens the secret of a credential.
+      CREDENTIALS_PRIVATE_KEY: ${CREDENTIALS_PRIVATE_KEY:-}
     # Longer than SHUTDOWN_GRACE_SECONDS: the worker is given the time to let
     # its jobs end before it is killed. Raise the two together.
     stop_grace_period: 45s

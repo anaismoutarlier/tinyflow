@@ -3,11 +3,13 @@ import cookieParser from 'cookie-parser';
 import { Pool } from 'pg';
 import { pathToFileURL } from 'node:url';
 import { LoginLimiter, SessionStore } from '@tinyflow/auth';
+import type { SealingKey } from '@tinyflow/credentials';
 import { DatabaseClient, checkRole, resolveConnectionString } from '@tinyflow/database';
 import { NodeRegistry } from '@tinyflow/engine';
 import { registerBuiltinNodes } from '@tinyflow/nodes';
 import { createAuthRouter, requireAuth, LoginLimiterLike, SessionLike } from './auth.js';
-import { allowedPrivateHostsFrom, secureCookiesFrom, trustProxyFrom } from './config.js';
+import { allowedPrivateHostsFrom, credentialsKeyFrom, secureCookiesFrom, trustProxyFrom } from './config.js';
+import { createCredentialsRouter } from './credentials.js';
 import { errorHandler } from './errors.js';
 import { jsonBody, notFound, requireJsonBody } from './http.js';
 import { createNodeTypesRouter } from './nodeTypes.js';
@@ -31,6 +33,11 @@ export interface AppOptions {
    * is the one that connected.
    */
   trustProxy?: false | number | string[];
+  /**
+   * The public key credentials are sealed with (decision F26). Default null:
+   * no key pair was made, and the credential routes answer 503.
+   */
+  credentialsKey?: SealingKey | null;
 }
 
 /** A login body is a username and a password. */
@@ -48,7 +55,8 @@ export function createApp({
   registry,
   loginLimiter,
   secureCookies = true,
-  trustProxy = false
+  trustProxy = false,
+  credentialsKey = null
 }: AppOptions): Express {
   const app = express();
 
@@ -71,6 +79,7 @@ export function createApp({
   api.use(createNodeTypesRouter(registry));
   api.use(createWorkflowsRouter({ registry, store }));
   api.use(createRunsRouter({ store }));
+  api.use(createCredentialsRouter({ store, credentialsKey }));
   app.use('/api', api);
 
   app.use('/auth', requireJsonBody, jsonBody(AUTH_BODY_LIMIT_BYTES));
@@ -95,10 +104,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   let secureCookies: boolean;
   let trustProxy: false | number | string[];
   let allowedPrivateHosts: string[];
+  let credentialsKey: SealingKey | null;
   try {
     secureCookies = secureCookiesFrom(process.env);
     trustProxy = trustProxyFrom(process.env);
     allowedPrivateHosts = allowedPrivateHostsFrom(process.env);
+    credentialsKey = credentialsKeyFrom(process.env);
   } catch (error) {
     console.error(error instanceof Error ? error.message : error);
     process.exit(1);
@@ -110,7 +121,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   // The API executes no node. It knows the worker's exceptions so that a workflow which calls one of them passes validation (decision F47).
   const registry = registerBuiltinNodes(new NodeRegistry(), { allowedPrivateHosts });
 
-  const app = createApp({ db, store: new DatabaseClient(db), sessions, registry, loginLimiter, secureCookies, trustProxy });
+  const app = createApp({ db, store: new DatabaseClient(db), sessions, registry, loginLimiter, secureCookies, trustProxy, credentialsKey });
   const port = parseInt(process.env.PORT || '3000', 10);
 
   app.listen(port, () => {
@@ -120,6 +131,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     }
     if (allowedPrivateHosts.length > 0) {
       console.warn(`! HTTP_ALLOWED_PRIVATE_HOSTS is set: a workflow that calls ${allowedPrivateHosts.join(', ')} can be published.`);
+    }
+    if (credentialsKey === null) {
+      console.warn('! CREDENTIALS_PUBLIC_KEY is not set: credentials cannot be stored. Make a key pair with the credentials-keygen command of the setup service.');
+    } else {
+      console.log(`✓ Credentials are sealed for the key ${credentialsKey.keyId}`);
     }
   });
 

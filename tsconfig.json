@@ -4,6 +4,7 @@
 		{ "path": "packages/expressions" },
 		{ "path": "packages/schemas" },
 		{ "path": "packages/auth" },
+		{ "path": "packages/credentials" },
 		{ "path": "packages/database" },
 		{ "path": "packages/engine" },
 		{ "path": "packages/nodes" },

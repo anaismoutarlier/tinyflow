@@ -1,5 +1,5 @@
 import type { Pool, PoolClient, QueryResult, QueryResultRow } from "pg";
-import type { ErrorCategory, LogLevel } from "@tinyflow/schemas";
+import type { CredentialKind, ErrorCategory, LogLevel } from "@tinyflow/schemas";
 import type { Job, Run, StepAttempt, StepExecution, StepLog } from "./schema.js";
 
 export type { Job, Run, StepExecution, WorkflowVersion } from "./schema.js";
@@ -495,6 +495,50 @@ export interface StepLogPage {
 	next: string | null;
 }
 
+/**
+ * A credential as the API reads it: everything but the secret. The API's role
+ * has no privilege to read `encrypted_secret` (migration 012), so no method
+ * below asks for it.
+ */
+export interface CredentialRecord {
+	id: string;
+	/** How a workflow refers to it. One per user, and it does not change. */
+	name: string;
+	kind: CredentialKind;
+	/** The hosts the secret may be sent to, as they are stored: `api.example.com`, or with a port that is not 443. */
+	allowedHosts: string[];
+	/** Which public key the secret is sealed for. */
+	keyId: string;
+	createdAt: Date;
+	/** The last time the secret was replaced. */
+	updatedAt: Date;
+}
+
+export interface CreateCredentialParams {
+	/** Chosen by the caller, not by the database: the secret is sealed for this ID before the row exists (decision C1). */
+	id: string;
+	name: string;
+	kind: CredentialKind;
+	allowedHosts: string[];
+	keyId: string;
+	/** The envelope, sealed for the ID, the user, the name, the kind, and the hosts above. */
+	encryptedSecret: Buffer;
+}
+
+export type CreateCredentialResult =
+	| { status: "created"; credential: CredentialRecord }
+	/** The user has a credential of that name. Nothing was written. */
+	| { status: "name_taken" };
+
+/** What replaces the sealed part of a credential. The three go together: the envelope is sealed for these hosts and that key. */
+export interface CredentialChange {
+	allowedHosts: string[];
+	keyId: string;
+	encryptedSecret: Buffer;
+}
+
+export type DeleteCredentialResult = { status: "deleted" } | { status: "not_found" };
+
 /** The levels of a record, lowest first. */
 const LOG_LEVELS: LogLevel[] = ["debug", "info", "warn", "error"];
 
@@ -531,6 +575,19 @@ const RUN_RECORD_COLUMNS = `
 	r.id, r.workflow_id, w.name AS workflow_name, v.version, r.draft_snapshot_id IS NOT NULL AS is_test,
 	r.status, r.rerun_of_run_id, r.created_at, r.started_at, r.finished_at, r.cancellation_requested_at
 `;
+
+/** The columns of a CredentialRecord: what the API's role may read, without the owner, and never `encrypted_secret`. */
+const CREDENTIAL_RECORD_COLUMNS = "id, name, kind, allowed_hosts, key_id, created_at, updated_at";
+
+interface CredentialRecordRow {
+	id: string;
+	name: string;
+	kind: CredentialKind;
+	allowed_hosts: string[];
+	key_id: string;
+	created_at: Date;
+	updated_at: Date;
+}
 
 interface RunRecordRow {
 	id: string;
@@ -2045,6 +2102,92 @@ export class DatabaseClient {
 		};
 	}
 
+	// --- Credentials ---
+	//
+	// A credential belongs to one user, as a workflow does: every method takes
+	// that user's id first, and another user's credential does not exist.
+	//
+	// The secret arrives sealed and is never read back. The API's role cannot
+	// select `encrypted_secret` (migration 012), so a statement here names the
+	// columns it wants and never the whole row: `SELECT *` and `RETURNING *`
+	// are refused by the database.
+
+	/** A user's credentials, by name. Not paged: a user has few. */
+	async listCredentials(ownerId: string): Promise<CredentialRecord[]> {
+		const result = await this.asUser(ownerId, (client) =>
+			client.query<CredentialRecordRow>(`SELECT ${CREDENTIAL_RECORD_COLUMNS} FROM credentials WHERE owner_id = $1 ORDER BY name`, [ownerId]),
+		);
+
+		return result.rows.map(toCredentialRecord);
+	}
+
+	/**
+	 * Writes a credential, unless the user has one of that name.
+	 *
+	 * One statement. Of two calls with one name at the same moment, the second
+	 * waits for the first and then writes nothing: the unique constraint on
+	 * (owner_id, name) decides, not a look at the table before.
+	 */
+	async createCredential(ownerId: string, params: CreateCredentialParams): Promise<CreateCredentialResult> {
+		const result = await this.asUser(ownerId, (client) =>
+			client.query<CredentialRecordRow>(
+				`
+				INSERT INTO credentials (id, owner_id, name, kind, allowed_hosts, key_id, encrypted_secret)
+				VALUES ($2, $1, $3, $4, $5, $6, $7)
+				ON CONFLICT (owner_id, name) DO NOTHING
+				RETURNING ${CREDENTIAL_RECORD_COLUMNS}
+				`,
+				[ownerId, params.id, params.name, params.kind, params.allowedHosts, params.keyId, params.encryptedSecret],
+			),
+		);
+
+		return result.rows[0] ? { status: "created", credential: toCredentialRecord(result.rows[0]) } : { status: "name_taken" };
+	}
+
+	/**
+	 * Replaces the secret of a credential, and with it the hosts and the key it
+	 * is sealed for. Returns null if the user has no such credential, without
+	 * calling `change`.
+	 *
+	 * `change` is handed the credential as it is and answers what to write. The
+	 * row is locked from the read to the write: the secret is sealed for the
+	 * row that was read, and that row is the one written. If `change` throws,
+	 * nothing is written. It runs inside the transaction and should be quick.
+	 */
+	async updateCredential(
+		ownerId: string,
+		credentialId: string,
+		change: (current: CredentialRecord) => CredentialChange | Promise<CredentialChange>,
+	): Promise<CredentialRecord | null> {
+		return this.asUser(ownerId, async (client) => {
+			const current = await client.query<CredentialRecordRow>(`SELECT ${CREDENTIAL_RECORD_COLUMNS} FROM credentials WHERE id = $2 AND owner_id = $1 FOR UPDATE`, [
+				ownerId,
+				credentialId,
+			]);
+			if (current.rows.length === 0) return null;
+
+			const next = await change(toCredentialRecord(current.rows[0]));
+
+			const updated = await client.query<CredentialRecordRow>(
+				`
+				UPDATE credentials
+				SET allowed_hosts = $3, key_id = $4, encrypted_secret = $5, updated_at = NOW()
+				WHERE id = $2 AND owner_id = $1
+				RETURNING ${CREDENTIAL_RECORD_COLUMNS}
+				`,
+				[ownerId, credentialId, next.allowedHosts, next.keyId, next.encryptedSecret],
+			);
+			return toCredentialRecord(updated.rows[0]);
+		});
+	}
+
+	/** Removes a credential. */
+	async deleteCredential(ownerId: string, credentialId: string): Promise<DeleteCredentialResult> {
+		const result = await this.asUser(ownerId, (client) => client.query("DELETE FROM credentials WHERE id = $2 AND owner_id = $1 RETURNING id", [ownerId, credentialId]));
+
+		return result.rows.length > 0 ? { status: "deleted" } : { status: "not_found" };
+	}
+
 	async close(): Promise<void> {
 		await this.pool.end();
 	}
@@ -2509,6 +2652,18 @@ function toWorkflowRecord(row: WorkflowRecordRow): WorkflowRecord {
 		archivedAt: row.archived_at,
 		latestVersion: row.latest_version,
 		draftRevision: row.draft_revision,
+	};
+}
+
+function toCredentialRecord(row: CredentialRecordRow): CredentialRecord {
+	return {
+		id: row.id,
+		name: row.name,
+		kind: row.kind,
+		allowedHosts: row.allowed_hosts,
+		keyId: row.key_id,
+		createdAt: row.created_at,
+		updatedAt: row.updated_at,
 	};
 }
 

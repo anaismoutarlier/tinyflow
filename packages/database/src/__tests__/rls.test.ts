@@ -15,8 +15,13 @@ type Queryable = Pick<Pool, "query">;
 
 /**
  * The twelve tables with a policy for the API's role (migrations 008 and 011), and what
- * the privileges of migrations 005, 007, and 011 let each role send at all. `chain`
+ * the privileges of migrations 005, 007, 011, and 012 let each role send at all. `chain`
  * marks the tables below a workflow, a parent before what hangs off it.
+ *
+ * A command is listed when the role has it on the table as a whole. On
+ * `credentials` the API's role has SELECT and UPDATE as well, on single
+ * columns (migration 012): it may not read a whole row, which is what the
+ * tests of this file do.
  */
 const TABLES: { name: string; chain: boolean; api: Command[]; worker: Command[] }[] = [
 	{ name: "workflows", chain: true, api: ["SELECT", "INSERT", "UPDATE"], worker: [] },
@@ -30,7 +35,7 @@ const TABLES: { name: string; chain: boolean; api: Command[]; worker: Command[] 
 	{ name: "step_logs", chain: true, api: ["SELECT"], worker: ["INSERT"] },
 	{ name: "jobs", chain: true, api: ["SELECT", "INSERT", "DELETE"], worker: ["SELECT", "INSERT", "UPDATE", "DELETE"] },
 	{ name: "sessions", chain: false, api: [], worker: [] },
-	{ name: "credentials", chain: false, api: [], worker: [] },
+	{ name: "credentials", chain: false, api: ["INSERT", "DELETE"], worker: [] },
 ];
 
 /** The thirteen tables with row-level security: the twelve, and `users`, which has no policy. */
@@ -41,8 +46,11 @@ const THIRTEEN = [...TABLES.map((table) => table.name), "users"];
  * every command the role may send. Once on a database where the API's role has
  * been given all four commands on the thirteen tables (and the worker's role may
  * read them): there a missing privilege answers nothing, so every answer is
- * the policy's. That is the only way to see the policies of `sessions` and
- * `credentials`, on which the API has no privilege.
+ * the policy's. That is the only way to see the policy of `sessions`, on
+ * which the API has no privilege, and the only way these tests see the one of
+ * `credentials`, where the API may not read the sealed secret and so no whole
+ * row (migration-012.test.ts asks the same of the policy with the columns the
+ * API may read).
  */
 const DATABASES = [
 	{ name: "the database as migrated", widened: false },
@@ -87,7 +95,11 @@ async function seedChain(db: Queryable, ownerId: string): Promise<void> {
 		"INSERT INTO sessions (owner_id, user_id, token_hash, expires_at) VALUES ($1, $1, encode(sha256(gen_random_uuid()::text::bytea), 'hex'), now() + interval '1 hour')",
 		[ownerId],
 	);
-	await db.query("INSERT INTO credentials (owner_id, provider, encrypted_secret) VALUES ($1, 'a provider', '\\x00')", [ownerId]);
+	// A user has one credential of a name, and this is called more than once for a user.
+	await db.query(
+		"INSERT INTO credentials (owner_id, kind, name, allowed_hosts, key_id, encrypted_secret) VALUES ($1, 'apiKey', 'c_' || replace(gen_random_uuid()::text, '-', ''), ARRAY['api.example.com'], 'a key', '\\x00')",
+		[ownerId],
+	);
 }
 
 /**

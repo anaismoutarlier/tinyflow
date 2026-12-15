@@ -1,4 +1,4 @@
-import type { ErrorCategory, LogLevel } from '@tinyflow/schemas';
+import type { CredentialKind, ErrorCategory, LogLevel } from '@tinyflow/schemas';
 
 export interface User {
   id: string;
@@ -144,9 +144,18 @@ export interface TriggerDelivery {
 export interface Credential {
   id: string;
   owner_id: string;
-  provider: string;
+  kind: CredentialKind;
+  /** The envelope of packages/credentials. The API's role cannot read it (migration 012). */
   encrypted_secret: Buffer;
   created_at: Date;
+  /** How a workflow refers to the credential. One per owner. */
+  name: string;
+  /** Exact hosts, with a port where it is not 443. */
+  allowed_hosts: string[];
+  /** Which public key the secret is sealed for. */
+  key_id: string;
+  /** The last time the secret was replaced. */
+  updated_at: Date;
 }
 
 export type DatabaseSchema = {

@@ -1,4 +1,7 @@
 import type { Express } from "express";
+import { readSealingKey, type SealingKey } from "@tinyflow/credentials";
+import { generateKeyPair, readOpeningKey, type OpeningKey } from "@tinyflow/credentials/open";
+import type { DatabaseClient } from "@tinyflow/database";
 import { seedUser, type TestDatabase } from "@tinyflow/database/testing";
 import { NodeRegistry } from "@tinyflow/engine";
 import { registerBuiltinNodes, type HttpRequestNodeOptions } from "@tinyflow/nodes";
@@ -27,12 +30,35 @@ export interface TestApp {
 	registry: NodeRegistry;
 }
 
+export interface TestAppOptions {
+	/** The key the app seals credentials for. Without one it has none, like an installation that never made a key pair. */
+	credentialsKey?: SealingKey | null;
+	/** In place of the store the app would get. */
+	store?: DatabaseClient;
+	/** The users of another test app, signed in to this one as well: the same user before two apps. Only `makeDatabaseTestApp` reads it. */
+	users?: { alice: TestUser; bob: TestUser };
+}
+
+/** A key pair for credentials, as the wizard prints it, and both halves read. Only a test has the half that opens. */
+export interface CredentialTestKeys {
+	publicKey: string;
+	privateKey: string;
+	sealing: SealingKey;
+	opening: OpeningKey;
+}
+
+/** Makes a key pair. Once per test file: an RSA key of this size takes a moment. */
+export function makeCredentialKeys(): CredentialTestKeys {
+	const pair = generateKeyPair();
+	return { ...pair, sealing: readSealingKey(pair.publicKey), opening: readOpeningKey(pair.privateKey) };
+}
+
 /**
  * The app as `main.ts` builds it, with the real node registry, one signed-in
  * user, and a database that answers every query with no rows. For requests
  * that are answered before a workflow or a run is looked up.
  */
-export function makeTestApp(nodeOptions?: HttpRequestNodeOptions): TestApp {
+export function makeTestApp(nodeOptions?: HttpRequestNodeOptions, options: TestAppOptions = {}): TestApp {
 	const registry = registerBuiltinNodes(new NodeRegistry(), nodeOptions);
 	const sessions: SessionLike = {
 		async create() {
@@ -45,9 +71,9 @@ export function makeTestApp(nodeOptions?: HttpRequestNodeOptions): TestApp {
 	};
 	const db = { query: async () => ({ rows: [] }) } as never;
 	// A request that gets as far as the store fails (500), which is what a test using this app should see.
-	const store = {} as never;
+	const store = options.store ?? ({} as never);
 
-	return { app: createApp({ db, store, sessions, registry, loginLimiter: allowEveryLogin }), registry };
+	return { app: createApp({ db, store, sessions, registry, loginLimiter: allowEveryLogin, credentialsKey: options.credentialsKey }), registry };
 }
 
 export interface TestUser {
@@ -64,13 +90,13 @@ export interface DatabaseTestApp extends TestApp {
 /**
  * The app on a real database (decision P1), with two signed-in users, so that
  * a test can ask for one user's workflow as the other. Each call adds two
- * users to the test database.
+ * users to the test database, unless it is handed the users of another app.
  *
  * The app is connected as the API's role and has that role's grants only, as
  * in production; the users are seeded as the owner of the tables, which the
  * API cannot do.
  */
-export async function makeDatabaseTestApp(t: TestDatabase): Promise<DatabaseTestApp> {
+export async function makeDatabaseTestApp(t: TestDatabase, options: TestAppOptions = {}): Promise<DatabaseTestApp> {
 	const registry = registerBuiltinNodes(new NodeRegistry());
 	const users = new Map<string, string>();
 	const signIn = async (name: string): Promise<TestUser> => {
@@ -89,10 +115,17 @@ export async function makeDatabaseTestApp(t: TestDatabase): Promise<DatabaseTest
 		async destroy() {},
 	};
 
-	const alice = await signIn("alice");
-	const bob = await signIn("bob");
+	const known = (user: TestUser): TestUser => {
+		users.set(user.cookie.slice(SESSION_COOKIE.length + 1), user.id);
+		return user;
+	};
 
-	return { app: createApp({ db: t.api.pool, store: t.api.db, sessions, registry, loginLimiter: allowEveryLogin }), registry, alice, bob };
+	const alice = options.users ? known(options.users.alice) : await signIn("alice");
+	const bob = options.users ? known(options.users.bob) : await signIn("bob");
+
+	const store = options.store ?? t.api.db;
+
+	return { app: createApp({ db: t.api.pool, store, sessions, registry, loginLimiter: allowEveryLogin, credentialsKey: options.credentialsKey }), registry, alice, bob };
 }
 
 /** A node with the id `id(n)`. The default config is one every built-in node accepts except `set` and `ifElse`. */

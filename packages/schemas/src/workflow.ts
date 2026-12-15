@@ -22,17 +22,22 @@ export const NodeCategorySchema = z.enum(["trigger", "transform", "control", "ut
 
 export type NodeCategory = z.infer<typeof NodeCategorySchema>;
 
-// Names that would collide with the prototype chain when used as nodes.<name>.
-const RESERVED_NODE_NAMES = new Set(["__proto__", "prototype", "constructor"]);
+// Names that would collide with the prototype chain when used as nodes.<name> or credentials.<name>.
+const RESERVED_NAMES = new Set(["__proto__", "prototype", "constructor"]);
+
+// A name an expression can write after a dot: of a node (nodes.<name>), and of
+// a credential (credentials.<name>). `what` begins the messages.
+export const identifierNameSchema = (what: string) =>
+	z
+		.string()
+		.max(64)
+		.regex(/^[A-Za-z_][A-Za-z0-9_]*$/, `${what} must start with a letter or underscore and contain only letters, digits, and underscores`)
+		.refine((name) => !RESERVED_NAMES.has(name), `${what} is reserved`);
 
 // Optional, identifier-shaped handle for a node. Expressions refer to a node's
 // output as nodes.<name>.output; a node without a name cannot be referenced.
 // Uniqueness within a workflow is checked by the graph validator.
-export const NodeNameSchema = z
-	.string()
-	.max(64)
-	.regex(/^[A-Za-z_][A-Za-z0-9_]*$/, "Node name must start with a letter or underscore and contain only letters, digits, and underscores")
-	.refine((name) => !RESERVED_NODE_NAMES.has(name), "Node name is reserved");
+export const NodeNameSchema = identifierNameSchema("Node name");
 
 // What went wrong in a failed attempt, as far as trying again is concerned
 // (decisions F17, F37). A node states the category on the error it throws; an
