@@ -45,7 +45,7 @@ describe("GET /api/node-types", () => {
 		const offered = new Set((await catalog()).map((type) => type.kind));
 		const unimplemented = NodeKindSchema.options.filter((kind) => !builtinNodes.some((node) => node.kind === kind));
 
-		expect(unimplemented).toEqual(["scheduleTrigger", "filter"]);
+		expect(unimplemented).toEqual(["scheduleTrigger"]);
 		for (const kind of unimplemented) {
 			expect(offered.has(kind)).toBe(false);
 		}
@@ -70,6 +70,7 @@ describe("GET /api/node-types", () => {
 			{ kind: "webhookTrigger", category: "trigger", ports: { inputs: [], outputs: ["default"] } },
 			{ kind: "set", category: "transform", ports: { inputs: ["default"], outputs: ["default"] } },
 			{ kind: "ifElse", category: "control", ports: { inputs: ["default"], outputs: ["true", "false"] } },
+			{ kind: "filter", category: "control", ports: { inputs: ["default"], outputs: ["pass"] } },
 			{ kind: "delay", category: "control", ports: { inputs: ["default"], outputs: ["default"] } },
 			{ kind: "httpRequest", category: "action", ports: { inputs: ["default"], outputs: ["default"] } },
 			{ kind: "log", category: "utility", ports: { inputs: ["default"], outputs: ["default"] } },
@@ -142,6 +143,13 @@ describe("GET /api/node-types", () => {
 
 		it("describes the ifElse condition and marks it required", async () => {
 			const { configSchema } = await entry("ifElse");
+
+			expect(configSchema.required).toEqual(["condition"]);
+			expect(configSchema.properties).toEqual({ condition: { type: ["boolean", "string"] } });
+		});
+
+		it("describes the filter condition like the ifElse one, and marks it required (decision F2)", async () => {
+			const { configSchema } = await entry("filter");
 
 			expect(configSchema.required).toEqual(["condition"]);
 			expect(configSchema.properties).toEqual({ condition: { type: ["boolean", "string"] } });

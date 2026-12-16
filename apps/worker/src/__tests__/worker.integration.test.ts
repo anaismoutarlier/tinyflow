@@ -1793,4 +1793,49 @@ describe.skipIf(!url)("worker against PostgreSQL", { timeout: 30_000 }, () => {
 			expect(server.requests).toEqual([]);
 		});
 	});
+
+	// Decision F36: a Filter that stops is a step that succeeded and selected no port; the run succeeds without the steps below it.
+	describe("the Filter node", () => {
+		const filtered = (condition: string): WorkflowDefinition =>
+			workflow(
+				[
+					{ n: 1, kind: "manualTrigger" },
+					{ n: 2, kind: "filter", config: { condition } },
+					{ n: 3, kind: "log", config: { message: "kept" } },
+					{ n: 4, kind: "end" },
+				],
+				[
+					[1, "default", 2],
+					[2, "pass", 3],
+					[3, "default", 4],
+				],
+			);
+		const stepsOf = async (runId: string) =>
+			Object.fromEntries((await t.pool.query<{ node_id: string; status: string; output_json: unknown }>("SELECT node_id, status, output_json FROM step_executions WHERE run_id = $1", [runId])).rows.map((row) => [row.node_id, { status: row.status, output: row.output_json }]));
+
+		it("lets the run succeed with the steps below a stop skipped, and their nodes never run", async () => {
+			const runId = await startRun(filtered("{{ trigger.total > 100 }}"), { total: 5 });
+			const { worker, nodeLogs } = makeWorker();
+
+			expect(await runUntilOver(worker, runId)).toBe("succeeded");
+
+			expect(await stepsOf(runId)).toEqual({
+				[id(1)]: { status: "succeeded", output: { total: 5 } },
+				[id(2)]: { status: "succeeded", output: { passed: false } },
+				[id(3)]: { status: "skipped", output: null },
+				[id(4)]: { status: "skipped", output: null },
+			});
+			expect(nodeLogs).toEqual([]);
+		});
+
+		it("runs every step when the condition holds", async () => {
+			const runId = await startRun(filtered("{{ trigger.total > 100 }}"), { total: 250 });
+			const { worker, nodeLogs } = makeWorker();
+
+			expect(await runUntilOver(worker, runId)).toBe("succeeded");
+
+			expect(await stepsOf(runId)).toMatchObject({ [id(2)]: { status: "succeeded", output: { total: 250 } }, [id(3)]: { status: "succeeded" }, [id(4)]: { status: "succeeded" } });
+			expect(nodeLogs.map((record) => record.message)).toEqual(["kept"]);
+		});
+	});
 });

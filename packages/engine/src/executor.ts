@@ -71,15 +71,13 @@ function checkOutput(definition: NodeDefinition, output: unknown): void {
 	}
 }
 
+// No port is always a valid answer: the run continues on none, and what is
+// below the node is skipped (decision F36). A node without outputs can answer
+// nothing else.
 function checkSelectedPort(definition: NodeDefinition, selectedPort: string | null): void {
 	const { outputs } = definition.ports;
 
-	if (selectedPort === null) {
-		if (outputs.length > 0) {
-			throw new NodeOutputError(`${definition.kind} node did not select an output port (expected one of: ${outputs.join(", ")})`);
-		}
-		return;
-	}
+	if (selectedPort === null) return;
 
 	if (!outputs.includes(selectedPort)) {
 		const expected = outputs.length > 0 ? `expected one of: ${outputs.join(", ")}` : "the node has no output ports";

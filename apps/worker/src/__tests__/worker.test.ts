@@ -1277,11 +1277,11 @@ describe("WorkflowWorker — a step that waits (decision F21)", () => {
 		});
 
 		it("fails the step for good when the kind of its node is not registered any more", async () => {
-			// A kind that the workflow schema knows and that no built-in node has.
+			// A kind that the workflow schema knows and that no built-in node has. (The database does not read edges.)
 			const definition = workflow(
 				[
 					{ n: 1, kind: "manualTrigger" },
-					{ n: 2, kind: "filter" },
+					{ n: 2, kind: "scheduleTrigger" },
 				],
 				[[1, "default", 2]],
 			);
@@ -1290,7 +1290,7 @@ describe("WorkflowWorker — a step that waits (decision F21)", () => {
 
 			expect(store.completed).toEqual([]);
 			expect(store.failed[0]).toMatchObject({ errorCategory: "configuration", retryDelayMs: undefined });
-			expect(store.failed[0].error).toContain("filter");
+			expect(store.failed[0].error).toContain("scheduleTrigger");
 		});
 
 		it("fails the step for good when the stored workflow is not a valid definition", async () => {
@@ -2494,5 +2494,65 @@ describe("WorkflowWorker — credentials (decisions C3 to C8, F26, F30)", () => 
 
 			expect(store.parked[0].output).toEqual({ token: REDACTED });
 		});
+	});
+});
+
+describe("WorkflowWorker — the Filter node (decision F36)", () => {
+	// start -+-> keep (filter) -> notify (log) -> done
+	//        +-> always (log) -> also
+	const fanOut = (condition: string) =>
+		workflow(
+			[
+				{ n: 1, kind: "manualTrigger", name: "start" },
+				{ n: 2, kind: "filter", name: "keep", config: { condition } },
+				{ n: 3, kind: "log", name: "notify", config: { message: "kept" } },
+				{ n: 4, kind: "end" },
+				{ n: 5, kind: "log", name: "always", config: { message: "every run" } },
+				{ n: 6, kind: "end" },
+			],
+			[
+				[1, "default", 2],
+				[2, "pass", 3],
+				[3, "default", 4],
+				[1, "default", 5],
+				[5, "default", 6],
+			],
+		);
+
+	it("hands the input on through pass when the condition holds", async () => {
+		const { store, worker } = setup({ definition: fanOut("{{ input.total > 100 }}"), node: 2, input: { total: 250 }, outputs: [[1, { total: 250 }]] });
+
+		await worker.runOnce();
+
+		expect(store.failed).toEqual([]);
+		expect(store.completed[0]).toMatchObject({ output: { total: 250 }, next: [{ nodeId: id(3), input: { total: 250 } }], skippedNodeIds: [] });
+	});
+
+	it("succeeds, says that it stopped, and skips everything below it when the condition does not hold", async () => {
+		const { store, worker } = setup({ definition: fanOut("{{ input.total > 100 }}"), node: 2, input: { total: 5 }, outputs: [[1, { total: 5 }]] });
+
+		await worker.runOnce();
+
+		expect(store.failed).toEqual([]);
+		expect(store.completed).toEqual([{ ...LEASE, attemptNo: 1, output: { passed: false }, next: [], skippedNodeIds: [id(3), id(4)] }]);
+	});
+
+	it("leaves the other branch of a fan-out alone when it stops", async () => {
+		const { store, worker } = setup({ definition: fanOut("false"), node: 2, input: {}, outputs: [[1, {}]] });
+
+		await worker.runOnce();
+
+		expect([...store.completed[0].skippedNodeIds].sort()).toEqual([id(3), id(4)]);
+		expect(store.completed[0].skippedNodeIds).not.toContain(id(5));
+		expect(store.completed[0].skippedNodeIds).not.toContain(id(6));
+	});
+
+	it("fails the step, not the run's shape, when the condition is no boolean", async () => {
+		const { store, worker } = setup({ definition: fanOut("{{ input.total }}"), node: 2, input: { total: 5 }, outputs: [[1, { total: 5 }]] });
+
+		await worker.runOnce();
+
+		expect(store.completed).toEqual([]);
+		expect(store.failed[0]).toMatchObject({ errorCode: "EXPR_TYPE_MISMATCH", errorCategory: "validation", retryDelayMs: undefined });
 	});
 });

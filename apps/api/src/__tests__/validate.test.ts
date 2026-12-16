@@ -61,9 +61,11 @@ describe("POST /api/workflows/validate", () => {
 	});
 
 	it("reports all errors of a definition, not only the first", async () => {
-		const codes = await codesFor(definition([node(1, "manualTrigger"), node(2, "set"), node(3, "filter")], [edge(1, 1, 2)]));
+		// scheduleTrigger is the one kind without an implementation; as a second trigger it adds an error of its own,
+		// and with two triggers the validator does not ask what is reachable.
+		const codes = await codesFor(definition([node(1, "manualTrigger"), node(2, "set"), node(3, "scheduleTrigger")], [edge(1, 1, 2)]));
 
-		expect(codes.sort()).toEqual(["INVALID_NODE_CONFIG", "UNKNOWN_NODE_KIND", "UNREACHABLE_NODE"]);
+		expect(codes.sort()).toEqual(["INVALID_NODE_CONFIG", "MULTIPLE_TRIGGERS", "UNKNOWN_NODE_KIND"]);
 	});
 
 	it("accepts the empty draft a new workflow starts with, and reports the missing trigger", async () => {
@@ -139,7 +141,7 @@ describe("POST /api/workflows/validate", () => {
 					[edge(1, 1, 2), edge(2, 2, 3, { from: "true" }), edge(3, 2, 3, { from: "false" })],
 				),
 			],
-			["UNKNOWN_NODE_KIND", definition([trigger, node(2, "filter")], [edge(1, 1, 2)])],
+			["UNKNOWN_NODE_KIND", definition([node(1, "scheduleTrigger")], [])],
 			["INVALID_NODE_CONFIG", definition([trigger, node(2, "ifElse", { config: { condition: "{{ input.a" } })], [edge(1, 1, 2)])],
 			["INVALID_REFERENCE", definition([trigger, node(2, "end", { config: { output: "{{ nodes.missing.output }}" } })], [edge(1, 1, 2)])],
 			["INVALID_SOURCE_PORT", definition([trigger, node(2, "end")], [edge(1, 1, 2, { from: "true" })])],

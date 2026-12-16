@@ -115,9 +115,9 @@ describe("NodeExecutor", () => {
 		expect((error as Error).message).toContain("maybe");
 	});
 
-	it("requires a port from a node that has outputs, and none from a node that has no outputs", async () => {
-		const missingPort = executorReturning({ type: "success", output: {}, selectedPort: null }, ["default"]);
-		await expect(missingPort.execute("set", {}, {}, context)).rejects.toThrow(NodeOutputError);
+	it("lets a node with outputs select none, which continues on no port (decision F36), and refuses a port from a node that has none", async () => {
+		const noPort = executorReturning({ type: "success", output: {}, selectedPort: null }, ["default"]);
+		await expect(noPort.execute("set", {}, {}, context)).resolves.toMatchObject({ type: "success", selectedPort: null });
 
 		const terminal = executorReturning({ type: "success", output: {}, selectedPort: null }, []);
 		await expect(terminal.execute("set", {}, {}, context)).resolves.toMatchObject({ type: "success", selectedPort: null });
