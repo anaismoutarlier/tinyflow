@@ -345,7 +345,7 @@ describe.skipIf(!url)("the owner of a row (migration 006)", () => {
 		// "c": the row goes with the one it hangs off. "a": the row stands in the
 		// way, as a run does for its workflow since migration 004.
 		expect(keys).toEqual(
-			[...TABLES, "step_logs"].sort().map((table) => ({ table, name: `${table}_same_owner`, on_delete: table === "runs" ? "a" : "c" })),
+			[...TABLES, "step_logs", "webhooks"].sort().map((table) => ({ table, name: `${table}_same_owner`, on_delete: table === "runs" ? "a" : "c" })),
 		);
 	});
 

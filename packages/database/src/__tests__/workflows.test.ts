@@ -69,6 +69,8 @@ describe.skipIf(!url)("DatabaseClient workflows and drafts", () => {
 				archivedAt: null,
 				latestVersion: null,
 				draftRevision: 1,
+				active: true,
+				webhook: null,
 			});
 			expect((await workflowRow(workflow.id))?.owner_id).toBe(alice);
 
@@ -420,6 +422,7 @@ describe.skipIf(!url)("DatabaseClient workflows and drafts", () => {
 					archivedAt: null,
 					latestVersion: null,
 					draftUpdatedAt: expect.any(Date),
+					active: true,
 					lastRun: null,
 				},
 			]);

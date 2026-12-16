@@ -228,7 +228,7 @@ describe.skipIf(!url)("the catalog", () => {
 			expect(forced.map(([name]) => name)).toEqual([]);
 		});
 
-		it("is on for every table with an owner_id, thirteen of them", async () => {
+		it("is on for every table with an owner_id, fourteen of them", async () => {
 			const result = await t.pool.query<{ table_name: string }>(
 				"SELECT table_name::text FROM information_schema.columns WHERE table_schema = $1 AND column_name = 'owner_id' ORDER BY table_name",
 				[t.schema],
@@ -238,7 +238,7 @@ describe.skipIf(!url)("the catalog", () => {
 				.filter(([, table]) => table.rowSecurity)
 				.map(([name]) => name);
 
-			expect(withOwner).toHaveLength(13);
+			expect(withOwner).toHaveLength(14);
 			expect(secured).toEqual(withOwner);
 		});
 
@@ -247,9 +247,9 @@ describe.skipIf(!url)("the catalog", () => {
 			expect(OWNER_CONDITION).toContain(`current_setting('${USER_ID_SETTING}'::text, true)`);
 		});
 
-		it("gives the API's role twelve policies and the worker's role seven", () => {
+		it("gives the API's role thirteen policies and the worker's role seven", () => {
 			const lines = Object.values(TABLES).filter((line) => line !== NO_USER_DATA);
-			expect(lines.filter((line) => line.api).length).toBe(12);
+			expect(lines.filter((line) => line.api).length).toBe(13);
 			expect(lines.filter((line) => line.worker).length).toBe(7);
 		});
 

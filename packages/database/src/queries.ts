@@ -631,7 +631,7 @@ export type DeleteCredentialResult =
 	| { status: "deleted" }
 	| { status: "not_found" }
 	/** The latest published version of these workflows, none of them archived, refers to the credential. Nothing was deleted. */
-	| { status: "in_use"; workflows: WorkflowInUse[] };
+	| { status: "in_use"; name: string; workflows: WorkflowInUse[] };
 
 /**
  * A credential as the worker is handed it (decision F30): the row of the
@@ -2479,7 +2479,7 @@ export class DatabaseClient {
 					workflows.push({ id: row.id, name: row.name, version: row.version });
 				}
 			}
-			if (workflows.length > 0) return { status: "in_use", workflows };
+			if (workflows.length > 0) return { status: "in_use", name, workflows };
 
 			await client.query("DELETE FROM credentials WHERE id = $2 AND owner_id = $1", [ownerId, credentialId]);
 			return { status: "deleted" };

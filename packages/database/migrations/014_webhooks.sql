@@ -24,8 +24,9 @@
 --   * runs.trigger_source (F33) records how a run began: manual, test,
 --     rerun, or webhook. The limits on webhook starts count on it. Runs from
 --     before are filled from what they executed: test for a snapshot, rerun
---     for one that repeats another, manual otherwise. From here on every
---     insert states it.
+--     for one that repeats another, manual otherwise. The default stays:
+--     the application states the source with every run it inserts, and a
+--     row written without one is a manual start.
 
 ALTER TABLE workflows ADD COLUMN active BOOLEAN NOT NULL DEFAULT TRUE;
 
@@ -39,8 +40,6 @@ SET trigger_source = CASE
   WHEN draft_snapshot_id IS NOT NULL THEN 'test'
   ELSE 'manual'
 END;
-
-ALTER TABLE runs ALTER COLUMN trigger_source DROP DEFAULT;
 
 CREATE TABLE webhooks (
   workflow_id UUID PRIMARY KEY REFERENCES workflows(id) ON DELETE CASCADE,

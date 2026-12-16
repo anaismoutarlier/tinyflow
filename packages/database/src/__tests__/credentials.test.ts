@@ -328,6 +328,7 @@ describe.skipIf(!url)("DatabaseClient and credentials", () => {
 
 				expect(result).toEqual({
 					status: "in_use",
+					name: "stripe_live",
 					workflows: [
 						{ id: alerts, name: "Alerts", version: 1 },
 						{ id: invoices, name: "Invoices", version: 1 },
@@ -343,7 +344,7 @@ describe.skipIf(!url)("DatabaseClient and credentials", () => {
 				await publishNaming(invoices, ["stripe_live"]);
 				await publishNaming(invoices, ["stripe_live"]);
 
-				expect(await remove(alice, stripe.id)).toEqual({ status: "in_use", workflows: [{ id: invoices, name: "Invoices", version: 3 }] });
+				expect(await remove(alice, stripe.id)).toEqual({ status: "in_use", name: "stripe_live", workflows: [{ id: invoices, name: "Invoices", version: 3 }] });
 			});
 
 			it("is asked about the latest published version of every workflow of the user that is not archived, and nothing else", async () => {
@@ -457,7 +458,7 @@ describe.skipIf(!url)("DatabaseClient and credentials", () => {
 
 			validator.release();
 			expect(await publishing).toMatchObject({ status: "published", version: 1 });
-			expect(await deleting).toEqual({ status: "in_use", workflows: [{ id, name: "Invoices", version: 1 }] });
+			expect(await deleting).toEqual({ status: "in_use", name: "stripe_live", workflows: [{ id, name: "Invoices", version: 1 }] });
 			expect(await rowOf(stripe.id)).toBeDefined();
 		});
 

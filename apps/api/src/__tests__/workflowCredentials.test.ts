@@ -160,7 +160,7 @@ describe.skipIf(!url)("credentials in the workflow routes", () => {
 
 			expect((await validateDraft(alice, workflowId)).body).toEqual({ valid: true, errors: [] });
 			expect((await publish(alice, workflowId)).status).toBe(201);
-			expect((await testRun(alice, workflowId)).status).toBe(201);
+			expect((await testRun(alice, workflowId)).status).toBe(202);
 		});
 
 		it("is refused at validation, publish, and test run when the user has no credential of that name", async () => {
@@ -227,7 +227,7 @@ describe.skipIf(!url)("credentials in the workflow routes", () => {
 
 			const res = await as(alice, "post", `/workflows/${workflowId}/runs`);
 
-			expect(res.status).toBe(201);
+			expect(res.status).toBe(202);
 		});
 	});
 
@@ -264,7 +264,7 @@ describe.skipIf(!url)("credentials in the workflow routes", () => {
 				},
 			],
 			["the draft only", async () => {}],
-			["a test run of the draft", async (user: TestUser, workflowId: string) => expect((await testRun(user, workflowId)).status).toBe(201)],
+			["a test run of the draft", async (user: TestUser, workflowId: string) => expect((await testRun(user, workflowId)).status).toBe(202)],
 		])("answers 204 when only %s refers to it", async (_what, arrange) => {
 			const credentialId = await credential(alice, "stripe_live");
 			const workflowId = await create(alice, stripeCall);

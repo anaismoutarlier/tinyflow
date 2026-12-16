@@ -38,6 +38,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('Database Schema', () => {
       'step_logs',
       'trigger_deliveries',
       'users',
+      'webhooks',
       'workflow_drafts',
       'workflow_versions',
       'workflows'

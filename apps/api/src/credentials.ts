@@ -152,7 +152,7 @@ export function createCredentialsRouter({ store, credentialsKey }: CredentialsRo
 			if (result.status === "in_use") {
 				const details: CredentialInUseDetail[] = result.workflows;
 				const names = result.workflows.map((workflow) => workflow.name).join(", ");
-				throw new ApiError(409, "CREDENTIAL_IN_USE", `The credential is named by the latest published version of ${names}. Publish a version without it, or archive the workflow, before deleting it`, details);
+				throw new ApiError(409, "CREDENTIAL_IN_USE", `credentials.${result.name} is named by the latest published version of ${names}. Publish a version without it, or archive the workflow, before deleting it`, details);
 			}
 
 			res.status(204).end();

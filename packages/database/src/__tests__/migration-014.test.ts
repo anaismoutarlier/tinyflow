@@ -143,12 +143,14 @@ describe.skipIf(!url)("migration 014: webhooks", () => {
 			expect(Object.fromEntries(sources.map((row) => [row.id, row.trigger_source]))).toEqual({ [runs.manual]: "manual", [runs.test]: "test", [runs.rerun]: "rerun" });
 		});
 
-		it("has to be stated by every new run, and is one of four values", async () => {
+		it("is manual for a run that states none, and is one of four values", async () => {
 			const versionId = (await t.pool.query<{ id: string }>("SELECT id FROM workflow_versions WHERE workflow_id = $1", [workflowOfAlice])).rows[0].id;
 			const insert = (source: string | null) =>
 				t.pool.query("INSERT INTO runs (workflow_id, owner_id, workflow_version_id, trigger_source, status) VALUES ($1, $2, $3, $4, 'queued') RETURNING id", [workflowOfAlice, alice, versionId, source]);
 
-			await expect(t.pool.query("INSERT INTO runs (workflow_id, owner_id, workflow_version_id, status) VALUES ($1, $2, $3, 'queued')", [workflowOfAlice, alice, versionId])).rejects.toMatchObject({ code: "23502", column: "trigger_source" });
+			const unstated = await t.pool.query("INSERT INTO runs (workflow_id, owner_id, workflow_version_id, status) VALUES ($1, $2, $3, 'queued') RETURNING id, trigger_source", [workflowOfAlice, alice, versionId]);
+			expect(unstated.rows[0].trigger_source).toBe("manual");
+			await t.pool.query("DELETE FROM runs WHERE id = $1", [unstated.rows[0].id]);
 			await expect(insert("schedule")).rejects.toMatchObject({ code: CHECK_VIOLATION, constraint: "runs_trigger_source_check" });
 			await expect(insert(null)).rejects.toMatchObject({ code: "23502" });
 			for (const source of ["manual", "test", "rerun", "webhook"]) {
@@ -265,7 +267,8 @@ describe.skipIf(!url)("migration 014: webhooks", () => {
 						const added = await client.query("INSERT INTO webhooks (workflow_id, owner_id, token_hash) VALUES ($1, $2, $3) RETURNING workflow_id, created_at", [workflow, alice, hashOf(7)]);
 						expect(added.rows[0].workflow_id).toBe(workflow);
 
-						const changed = await client.query("UPDATE webhooks SET token_hash = $2, rotated_at = NOW(), signing_secret = 'new', secret_set_at = NOW() WHERE workflow_id = $1 RETURNING rotated_at > created_at AS later", [workflow, hashOf(8)]);
+						// clock_timestamp(): NOW() is the time the transaction began, the same for the row that was added a moment ago.
+						const changed = await client.query("UPDATE webhooks SET token_hash = $2, rotated_at = clock_timestamp(), signing_secret = 'new', secret_set_at = NOW() WHERE workflow_id = $1 RETURNING rotated_at > created_at AS later", [workflow, hashOf(8)]);
 						expect(changed.rows).toEqual([{ later: true }]);
 
 						expect((await client.query("UPDATE webhooks SET rotated_at = NOW() WHERE workflow_id = $1", [workflowOfBob])).rowCount).toBe(0);

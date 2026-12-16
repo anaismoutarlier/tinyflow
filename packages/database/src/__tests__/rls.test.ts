@@ -214,10 +214,10 @@ describe.skipIf(!url)("row-level security", () => {
 					expect(await closedTo(t.api.pool)).toEqual(["users"]);
 				});
 
-				it("tells the worker's role of the six tables it may read and has no policy on", async () => {
+				it("tells the worker's role of the seven tables it may read and has no policy on", async () => {
 					const withoutPolicy = ["users", ...TABLES.filter((table) => table.worker.length === 0).map((table) => table.name)].sort();
 
-					expect(withoutPolicy).toHaveLength(6);
+					expect(withoutPolicy).toHaveLength(7);
 					expect(await closedTo(t.worker.pool)).toEqual(withoutPolicy);
 				});
 			}
@@ -420,7 +420,8 @@ describe.skipIf(!url)("row-level security", () => {
 			// Migration 013: the one way of the worker's role to a credential, whatever the policies say of the table.
 			it("takes the credential of the owner of a run through the function, with no user stated and with one, and reaches no row of the table", async () => {
 				const runs = (await t.pool.query<{ run_id: string; owner_id: string; name: string }>("SELECT r.id AS run_id, r.owner_id, c.name FROM runs r JOIN credentials c ON c.owner_id = r.owner_id ORDER BY r.owner_id")).rows;
-				expect(runs.map((row) => row.owner_id)).toEqual([alice, bob, bob].sort());
+				// Every run of a user with every credential of that user: one for Alice, two by two for Bob.
+				expect(runs.map((row) => row.owner_id)).toEqual([alice, bob, bob, bob, bob].sort());
 
 				for (const { run_id, owner_id, name } of runs) {
 					const found = (await t.worker.pool.query("SELECT owner_id, name FROM credential_for_run($1, $2)", [run_id, name])).rows;

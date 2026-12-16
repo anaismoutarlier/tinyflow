@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import type { Pool } from "pg";
 import { USER_ID_SETTING } from "../queries.js";
 import { API_ROLE, WORKER_ROLE } from "../roles.js";
-import { createTestDatabase, seedRun, seedUser, seedWorkflowVersion, type TestDatabase } from "../testing.js";
+import { createTestDatabase, seedRun, seedWorkflowVersion, type TestDatabase } from "../testing.js";
 
 // Integration test: needs a real PostgreSQL. Skipped unless TEST_DATABASE_URL
 // points at a disposable server (see testing.ts).
@@ -52,14 +52,12 @@ describe.skipIf(!url)("migration 013: credential_for_run", () => {
 		return result.rows[0].id;
 	};
 
-	/** A run of a published version whose owner is `ownerId`. */
-	const runOwnedBy = async (ownerId: string): Promise<string> => {
+	/** A run of a published version of a new workflow, with the user the seeding made for it. */
+	const seededRun = async (): Promise<{ runId: string; ownerId: string }> => {
 		const versionId = await seedWorkflowVersion(t.pool, { schemaVersion: 1, nodes: [], edges: [] });
-		await t.pool.query("UPDATE workflows SET owner_id = $2 WHERE id = (SELECT workflow_id FROM workflow_versions WHERE id = $1)", [versionId, ownerId]);
-		await t.pool.query("UPDATE workflow_drafts SET owner_id = $2 WHERE workflow_id = (SELECT workflow_id FROM workflow_versions WHERE id = $1)", [versionId, ownerId]);
-		await t.pool.query("UPDATE workflow_versions SET owner_id = $2 WHERE id = $1", [versionId, ownerId]);
+		const { owner_id: ownerId } = (await t.pool.query<{ owner_id: string }>("SELECT owner_id FROM workflow_versions WHERE id = $1", [versionId])).rows[0];
 		const { runId } = await seedRun(t.pool, { workflowVersionId: versionId, triggerNodeId: "trigger", triggerPayload: null });
-		return runId;
+		return { runId, ownerId };
 	};
 
 	const call = async (db: Pick<Pool, "query">, runId: string, name: string): Promise<Answer[]> => (await db.query<Answer>(CALL, [runId, name])).rows;
@@ -79,15 +77,12 @@ describe.skipIf(!url)("migration 013: credential_for_run", () => {
 
 	beforeAll(async () => {
 		t = await createTestDatabase(url as string);
-		alice = await seedUser(t.pool);
-		bob = await seedUser(t.pool);
+		({ runId: runOfAlice, ownerId: alice } = await seededRun());
+		({ runId: runOfBob, ownerId: bob } = await seededRun());
 
 		stripeOfAlice = await insert(alice, "stripe_live", "sealed for alice");
 		await insert(alice, "Stripe_Live", "sealed for alice, with capitals");
 		stripeOfBob = await insert(bob, "stripe_live", "sealed for bob");
-
-		runOfAlice = await runOwnedBy(alice);
-		runOfBob = await runOwnedBy(bob);
 
 		// A test run: the same workflow, a snapshot of its draft instead of a version.
 		const snapshot = await t.pool.query<{ id: string }>(
@@ -108,7 +103,7 @@ describe.skipIf(!url)("migration 013: credential_for_run", () => {
 	it("is applied, after 012", async () => {
 		const applied = await t.pool.query<{ filename: string }>("SELECT filename FROM schema_migrations WHERE filename >= '012' ORDER BY filename");
 
-		expect(applied.rows.map((row) => row.filename)).toEqual(["012_credentials.sql", "013_credential_for_run.sql"]);
+		expect(applied.rows.map((row) => row.filename).slice(0, 2)).toEqual(["012_credentials.sql", "013_credential_for_run.sql"]);
 	});
 
 	describe("as the worker's role", () => {

@@ -723,7 +723,7 @@ describe.skipIf(!url)("workflow routes", () => {
 
 			expect(page.nextCursor).toBeNull();
 			expect(page.workflows).toEqual([
-				{ id: newer.id, name: "newer", createdAt: newer.createdAt, archivedAt: null, latestVersion: null, draftUpdatedAt: saved.body.updatedAt, lastRun: null },
+				{ id: newer.id, name: "newer", createdAt: newer.createdAt, archivedAt: null, latestVersion: null, draftUpdatedAt: saved.body.updatedAt, active: true, lastRun: null },
 				{
 					id: older,
 					name: "older",
@@ -731,6 +731,7 @@ describe.skipIf(!url)("workflow routes", () => {
 					archivedAt: null,
 					latestVersion: 2,
 					draftUpdatedAt: "2026-01-01T10:00:00.000Z",
+					active: true,
 					lastRun: null,
 				},
 			]);
