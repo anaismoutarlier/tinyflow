@@ -1,12 +1,12 @@
 import { describe, it, expect } from "vitest";
 import { NodeRegistry, validateWorkflow } from "@tinyflow/engine";
 import type { WorkflowDefinition } from "@tinyflow/schemas";
-import { builtinNodes, delayNode, endNode, httpRequestNode, ifElseNode, logNode, manualTriggerNode, registerBuiltinNodes, setNode } from "../index.js";
+import { builtinNodes, delayNode, endNode, httpRequestNode, ifElseNode, logNode, manualTriggerNode, registerBuiltinNodes, setNode, webhookTriggerNode } from "../index.js";
 
 describe("built-in nodes", () => {
-	it("exports the five Phase 1 nodes, and the Delay and HTTP Request nodes of Phase 4", () => {
-		expect(builtinNodes).toEqual([manualTriggerNode, setNode, ifElseNode, delayNode, httpRequestNode, logNode, endNode]);
-		expect(builtinNodes.map((node) => node.kind)).toEqual(["manualTrigger", "set", "ifElse", "delay", "httpRequest", "log", "end"]);
+	it("exports the five Phase 1 nodes, and the Webhook Trigger, Delay, and HTTP Request nodes of Phase 4", () => {
+		expect(builtinNodes).toEqual([manualTriggerNode, webhookTriggerNode, setNode, ifElseNode, delayNode, httpRequestNode, logNode, endNode]);
+		expect(builtinNodes.map((node) => node.kind)).toEqual(["manualTrigger", "webhookTrigger", "set", "ifElse", "delay", "httpRequest", "log", "end"]);
 	});
 
 	it("registers all of them", () => {

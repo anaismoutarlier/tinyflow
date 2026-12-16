@@ -61,8 +61,9 @@ const status = (result: { status: string }): string => result.status;
 const resealed = () => ({ allowedHosts: ["api.example.com:8443"], keyId: "another key", encryptedSecret: Buffer.from("sealed again") });
 
 /**
- * The twenty-two methods that take a user. Section 1 of PHASE_3_PLAN.md counts eleven single statements and six transactions;
- * `listRunLogs` of Phase 4 is one more statement, and the four of credentials are three statements and one transaction.
+ * The twenty-six methods that take a user. Section 1 of PHASE_3_PLAN.md counts eleven single statements and six transactions;
+ * `listRunLogs` of Phase 4 is one more statement, the four of credentials are three statements and one transaction, and the
+ * four of webhooks are one statement and three transactions.
  */
 const METHODS: Method[] = [
 	{
@@ -193,6 +194,30 @@ const METHODS: Method[] = [
 		refused: (db, f) => db.updateCredential(f.owner, NOT_AN_ID, resealed),
 	},
 	{
+		name: "setWebhookToken",
+		call: async (db, f) => (await db.setWebhookToken(f.owner, f.workflowId, "b".repeat(64)))?.rotatedAt instanceof Date,
+		went: true,
+		refused: (db, f) => db.setWebhookToken(f.owner, NOT_AN_ID, "b".repeat(64)),
+	},
+	{
+		name: "setWebhookSecret",
+		call: async (db, f) => status(await db.setWebhookSecret(f.owner, f.workflowId, "a secret of sixteen")),
+		went: "set",
+		refused: (db, f) => db.setWebhookSecret(f.owner, NOT_AN_ID, "a secret of sixteen"),
+	},
+	{
+		name: "clearWebhookSecret",
+		call: async (db, f) => status(await db.clearWebhookSecret(f.owner, f.workflowId)),
+		went: "cleared",
+		refused: (db, f) => db.clearWebhookSecret(f.owner, NOT_AN_ID),
+	},
+	{
+		name: "startWebhookRun",
+		call: async (db, f) => status(await db.startWebhookRun(f.owner, f.workflowId, { limits: { runsPerMinute: 60, maxUnfinishedRuns: 100 }, prepare: () => ({ triggerNodeId: NODE.trigger, payload: { n: 2 } }) })),
+		went: "started",
+		refused: (db, f) => db.startWebhookRun(f.owner, NOT_AN_ID, { limits: { runsPerMinute: 60, maxUnfinishedRuns: 100 }, prepare: () => ({ triggerNodeId: NODE.trigger, payload: null }) }),
+	},
+	{
 		name: "deleteCredential",
 		call: async (db, f) => status(await db.deleteCredential(f.owner, f.credentialId, { credentialNamesIn: () => [] })),
 		went: "deleted",
@@ -254,6 +279,8 @@ describe.skipIf(!url)("DatabaseClient stating its user", () => {
 
 		const credentialId = randomUUID();
 		await t.api.db.createCredential(owner, { id: credentialId, name: "stripe_live", kind: "apiKey", allowedHosts: ["api.example.com"], keyId: "a key", encryptedSecret: Buffer.from("sealed") });
+		// A webhook, so that a secret can be set on it; its hash is the user's id written out, which nobody else has.
+		await t.api.db.setWebhookToken(owner, workflowId, owner.replace(/-/g, "").padEnd(64, "0"));
 
 		api.clear();
 		worker.clear();
@@ -300,13 +327,13 @@ describe.skipIf(!url)("DatabaseClient stating its user", () => {
 	});
 
 	describe("the methods that take a user", () => {
-		it("are the twenty-two of the table above, and the two private ones they go through", () => {
+		it("are the twenty-six of the table above, and the two private ones they go through", () => {
 			// A method that takes a user has `ownerId` as its first parameter. One that
 			// is added and not listed here is not tested below.
 			const prototype = DatabaseClient.prototype as unknown as Record<string, unknown>;
 			const takeUser = Object.getOwnPropertyNames(prototype).filter((name) => /^(async\s+)?\w+\(\s*ownerId\b/.test(String(prototype[name])));
 
-			expect(METHODS).toHaveLength(22);
+			expect(METHODS).toHaveLength(26);
 			expect(takeUser.sort()).toEqual([...METHODS.map((method) => method.name), "asUser", "readSteps"].sort());
 		});
 

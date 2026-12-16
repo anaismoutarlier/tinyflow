@@ -34,11 +34,12 @@ const TABLES: { name: string; chain: boolean; api: Command[]; worker: Command[] 
 	{ name: "step_attempts", chain: true, api: ["SELECT", "UPDATE"], worker: ["SELECT", "INSERT", "UPDATE"] },
 	{ name: "step_logs", chain: true, api: ["SELECT"], worker: ["INSERT"] },
 	{ name: "jobs", chain: true, api: ["SELECT", "INSERT", "DELETE"], worker: ["SELECT", "INSERT", "UPDATE", "DELETE"] },
+	{ name: "webhooks", chain: true, api: ["INSERT", "UPDATE", "DELETE"], worker: [] },
 	{ name: "sessions", chain: false, api: [], worker: [] },
 	{ name: "credentials", chain: false, api: ["INSERT", "DELETE"], worker: [] },
 ];
 
-/** The thirteen tables with row-level security: the twelve, and `users`, which has no policy. */
+/** The fourteen tables with row-level security: the thirteen, and `users`, which has no policy. */
 const THIRTEEN = [...TABLES.map((table) => table.name), "users"];
 
 /**
@@ -91,6 +92,8 @@ async function seedChain(db: Queryable, ownerId: string): Promise<void> {
 		step,
 	]);
 	await db.query("INSERT INTO jobs (step_execution_id, owner_id) VALUES ($1, $2)", [step, ownerId]);
+	// One webhook per workflow, and the hash of a token is unique.
+	await db.query("INSERT INTO webhooks (workflow_id, owner_id, token_hash) VALUES ($1, $2, encode(sha256(gen_random_uuid()::text::bytea), 'hex'))", [workflow, ownerId]);
 	await db.query(
 		"INSERT INTO sessions (owner_id, user_id, token_hash, expires_at) VALUES ($1, $1, encode(sha256(gen_random_uuid()::text::bytea), 'hex'), now() + interval '1 hour')",
 		[ownerId],

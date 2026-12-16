@@ -22,6 +22,12 @@ import {
 	StepResponseSchema,
 	StepSummarySchema,
 	UpdateWorkflowRequestSchema,
+	SetWebhookSecretRequestSchema,
+	TriggerSourceSchema,
+	WEBHOOK_SECRET_MAX_LENGTH,
+	WEBHOOK_SECRET_MIN_LENGTH,
+	WebhookSecretResponseSchema,
+	WebhookTokenResponseSchema,
 	VersionListResponseSchema,
 	VersionNumberSchema,
 	VersionResponseSchema,
@@ -96,6 +102,8 @@ describe("UpdateWorkflowRequestSchema", () => {
 		["a name", { name: " Renamed " }, { name: "Renamed" }],
 		["archived", { archived: true }, { archived: true }],
 		["both", { name: "Renamed", archived: false }, { name: "Renamed", archived: false }],
+		["active (decision F33)", { active: false }, { active: false }],
+		["all three", { name: "Renamed", archived: false, active: true }, { name: "Renamed", archived: false, active: true }],
 	])("accepts %s", (_label, body, parsed) => {
 		expect(UpdateWorkflowRequestSchema.parse(body)).toEqual(parsed);
 	});
@@ -105,9 +113,49 @@ describe("UpdateWorkflowRequestSchema", () => {
 		["an empty name", { name: " " }, ["name"]],
 		["archived that is not a boolean", { archived: "true" }, ["archived"]],
 		["archived that is null", { archived: null }, ["archived"]],
+		["active that is not a boolean", { active: "false" }, ["active"]],
 		["an unknown key", { name: "Renamed", ownerId: WORKFLOW_ID }, [""]],
 	])("refuses %s", (_label, body, paths) => {
 		expect(issuePaths(UpdateWorkflowRequestSchema, body)).toEqual(paths);
+	});
+});
+
+// Decisions F31 and F32: the token is shown once; the secret is the user's or a generated one, shown once.
+describe("the webhook schemas", () => {
+	const at = "2026-12-02T10:00:00.000Z";
+
+	it("WebhookTokenResponseSchema is the token with the times of the webhook", () => {
+		expect(WebhookTokenResponseSchema.strict().safeParse({ token: "a".repeat(43), createdAt: at, rotatedAt: at }).success).toBe(true);
+		expect(issuePaths(WebhookTokenResponseSchema, { createdAt: at, rotatedAt: at })).toEqual(["token"]);
+	});
+
+	it("SetWebhookSecretRequestSchema takes a secret of 16 to 256 printable characters, or nothing", () => {
+		expect(SetWebhookSecretRequestSchema.parse({})).toEqual({});
+		expect(SetWebhookSecretRequestSchema.parse({ secret: "s".repeat(16) })).toEqual({ secret: "s".repeat(16) });
+		expect(SetWebhookSecretRequestSchema.parse({ secret: "s".repeat(256) })).toEqual({ secret: "s".repeat(256) });
+		expect(issuePaths(SetWebhookSecretRequestSchema, { secret: "s".repeat(15) })).toEqual(["secret"]);
+		expect(issuePaths(SetWebhookSecretRequestSchema, { secret: "s".repeat(257) })).toEqual(["secret"]);
+		expect(issuePaths(SetWebhookSecretRequestSchema, { secret: `${"s".repeat(16)}
+` })).toEqual(["secret"]);
+		expect(issuePaths(SetWebhookSecretRequestSchema, { secret: ` ${"s".repeat(16)}` })).toEqual(["secret"]);
+		expect(issuePaths(SetWebhookSecretRequestSchema, { secret: null })).toEqual(["secret"]);
+		expect(issuePaths(SetWebhookSecretRequestSchema, { generate: true })).toEqual([""]);
+		expect(WEBHOOK_SECRET_MIN_LENGTH).toBe(16);
+		expect(WEBHOOK_SECRET_MAX_LENGTH).toBe(256);
+	});
+
+	it("WebhookSecretResponseSchema says when the secret was set, and carries the secret only when it was generated", () => {
+		expect(WebhookSecretResponseSchema.strict().safeParse({ secretSetAt: at }).success).toBe(true);
+		expect(WebhookSecretResponseSchema.strict().safeParse({ secret: "g".repeat(32), secretSetAt: at }).success).toBe(true);
+		expect(issuePaths(WebhookSecretResponseSchema, {})).toEqual(["secretSetAt"]);
+	});
+
+	it("TriggerSourceSchema knows how a run began (decision F33)", () => {
+		expect(TriggerSourceSchema.options).toEqual(["manual", "test", "rerun", "webhook"]);
+	});
+
+	it.each(["INVALID_SIGNATURE", "WORKFLOW_INACTIVE", "TRIGGER_NOT_WEBHOOK", "WEBHOOK_NOT_CREATED", "RATE_LIMITED"])("ApiErrorCodeSchema knows %s", (code) => {
+		expect(ApiErrorCodeSchema.safeParse(code).success).toBe(true);
 	});
 });
 
@@ -316,14 +364,26 @@ describe("response schemas", () => {
 	const at = "2026-12-02T10:00:00.000Z";
 
 	it("WorkflowMetadataSchema describes a workflow that was never published", () => {
-		const workflow = { id: WORKFLOW_ID, name: "Invoices", createdAt: at, updatedAt: at, archivedAt: null, latestVersion: null, draftRevision: 1 };
+		const workflow = { id: WORKFLOW_ID, name: "Invoices", createdAt: at, updatedAt: at, archivedAt: null, latestVersion: null, draftRevision: 1, active: true, webhook: null };
 
 		expect(WorkflowMetadataSchema.strict().safeParse(workflow).success).toBe(true);
 		expect(WorkflowMetadataSchema.safeParse({ ...workflow, createdAt: "yesterday" }).success).toBe(false);
 	});
 
+	// Decisions F31, F33: whether a webhook token and a signing secret exist, never their values.
+	it("WorkflowMetadataSchema says whether the workflow is active and what its webhook has", () => {
+		const workflow = { id: WORKFLOW_ID, name: "Invoices", createdAt: at, updatedAt: at, archivedAt: null, latestVersion: null, draftRevision: 1, active: false, webhook: { createdAt: at, rotatedAt: at, hasSecret: true } };
+		const { active: _active, ...withoutActive } = workflow;
+		const { webhook: _webhook, ...withoutWebhook } = workflow;
+
+		expect(WorkflowMetadataSchema.strict().safeParse(workflow).success).toBe(true);
+		expect(issuePaths(WorkflowMetadataSchema, withoutActive)).toEqual(["active"]);
+		expect(issuePaths(WorkflowMetadataSchema, withoutWebhook)).toEqual(["webhook"]);
+		expect(issuePaths(WorkflowMetadataSchema, { ...workflow, webhook: { createdAt: at, rotatedAt: at } })).toEqual(["webhook.hasSecret"]);
+	});
+
 	it("WorkflowListResponseSchema describes a page", () => {
-		const summary = { id: WORKFLOW_ID, name: "Invoices", createdAt: at, archivedAt: null, latestVersion: 3, draftUpdatedAt: at, lastRun: null };
+		const summary = { id: WORKFLOW_ID, name: "Invoices", createdAt: at, archivedAt: null, latestVersion: 3, draftUpdatedAt: at, lastRun: null, active: true };
 		const lastRun = { id: NODE_ID, status: "succeeded", mode: "test", createdAt: at };
 
 		expect(WorkflowListResponseSchema.strict().safeParse({ workflows: [summary, { ...summary, lastRun }], nextCursor: null }).success).toBe(true);

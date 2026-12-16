@@ -66,6 +66,9 @@ services:
       # Passed through as they are. Not set means: Secure cookies, no trusted proxy.
       COOKIE_SECURE: ${COOKIE_SECURE:-}
       TRUST_PROXY: ${TRUST_PROXY:-}
+      # Not set means the defaults: 60 webhook starts a minute and 100 unfinished runs per workflow.
+      WEBHOOK_RUNS_PER_MINUTE: ${WEBHOOK_RUNS_PER_MINUTE:-}
+      WEBHOOK_MAX_UNFINISHED_RUNS: ${WEBHOOK_MAX_UNFINISHED_RUNS:-}
       # The same list as the worker's. The API sends no request: it lets a workflow that calls one of these be published.
       HTTP_ALLOWED_PRIVATE_HOSTS: ${HTTP_ALLOWED_PRIVATE_HOSTS:-}
       # The public key of the pair: the API seals the secret of a credential with it and cannot open one.

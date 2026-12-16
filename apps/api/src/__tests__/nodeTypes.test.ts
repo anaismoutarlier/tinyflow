@@ -45,7 +45,7 @@ describe("GET /api/node-types", () => {
 		const offered = new Set((await catalog()).map((type) => type.kind));
 		const unimplemented = NodeKindSchema.options.filter((kind) => !builtinNodes.some((node) => node.kind === kind));
 
-		expect(unimplemented).toEqual(["webhookTrigger", "scheduleTrigger", "filter"]);
+		expect(unimplemented).toEqual(["scheduleTrigger", "filter"]);
 		for (const kind of unimplemented) {
 			expect(offered.has(kind)).toBe(false);
 		}
@@ -67,6 +67,7 @@ describe("GET /api/node-types", () => {
 
 		expect(summary).toEqual([
 			{ kind: "manualTrigger", category: "trigger", ports: { inputs: [], outputs: ["default"] } },
+			{ kind: "webhookTrigger", category: "trigger", ports: { inputs: [], outputs: ["default"] } },
 			{ kind: "set", category: "transform", ports: { inputs: ["default"], outputs: ["default"] } },
 			{ kind: "ifElse", category: "control", ports: { inputs: ["default"], outputs: ["true", "false"] } },
 			{ kind: "delay", category: "control", ports: { inputs: ["default"], outputs: ["default"] } },
@@ -208,6 +209,21 @@ describe("GET /api/node-types", () => {
 					additionalProperties: false,
 					default: {},
 				},
+			});
+		});
+
+		it("describes the signature and the delivery ID of a webhook, and marks nothing required (decisions F32, F33)", async () => {
+			const { configSchema } = await entry("webhookTrigger");
+
+			expect(configSchema).not.toHaveProperty("required");
+			expect(configSchema.properties).toMatchObject({
+				signature: {
+					type: "object",
+					properties: { header: { type: "string" }, prefix: { type: "string", maxLength: 32 }, encoding: { type: "string", enum: ["hex", "base64"], default: "hex" } },
+					required: ["header"],
+					additionalProperties: false,
+				},
+				deliveryIdHeader: { type: "string" },
 			});
 		});
 

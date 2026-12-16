@@ -4,6 +4,7 @@
  * that cannot be read is an error at startup, never a silent default.
  */
 import { CredentialKeyError, readSealingKey, type SealingKey } from "@tinyflow/credentials";
+import type { WebhookLimits } from "@tinyflow/database";
 import { parseAllowedPrivateHosts } from "@tinyflow/nodes";
 
 type Env = Record<string, string | undefined>;
@@ -16,6 +17,26 @@ type Env = Record<string, string | undefined>;
  */
 export function allowedPrivateHostsFrom(env: Env): string[] {
 	return parseAllowedPrivateHosts(env.HTTP_ALLOWED_PRIVATE_HOSTS);
+}
+
+/**
+ * The limits on runs a webhook starts, per workflow (decisions F10, F33):
+ * WEBHOOK_RUNS_PER_MINUTE (60) and WEBHOOK_MAX_UNFINISHED_RUNS (100). Each a
+ * whole number, 1 or more; the default when not set.
+ */
+export function webhookLimitsFrom(env: Env): WebhookLimits {
+	return { runsPerMinute: wholeNumberFrom(env, "WEBHOOK_RUNS_PER_MINUTE", 60), maxUnfinishedRuns: wholeNumberFrom(env, "WEBHOOK_MAX_UNFINISHED_RUNS", 100) };
+}
+
+/** A whole number, 1 or more, written in digits; the default when the variable is not set or empty. */
+function wholeNumberFrom(env: Env, variable: string, fallback: number): number {
+	const value = (env[variable] ?? "").trim();
+	if (value === "") return fallback;
+	const number = /^\d+$/.test(value) ? Number(value) : NaN;
+	if (!Number.isSafeInteger(number) || number < 1) {
+		throw new Error(`${variable} must be a whole number, 1 or more, got ${JSON.stringify(env[variable])}`);
+	}
+	return number;
 }
 
 /**

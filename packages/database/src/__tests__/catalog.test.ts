@@ -44,6 +44,7 @@ const TABLES: Record<string, typeof NO_USER_DATA | { api: Policy | null; worker:
 	step_logs: { api: OWN_ROWS, worker: ALL_ROWS },
 	trigger_deliveries: { api: OWN_ROWS, worker: NONE },
 	users: { api: NONE, worker: NONE },
+	webhooks: { api: OWN_ROWS, worker: NONE },
 	workflow_drafts: { api: OWN_ROWS, worker: NONE },
 	workflow_versions: { api: OWN_ROWS, worker: ALL_ROWS },
 	workflows: { api: OWN_ROWS, worker: NONE },
@@ -91,6 +92,7 @@ const FUNCTIONS: Record<string, FunctionLine> = {
 	"session_destroy(text)": FOR_THE_API,
 	"session_validate(text)": FOR_THE_API,
 	"sessions_delete_expired()": FOR_THE_API,
+	"webhook_lookup(text)": FOR_THE_API,
 };
 
 interface TableState {

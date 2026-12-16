@@ -1,5 +1,5 @@
 import type { Pool, PoolClient, QueryResult, QueryResultRow } from "pg";
-import type { CredentialKind, ErrorCategory, LogLevel } from "@tinyflow/schemas";
+import type { CredentialKind, ErrorCategory, LogLevel, TriggerSource } from "@tinyflow/schemas";
 import type { Job, Run, StepAttempt, StepExecution, StepLog } from "./schema.js";
 
 export type { Job, Run, StepExecution, WorkflowVersion } from "./schema.js";
@@ -133,6 +133,18 @@ export interface WorkflowRecord {
 	/** Number of the latest published version; null for a workflow that was never published. */
 	latestVersion: number | null;
 	draftRevision: number;
+	/** False switches the workflow's webhook off and nothing else (decision F33). */
+	active: boolean;
+	/** The webhook of the workflow, without its token and its secret; null until a token was made. */
+	webhook: WebhookState | null;
+}
+
+/** What a workflow's record says of its webhook (decisions F31, F32): that it has a token, and whether it has a secret. */
+export interface WebhookState {
+	createdAt: Date;
+	/** The last time the token was made anew; the time it was made for one that never was. */
+	rotatedAt: Date;
+	hasSecret: boolean;
 }
 
 export interface CreateWorkflowParams {
@@ -145,6 +157,8 @@ export interface UpdateWorkflowParams {
 	name?: string;
 	/** true archives the workflow, false restores it. */
 	archived?: boolean;
+	/** false switches the workflow's webhook off, true on (decision F33). */
+	active?: boolean;
 }
 
 /**
@@ -172,6 +186,7 @@ export interface WorkflowListEntry {
 	archivedAt: Date | null;
 	latestVersion: number | null;
 	draftUpdatedAt: Date;
+	active: boolean;
 	/** The run created last, test runs included. */
 	lastRun: { id: string; status: Run["status"]; mode: "published" | "test"; createdAt: Date } | null;
 }
@@ -323,6 +338,54 @@ export type CreateTestRunResult<TProblem> =
 	| { status: "conflict"; currentRevision: number }
 	/** What the validator found. */
 	| { status: "invalid"; errors: TProblem[] };
+
+// --- Webhooks (decisions F31 to F33) ---
+
+export type SetWebhookSecretResult =
+	| { status: "set"; secretSetAt: Date }
+	/** No such workflow, or it belongs to someone else. */
+	| { status: "not_found" }
+	/** The workflow has no webhook yet: a secret goes with a token. */
+	| { status: "no_webhook" };
+
+export type ClearWebhookSecretResult = { status: "cleared" } | { status: "not_found" };
+
+/** What the function of migration 014 answers for the hash of a token. */
+export interface WebhookLookup {
+	workflowId: string;
+	ownerId: string;
+	signingSecret: string | null;
+}
+
+/** The limits on runs a webhook starts, per workflow (decision F10). */
+export interface WebhookLimits {
+	runsPerMinute: number;
+	maxUnfinishedRuns: number;
+}
+
+/**
+ * What the receiver decides from the stored definition of the version: the
+ * node the run starts at, its payload, and the ID of the delivery when the
+ * request carries one; or a refusal, when the trigger is no webhook or the
+ * signature is missing or wrong.
+ */
+export type WebhookStartPlan = { refused: "trigger_not_webhook" | "invalid_signature" } | { triggerNodeId: string; payload: unknown; deliveryId?: string };
+
+export interface StartWebhookRunParams {
+	limits: WebhookLimits;
+	/** Called inside the transaction, with the workflow locked, once: it must not wait for anything. A throw starts nothing and is passed on. */
+	prepare: (definition: unknown) => WebhookStartPlan;
+}
+
+export type StartWebhookRunResult =
+	| StartOutcome
+	/** The workflow is switched off (decision F33). */
+	| { status: "inactive" }
+	| { status: "not_published" }
+	| { status: "trigger_not_webhook" }
+	| { status: "invalid_signature" }
+	/** One of the limits is reached; the number of seconds to wait before the next request. */
+	| { status: "rate_limited"; retryAfterSeconds: number };
 
 export interface RerunRunParams {
 	/** `same`: what the run executed, its version or its draft snapshot. `latest`: the latest published version. */
@@ -599,11 +662,23 @@ export const USER_ID_SETTING = "tinyflow.user_id";
 /** The `source` of the rows in trigger_deliveries that hold the idempotency keys of the API's starts. */
 const API_DELIVERY_SOURCE = "api";
 
+/** The `source` of the rows in trigger_deliveries that hold the delivery IDs of webhook requests (decision F33). */
+const WEBHOOK_DELIVERY_SOURCE = "webhook";
+
+/** The statuses of a run that is not over. */
+const UNFINISHED_RUN_STATUSES = ["queued", "running", "waiting"];
+
+/** How long a limit on webhook starts asks to wait when the time cannot be computed: the cap on unfinished runs. */
+const UNFINISHED_RETRY_AFTER_SECONDS = 60;
+
 /** The columns of a WorkflowRecord, for a query that has the workflow as `w` and its draft as `d`. */
 const WORKFLOW_RECORD_COLUMNS = `
-	w.id, w.name, w.created_at, COALESCE(w.updated_at, w.created_at) AS updated_at, w.archived_at,
+	w.id, w.name, w.created_at, COALESCE(w.updated_at, w.created_at) AS updated_at, w.archived_at, w.active,
 	d.revision AS draft_revision,
-	(SELECT MAX(v.version) FROM workflow_versions v WHERE v.workflow_id = w.id) AS latest_version
+	(SELECT MAX(v.version) FROM workflow_versions v WHERE v.workflow_id = w.id) AS latest_version,
+	(SELECT h.created_at FROM webhooks h WHERE h.workflow_id = w.id) AS webhook_created_at,
+	(SELECT h.rotated_at FROM webhooks h WHERE h.workflow_id = w.id) AS webhook_rotated_at,
+	(SELECT h.secret_set_at IS NOT NULL FROM webhooks h WHERE h.workflow_id = w.id) AS webhook_has_secret
 `;
 
 interface WorkflowRecordRow {
@@ -612,8 +687,12 @@ interface WorkflowRecordRow {
 	created_at: Date;
 	updated_at: Date;
 	archived_at: Date | null;
+	active: boolean;
 	draft_revision: number;
 	latest_version: number | null;
+	webhook_created_at: Date | null;
+	webhook_rotated_at: Date | null;
+	webhook_has_secret: boolean | null;
 }
 
 /** The columns of a RunRecord, for a query that has the run as `r`, its workflow as `w`, and its version, if it has one, as `v`. */
@@ -1358,6 +1437,7 @@ export class DatabaseClient {
 				created_at: Date;
 				cursor_created_at: string;
 				archived_at: Date | null;
+				active: boolean;
 				latest_version: number | null;
 				draft_updated_at: Date;
 				last_run_id: string | null;
@@ -1366,14 +1446,14 @@ export class DatabaseClient {
 				last_run_created_at: Date;
 			}>(
 				`
-				SELECT w.id, w.name, w.created_at, w.archived_at,
+				SELECT w.id, w.name, w.created_at, w.archived_at, w.active,
 					to_char(w.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_created_at,
 					(SELECT MAX(v.version) FROM workflow_versions v WHERE v.workflow_id = w.id) AS latest_version,
 					COALESCE(d.updated_at, w.created_at) AS draft_updated_at,
 					r.id AS last_run_id, r.status AS last_run_status, r.created_at AS last_run_created_at,
 					r.draft_snapshot_id IS NOT NULL AS last_run_is_test
 				FROM (
-					SELECT id, name, created_at, archived_at
+					SELECT id, name, created_at, archived_at, active
 					FROM workflows
 					WHERE owner_id = $1 AND (archived_at IS NOT NULL) = $2 ${afterCursor}
 					ORDER BY created_at DESC, id DESC
@@ -1404,6 +1484,7 @@ export class DatabaseClient {
 				archivedAt: row.archived_at,
 				latestVersion: row.latest_version,
 				draftUpdatedAt: row.draft_updated_at,
+				active: row.active,
 				lastRun:
 					row.last_run_id === null
 						? null
@@ -1430,9 +1511,10 @@ export class DatabaseClient {
 	}
 
 	/**
-	 * Renames a workflow, archives it, or restores it. What is not given stays
-	 * as it is. Archiving a workflow that is archived keeps the time it was
-	 * first archived. Returns null if the user has no such workflow.
+	 * Renames a workflow, archives it or restores it, switches its webhook off
+	 * or on. What is not given stays as it is. Archiving a workflow that is
+	 * archived keeps the time it was first archived. Returns null if the user
+	 * has no such workflow.
 	 */
 	async updateWorkflow(ownerId: string, workflowId: string, params: UpdateWorkflowParams): Promise<WorkflowRecord | null> {
 		const result = await this.asUser(ownerId, (client) =>
@@ -1445,6 +1527,7 @@ export class DatabaseClient {
 							WHEN $4::boolean IS NULL THEN archived_at
 							WHEN $4::boolean THEN COALESCE(archived_at, NOW())
 						END,
+						active = COALESCE($5::boolean, active),
 						updated_at = NOW()
 					WHERE id = $2 AND owner_id = $1
 					RETURNING *
@@ -1453,7 +1536,7 @@ export class DatabaseClient {
 				FROM w
 				JOIN workflow_drafts d ON d.workflow_id = w.id
 				`,
-				[ownerId, workflowId, params.name ?? null, params.archived ?? null],
+				[ownerId, workflowId, params.name ?? null, params.archived ?? null, params.active ?? null],
 			),
 		);
 
@@ -1679,7 +1762,7 @@ export class DatabaseClient {
 			]);
 			if (workflow.rows.length === 0) return { status: "not_found" };
 
-			const repeated = await this.findRunOfKey(client, workflowId, params.idempotencyKey);
+			const repeated = await this.findRunOfKey(client, workflowId, API_DELIVERY_SOURCE, params.idempotencyKey);
 			if (repeated) return { status: "repeated", run: repeated };
 
 			if (workflow.rows[0].archived_at !== null) return { status: "archived" };
@@ -1703,7 +1786,7 @@ export class DatabaseClient {
 			const triggerNodeId = params.findTrigger(version.rows[0].definition_json);
 			if (triggerNodeId === null) return { status: "trigger_refused" };
 
-			const key = await this.claimKey(client, ownerId, workflowId, params.idempotencyKey);
+			const key = await this.claimKey(client, ownerId, workflowId, API_DELIVERY_SOURCE, params.idempotencyKey);
 			if ("taken" in key) return { status: "repeated", run: key.taken };
 
 			const { runId } = await this.insertRun(client, {
@@ -1711,6 +1794,7 @@ export class DatabaseClient {
 				workflowId,
 				workflowVersionId: version.rows[0].id,
 				triggerNodeId,
+				triggerSource: "manual",
 				payload: params.payload,
 				deliveryId: key.deliveryId,
 			});
@@ -1736,7 +1820,7 @@ export class DatabaseClient {
 			]);
 			if (workflow.rows.length === 0) return { status: "not_found" };
 
-			const repeated = await this.findRunOfKey(client, workflowId, params.idempotencyKey);
+			const repeated = await this.findRunOfKey(client, workflowId, API_DELIVERY_SOURCE, params.idempotencyKey);
 			if (repeated) return { status: "repeated", run: repeated };
 
 			if (workflow.rows[0].archived_at !== null) return { status: "archived" };
@@ -1757,7 +1841,7 @@ export class DatabaseClient {
 			if (errors.length > 0) return { status: "invalid", errors };
 			const triggerNodeId = params.findTrigger(definition);
 
-			const key = await this.claimKey(client, ownerId, workflowId, params.idempotencyKey);
+			const key = await this.claimKey(client, ownerId, workflowId, API_DELIVERY_SOURCE, params.idempotencyKey);
 			if ("taken" in key) return { status: "repeated", run: key.taken };
 
 			// Copied in SQL, so the snapshot is the draft exactly as it is stored.
@@ -1771,6 +1855,7 @@ export class DatabaseClient {
 				workflowId,
 				draftSnapshotId: snapshot.rows[0].id,
 				triggerNodeId,
+				triggerSource: "test",
 				payload: params.payload,
 				deliveryId: key.deliveryId,
 			});
@@ -1797,7 +1882,7 @@ export class DatabaseClient {
 			if (workflow.rows.length === 0) return { status: "not_found" };
 			const workflowId = workflow.rows[0].id;
 
-			const repeated = await this.findRunOfKey(client, workflowId, params.idempotencyKey);
+			const repeated = await this.findRunOfKey(client, workflowId, API_DELIVERY_SOURCE, params.idempotencyKey);
 			if (repeated) return { status: "repeated", run: repeated };
 
 			if (workflow.rows[0].archived_at !== null) return { status: "archived" };
@@ -1837,10 +1922,10 @@ export class DatabaseClient {
 
 			const triggerNodeId = params.findTrigger(definition);
 
-			const key = await this.claimKey(client, ownerId, workflowId, params.idempotencyKey);
+			const key = await this.claimKey(client, ownerId, workflowId, API_DELIVERY_SOURCE, params.idempotencyKey);
 			if ("taken" in key) return { status: "repeated", run: key.taken };
 
-			const created = await this.insertRun(client, { ownerId, workflowId, ...source, rerunOfRunId: runId, triggerNodeId, deliveryId: key.deliveryId });
+			const created = await this.insertRun(client, { ownerId, workflowId, ...source, rerunOfRunId: runId, triggerNodeId, triggerSource: "rerun", deliveryId: key.deliveryId });
 			return { status: "started", run: { id: created.runId, status: "queued", mode: "draftSnapshotId" in source ? "test" : "published" } };
 		});
 	}
@@ -2153,6 +2238,135 @@ export class DatabaseClient {
 	// A credential belongs to one user, as a workflow does: every method takes
 	// that user's id first, and another user's credential does not exist.
 	//
+	// --- Webhooks (decisions F31 to F33) ---
+
+	/**
+	 * Makes the webhook of a workflow, or makes its token anew: the hash of
+	 * the token is stored, never the token. A webhook that exists keeps its
+	 * secret and the time it was made. Returns null if the user has no such
+	 * workflow.
+	 *
+	 * The workflow's row is locked first, so that two calls at the same moment
+	 * make one webhook: the second finds the first one's row and replaces its token.
+	 */
+	async setWebhookToken(ownerId: string, workflowId: string, tokenHash: string): Promise<{ createdAt: Date; rotatedAt: Date } | null> {
+		return this.asUser(ownerId, async (client) => {
+			const workflow = await client.query("SELECT 1 FROM workflows WHERE id = $2 AND owner_id = $1 FOR NO KEY UPDATE", [ownerId, workflowId]);
+			if (workflow.rows.length === 0) return null;
+
+			const rotated = await client.query<{ created_at: Date; rotated_at: Date }>(
+				"UPDATE webhooks SET token_hash = $3, rotated_at = NOW() WHERE workflow_id = $2 AND owner_id = $1 RETURNING created_at, rotated_at",
+				[ownerId, workflowId, tokenHash],
+			);
+			const row =
+				rotated.rows[0] ??
+				(await client.query<{ created_at: Date; rotated_at: Date }>("INSERT INTO webhooks (workflow_id, owner_id, token_hash) VALUES ($2, $1, $3) RETURNING created_at, rotated_at", [ownerId, workflowId, tokenHash])).rows[0];
+			return { createdAt: row.created_at, rotatedAt: row.rotated_at };
+		});
+	}
+
+	/** Stores the signing secret of a workflow's webhook, with the time (decision F32). A webhook has to exist: a secret goes with a token. */
+	async setWebhookSecret(ownerId: string, workflowId: string, secret: string): Promise<SetWebhookSecretResult> {
+		return this.asUser(ownerId, async (client) => {
+			const set = await client.query<{ secret_set_at: Date }>(
+				"UPDATE webhooks SET signing_secret = $3, secret_set_at = NOW() WHERE workflow_id = $2 AND owner_id = $1 RETURNING secret_set_at",
+				[ownerId, workflowId, secret],
+			);
+			if (set.rows[0]) return { status: "set", secretSetAt: set.rows[0].secret_set_at };
+
+			const workflow = await client.query("SELECT 1 FROM workflows WHERE id = $2 AND owner_id = $1", [ownerId, workflowId]);
+			return { status: workflow.rows.length === 0 ? "not_found" : "no_webhook" };
+		});
+	}
+
+	/** Removes the signing secret of a workflow's webhook. Nothing to remove is no error; a workflow the user does not have is. */
+	async clearWebhookSecret(ownerId: string, workflowId: string): Promise<ClearWebhookSecretResult> {
+		return this.asUser(ownerId, async (client) => {
+			const workflow = await client.query("SELECT 1 FROM workflows WHERE id = $2 AND owner_id = $1", [ownerId, workflowId]);
+			if (workflow.rows.length === 0) return { status: "not_found" };
+
+			await client.query("UPDATE webhooks SET signing_secret = NULL, secret_set_at = NULL WHERE workflow_id = $2 AND owner_id = $1", [ownerId, workflowId]);
+			return { status: "cleared" };
+		});
+	}
+
+	/**
+	 * The workflow of a webhook token, its owner, and its signing secret, or
+	 * null for a hash nobody has (decision F31). For the receiver, which has no
+	 * user yet: the function of migration 014 answers one row, as
+	 * `login_lookup` does for a login, and no user is stated.
+	 */
+	async lookupWebhook(tokenHash: string): Promise<WebhookLookup | null> {
+		const result = await this.pool.query<{ workflow_id: string; owner_id: string; signing_secret: string | null }>("SELECT workflow_id, owner_id, signing_secret FROM webhook_lookup($1)", [tokenHash]);
+
+		const row = result.rows[0];
+		return row ? { workflowId: row.workflow_id, ownerId: row.owner_id, signingSecret: row.signing_secret } : null;
+	}
+
+	/**
+	 * Starts a run from a webhook request (decision F33): of the latest
+	 * published version, as the owner of the workflow, marked as started by a
+	 * webhook. Checks, in order: the workflow is the owner's and has a version;
+	 * what the receiver decides from that version (the trigger is a webhook,
+	 * the signature holds); a delivery that was handled before, which gets its
+	 * run whatever the state of the workflow is now; the workflow is not
+	 * archived and not switched off; the limits of F10.
+	 *
+	 * The limits are counted in this transaction, under a shared lock on the
+	 * workflow: starts at the same moment count each other's run only once it
+	 * is committed, so they can pass a limit by a few.
+	 */
+	async startWebhookRun(ownerId: string, workflowId: string, params: StartWebhookRunParams): Promise<StartWebhookRunResult> {
+		return this.asUser(ownerId, async (client) => {
+			const workflow = await client.query<{ archived_at: Date | null; active: boolean }>("SELECT archived_at, active FROM workflows WHERE id = $2 AND owner_id = $1 FOR SHARE", [
+				ownerId,
+				workflowId,
+			]);
+			if (workflow.rows.length === 0) return { status: "not_found" };
+
+			const version = await client.query<{ id: string; definition_json: unknown }>("SELECT id, definition_json FROM workflow_versions WHERE workflow_id = $1 ORDER BY version DESC LIMIT 1", [workflowId]);
+			if (version.rows.length === 0) return { status: "not_published" };
+
+			const plan = params.prepare(version.rows[0].definition_json);
+			if ("refused" in plan) return { status: plan.refused };
+
+			const repeated = await this.findRunOfKey(client, workflowId, WEBHOOK_DELIVERY_SOURCE, plan.deliveryId);
+			if (repeated) return { status: "repeated", run: repeated };
+
+			if (workflow.rows[0].archived_at !== null) return { status: "archived" };
+			if (!workflow.rows[0].active) return { status: "inactive" };
+
+			const limit = await client.query<{ recent: number; wait_seconds: number | null; unfinished: number }>(
+				`
+				SELECT
+					count(*) FILTER (WHERE created_at > NOW() - interval '1 minute')::int AS recent,
+					CEIL(EXTRACT(EPOCH FROM (MIN(created_at) FILTER (WHERE created_at > NOW() - interval '1 minute') + interval '1 minute' - NOW())))::int AS wait_seconds,
+					count(*) FILTER (WHERE status = ANY($3))::int AS unfinished
+				FROM runs
+				WHERE workflow_id = $1 AND trigger_source = $2
+				`,
+				[workflowId, WEBHOOK_DELIVERY_SOURCE, UNFINISHED_RUN_STATUSES],
+			);
+			const { recent, wait_seconds: waitSeconds, unfinished } = limit.rows[0];
+			if (recent >= params.limits.runsPerMinute) return { status: "rate_limited", retryAfterSeconds: Math.max(1, waitSeconds ?? 1) };
+			if (unfinished >= params.limits.maxUnfinishedRuns) return { status: "rate_limited", retryAfterSeconds: UNFINISHED_RETRY_AFTER_SECONDS };
+
+			const key = await this.claimKey(client, ownerId, workflowId, WEBHOOK_DELIVERY_SOURCE, plan.deliveryId);
+			if ("taken" in key) return { status: "repeated", run: key.taken };
+
+			const { runId } = await this.insertRun(client, {
+				ownerId,
+				workflowId,
+				workflowVersionId: version.rows[0].id,
+				triggerNodeId: plan.triggerNodeId,
+				triggerSource: "webhook",
+				payload: plan.payload,
+				deliveryId: key.deliveryId,
+			});
+			return { status: "started", run: { id: runId, status: "queued", mode: "published" } };
+		});
+	}
+
 	// The secret arrives sealed and is never read back. The API's role cannot
 	// select `encrypted_secret` (migration 012), so a statement here names the
 	// columns it wants and never the whole row: `SELECT *` and `RETURNING *`
@@ -2395,8 +2609,8 @@ export class DatabaseClient {
 		return steps;
 	}
 
-	/** The run an idempotency key of this workflow started, or null for a key that is new. */
-	private async findRunOfKey(client: PoolClient, workflowId: string, key: string | undefined): Promise<StartedRun | null> {
+	/** The run an idempotency key, or a webhook's delivery ID, of this workflow started, or null for a key that is new. */
+	private async findRunOfKey(client: PoolClient, workflowId: string, source: string, key: string | undefined): Promise<StartedRun | null> {
 		if (key === undefined) return null;
 
 		const result = await client.query<{ id: string; status: Run["status"]; is_test: boolean }>(
@@ -2406,7 +2620,7 @@ export class DatabaseClient {
 			JOIN runs r ON r.id = t.run_id
 			WHERE t.workflow_id = $1 AND t.source = $2 AND t.delivery_id = $3
 			`,
-			[workflowId, API_DELIVERY_SOURCE, key],
+			[workflowId, source, key],
 		);
 
 		const row = result.rows[0];
@@ -2427,6 +2641,7 @@ export class DatabaseClient {
 		client: PoolClient,
 		ownerId: string,
 		workflowId: string,
+		source: string,
 		key: string | undefined,
 	): Promise<{ deliveryId: string | null } | { taken: StartedRun }> {
 		if (key === undefined) return { deliveryId: null };
@@ -2438,12 +2653,12 @@ export class DatabaseClient {
 			ON CONFLICT (workflow_id, source, delivery_id) DO NOTHING
 			RETURNING id
 			`,
-			[workflowId, ownerId, API_DELIVERY_SOURCE, key],
+			[workflowId, ownerId, source, key],
 		);
 		if (claimed.rows.length > 0) return { deliveryId: claimed.rows[0].id };
 
 		// A new statement, so it sees the start that committed while the insert above was waiting for it.
-		const taken = await this.findRunOfKey(client, workflowId, key);
+		const taken = await this.findRunOfKey(client, workflowId, source, key);
 		if (!taken) {
 			throw new Error(`An idempotency key of workflow ${workflowId} is recorded without a run`);
 		}
@@ -2467,6 +2682,8 @@ export class DatabaseClient {
 			/** The run this one repeats. The new run gets that run's payload, and `payload` is not used. */
 			rerunOfRunId?: string;
 			triggerNodeId: string;
+			/** How the run began (decision F33). */
+			triggerSource: TriggerSource;
 			payload?: unknown;
 			/** The row of the idempotency key that started the run, if it had one. */
 			deliveryId?: string | null;
@@ -2476,15 +2693,16 @@ export class DatabaseClient {
 		// as it is stored: no payload stays SQL NULL, and a JSON null stays one.
 		const run = await client.query<{ id: string }>(
 			`
-			INSERT INTO runs (workflow_id, owner_id, workflow_version_id, draft_snapshot_id, rerun_of_run_id, trigger_payload_json, status)
+			INSERT INTO runs (workflow_id, owner_id, workflow_version_id, draft_snapshot_id, rerun_of_run_id, trigger_payload_json, trigger_source, status)
 			VALUES (
 				$1::uuid, $6::uuid, $2::uuid, $3::uuid, $4::uuid,
 				CASE WHEN $4::uuid IS NULL THEN $5::jsonb ELSE (SELECT o.trigger_payload_json FROM runs o WHERE o.id = $4::uuid) END,
+				$7,
 				'queued'
 			)
 			RETURNING id
 			`,
-			[params.workflowId, params.workflowVersionId ?? null, params.draftSnapshotId ?? null, params.rerunOfRunId ?? null, toJson(params.payload), params.ownerId],
+			[params.workflowId, params.workflowVersionId ?? null, params.draftSnapshotId ?? null, params.rerunOfRunId ?? null, toJson(params.payload), params.ownerId, params.triggerSource],
 		);
 		const runId = run.rows[0].id;
 
@@ -2765,6 +2983,11 @@ function toWorkflowRecord(row: WorkflowRecordRow): WorkflowRecord {
 		archivedAt: row.archived_at,
 		latestVersion: row.latest_version,
 		draftRevision: row.draft_revision,
+		active: row.active,
+		webhook:
+			row.webhook_created_at === null || row.webhook_rotated_at === null
+				? null
+				: { createdAt: row.webhook_created_at, rotatedAt: row.webhook_rotated_at, hasSecret: row.webhook_has_secret === true },
 	};
 }
 

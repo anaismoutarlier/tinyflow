@@ -76,6 +76,8 @@ function toMetadata(workflow: WorkflowRecord): WorkflowMetadata {
 		archivedAt: workflow.archivedAt?.toISOString() ?? null,
 		latestVersion: workflow.latestVersion,
 		draftRevision: workflow.draftRevision,
+		active: workflow.active,
+		webhook: workflow.webhook && { createdAt: workflow.webhook.createdAt.toISOString(), rotatedAt: workflow.webhook.rotatedAt.toISOString(), hasSecret: workflow.webhook.hasSecret },
 	};
 }
 
@@ -87,6 +89,7 @@ function toSummary(workflow: WorkflowListEntry): WorkflowSummary {
 		archivedAt: workflow.archivedAt?.toISOString() ?? null,
 		latestVersion: workflow.latestVersion,
 		draftUpdatedAt: workflow.draftUpdatedAt.toISOString(),
+		active: workflow.active,
 		lastRun: workflow.lastRun && { ...workflow.lastRun, createdAt: workflow.lastRun.createdAt.toISOString() },
 	};
 }
@@ -177,8 +180,9 @@ export function createWorkflowsRouter({ registry, store }: WorkflowsRouterOption
 		}),
 	);
 
-	// Renames, archives (`archived: true`) or restores (`archived: false`).
-	// An archived workflow can still be renamed.
+	// Renames, archives (`archived: true`) or restores (`archived: false`),
+	// switches the webhook off (`active: false`) or on. An archived workflow can
+	// still be renamed.
 	router.patch(
 		"/workflows/:id",
 		asyncHandler(async (req, res) => {

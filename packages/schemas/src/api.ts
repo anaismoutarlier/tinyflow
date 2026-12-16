@@ -23,11 +23,15 @@ export const ApiErrorCodeSchema = z.enum([
 	"VALIDATION_FAILED", // 400: the request does not have the expected shape
 	"UNAUTHENTICATED", // 401: no session
 	"INVALID_CREDENTIALS", // 401: login refused
+	"INVALID_SIGNATURE", // 401: a webhook request whose signature is missing or wrong, or whose workflow requires one and has no secret (decision F32)
 	"NOT_FOUND", // 404: unknown route or resource, or a resource of another user
 	"DRAFT_CONFLICT", // 409: the draft was saved by someone else since the revision the request names
 	"WORKFLOW_ARCHIVED", // 409: the workflow is archived and takes no saves, publishes, or runs
 	"NOT_PUBLISHED", // 409: the workflow has no published version to run
 	"TRIGGER_NOT_MANUAL", // 409: the version does not start with a manual trigger, so it cannot be started by hand
+	"TRIGGER_NOT_WEBHOOK", // 409: the latest version does not start with a webhook trigger, so a webhook request cannot start it (decision F33)
+	"WORKFLOW_INACTIVE", // 409: the workflow is switched off: it takes no webhook starts (decision F33)
+	"WEBHOOK_NOT_CREATED", // 409: a signing secret needs a webhook, and the workflow has no token yet (decision F32)
 	"RUN_NOT_FINISHED", // 409: the run is still in progress and cannot be rerun yet
 	"RUN_FINISHED", // 409: the run has succeeded or failed and can no longer be canceled
 	"CREDENTIAL_NAME_TAKEN", // 409: the user has a credential of that name already
@@ -35,7 +39,7 @@ export const ApiErrorCodeSchema = z.enum([
 	"PAYLOAD_TOO_LARGE", // 413: the request body, or the trigger payload in it
 	"UNSUPPORTED_MEDIA_TYPE", // 415: a body that is not application/json
 	"WORKFLOW_INVALID", // 422: the draft has structural errors and cannot be published or run
-	"RATE_LIMITED", // 429: too many failed logins from this address; the Retry-After header says when to try again
+	"RATE_LIMITED", // 429: too many failed logins from this address, or too many webhook starts of a workflow (decision F10); the Retry-After header says when to try again
 	"INTERNAL_ERROR", // 500
 	"CREDENTIALS_NOT_CONFIGURED", // 503: the installation has no key to seal a credential with (CREDENTIALS_PUBLIC_KEY)
 ]);
@@ -76,10 +80,11 @@ export const CreateWorkflowRequestSchema = z.object({ name: WorkflowNameSchema, 
 
 export type CreateWorkflowRequest = z.infer<typeof CreateWorkflowRequestSchema>;
 
+// `active` (decision F33): false switches the workflow's webhook off; nothing else changes.
 export const UpdateWorkflowRequestSchema = z
-	.object({ name: WorkflowNameSchema.optional(), archived: z.boolean().optional() })
+	.object({ name: WorkflowNameSchema.optional(), archived: z.boolean().optional(), active: z.boolean().optional() })
 	.strict()
-	.refine((body) => body.name !== undefined || body.archived !== undefined, "Nothing to change: send name, archived, or both");
+	.refine((body) => body.name !== undefined || body.archived !== undefined || body.active !== undefined, "Nothing to change: send name, archived, active, or some of them");
 
 export type UpdateWorkflowRequest = z.infer<typeof UpdateWorkflowRequestSchema>;
 
@@ -90,6 +95,11 @@ export type SaveDraftRequest = z.infer<typeof SaveDraftRequestSchema>;
 
 // A test run executes a snapshot of the draft; every other run executes a published version.
 export const RunModeSchema = z.enum(["published", "test"]);
+
+// How a run began (decision F33): by hand, as a test run of the draft, as a rerun, or by a webhook request.
+export const TriggerSourceSchema = z.enum(["manual", "test", "rerun", "webhook"]);
+
+export type TriggerSource = z.infer<typeof TriggerSourceSchema>;
 
 export type RunMode = z.infer<typeof RunModeSchema>;
 
@@ -107,6 +117,17 @@ export const WorkflowMetadataSchema = z.object({
 	// Number of the latest published version; null for a workflow that was never published.
 	latestVersion: z.number().int().positive().nullable(),
 	draftRevision: DraftRevisionSchema,
+	// False switches the workflow's webhook off (decision F33). Nothing else is switched off with it.
+	active: z.boolean(),
+	// The webhook of the workflow, without its token and its secret (decisions F31, F32): null until a token was made.
+	webhook: z
+		.object({
+			createdAt: TimestampSchema,
+			// The last time the token was made anew; the time it was made for a token that never was.
+			rotatedAt: TimestampSchema,
+			hasSecret: z.boolean(),
+		})
+		.nullable(),
 });
 
 export type WorkflowMetadata = z.infer<typeof WorkflowMetadataSchema>;
@@ -119,6 +140,7 @@ export const WorkflowSummarySchema = z.object({
 	archivedAt: TimestampSchema.nullable(),
 	latestVersion: z.number().int().positive().nullable(),
 	draftUpdatedAt: TimestampSchema,
+	active: z.boolean(),
 	// The run created last, test runs included; null for a workflow that never ran.
 	lastRun: z
 		.object({
@@ -489,6 +511,41 @@ export const ValidateWorkflowResponseSchema = z.object({
 });
 
 export type ValidateWorkflowResponse = z.infer<typeof ValidateWorkflowResponseSchema>;
+
+// --- Webhooks (decisions F31, F32) ---
+
+// The token, shown once: 32 random bytes in base64url, 43 characters.
+export const WebhookTokenResponseSchema = z.object({
+	token: z.string(),
+	createdAt: TimestampSchema,
+	rotatedAt: TimestampSchema,
+});
+
+export type WebhookTokenResponse = z.infer<typeof WebhookTokenResponseSchema>;
+
+export const WEBHOOK_SECRET_MIN_LENGTH = 16;
+export const WEBHOOK_SECRET_MAX_LENGTH = 256;
+
+// The signing secret: the sender's, or one the API makes when none is given.
+// Printable ASCII without a space at either end, as a secret of a credential is.
+export const WebhookSecretSchema = z
+	.string()
+	.min(WEBHOOK_SECRET_MIN_LENGTH, `Secret must be at least ${WEBHOOK_SECRET_MIN_LENGTH} characters`)
+	.max(WEBHOOK_SECRET_MAX_LENGTH, `Secret must be at most ${WEBHOOK_SECRET_MAX_LENGTH} characters`)
+	.regex(/^[ -~]*$/, "Secret must contain only printable ASCII characters: no line break, no tab, no accented letter")
+	.refine((secret) => !secret.startsWith(" ") && !secret.endsWith(" "), "Secret must not begin or end with a space");
+
+export const SetWebhookSecretRequestSchema = z.object({ secret: WebhookSecretSchema.optional() }).strict();
+
+export type SetWebhookSecretRequest = z.infer<typeof SetWebhookSecretRequestSchema>;
+
+// `secret` is there when the API made it, and then shown once.
+export const WebhookSecretResponseSchema = z.object({
+	secret: z.string().optional(),
+	secretSetAt: TimestampSchema,
+});
+
+export type WebhookSecretResponse = z.infer<typeof WebhookSecretResponseSchema>;
 
 // --- Node catalog ---
 

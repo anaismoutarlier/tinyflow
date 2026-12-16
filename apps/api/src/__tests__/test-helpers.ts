@@ -1,7 +1,7 @@
 import type { Express } from "express";
 import { readSealingKey, type SealingKey } from "@tinyflow/credentials";
 import { generateKeyPair, readOpeningKey, type OpeningKey } from "@tinyflow/credentials/open";
-import type { DatabaseClient } from "@tinyflow/database";
+import type { DatabaseClient, WebhookLimits } from "@tinyflow/database";
 import { seedUser, type TestDatabase } from "@tinyflow/database/testing";
 import { NodeRegistry } from "@tinyflow/engine";
 import { registerBuiltinNodes, type HttpRequestNodeOptions } from "@tinyflow/nodes";
@@ -37,6 +37,8 @@ export interface TestAppOptions {
 	store?: DatabaseClient;
 	/** The users of another test app, signed in to this one as well: the same user before two apps. Only `makeDatabaseTestApp` reads it. */
 	users?: { alice: TestUser; bob: TestUser };
+	/** The limits on runs a webhook starts (decision F10). The app's defaults when left out. */
+	webhookLimits?: WebhookLimits;
 }
 
 /** A key pair for credentials, as the wizard prints it, and both halves read. Only a test has the half that opens. */
@@ -73,7 +75,7 @@ export function makeTestApp(nodeOptions?: HttpRequestNodeOptions, options: TestA
 	// A request that gets as far as the store fails (500), which is what a test using this app should see.
 	const store = options.store ?? ({} as never);
 
-	return { app: createApp({ db, store, sessions, registry, loginLimiter: allowEveryLogin, credentialsKey: options.credentialsKey }), registry };
+	return { app: createApp({ db, store, sessions, registry, loginLimiter: allowEveryLogin, credentialsKey: options.credentialsKey, webhookLimits: options.webhookLimits }), registry };
 }
 
 export interface TestUser {
@@ -125,7 +127,7 @@ export async function makeDatabaseTestApp(t: TestDatabase, options: TestAppOptio
 
 	const store = options.store ?? t.api.db;
 
-	return { app: createApp({ db: t.api.pool, store, sessions, registry, loginLimiter: allowEveryLogin, credentialsKey: options.credentialsKey }), registry, alice, bob };
+	return { app: createApp({ db: t.api.pool, store, sessions, registry, loginLimiter: allowEveryLogin, credentialsKey: options.credentialsKey, webhookLimits: options.webhookLimits }), registry, alice, bob };
 }
 
 /** A node with the id `id(n)`. The default config is one every built-in node accepts except `set` and `ifElse`. */

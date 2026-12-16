@@ -143,6 +143,7 @@ describe.skipIf(!url)("database roles", () => {
 			step_logs: { api: ["SELECT"], worker: ["INSERT"] },
 			trigger_deliveries: { api: ["INSERT", "SELECT", "UPDATE"], worker: [] },
 			users: { api: [], worker: [] },
+			webhooks: { api: ["DELETE", "INSERT", "UPDATE"], worker: [] },
 			workflow_drafts: { api: ["INSERT", "SELECT", "UPDATE"], worker: [] },
 			workflow_versions: { api: ["INSERT", "SELECT"], worker: ["SELECT"] },
 			workflows: { api: ["INSERT", "SELECT", "UPDATE"], worker: [] },
@@ -172,9 +173,10 @@ describe.skipIf(!url)("database roles", () => {
 		});
 
 		// A privilege on a single column does not show in the list above: has_table_privilege
-		// asks about the table as a whole. Migration 012 grants the only ones there are: the API's
-		// role reads every column of a credential but the sealed secret, and changes four.
-		it("grants on single columns what the table does not grant only on credentials, to the API's role", async () => {
+		// asks about the table as a whole. Migrations 012 and 014 grant the only ones there are: the API's
+		// role reads every column of a credential but the sealed secret, and changes four; it reads
+		// every column of a webhook but the hash of the token and the signing secret.
+		it("grants on single columns what the table does not grant only on credentials and webhooks, to the API's role", async () => {
 			const result = await t.pool.query<{ table_name: string; column_name: string; grantee: string; privilege_type: string }>(
 				"SELECT table_name, column_name, grantee, privilege_type FROM information_schema.column_privileges WHERE table_schema = $1 AND grantee = ANY($2) ORDER BY table_name, grantee, privilege_type, column_name",
 				[t.schema, [API_ROLE, WORKER_ROLE]],
@@ -189,6 +191,7 @@ describe.skipIf(!url)("database roles", () => {
 			expect(beyondTheTable).toEqual({
 				[`${API_ROLE} SELECT on credentials`]: ["allowed_hosts", "created_at", "id", "key_id", "kind", "name", "owner_id", "updated_at"],
 				[`${API_ROLE} UPDATE on credentials`]: ["allowed_hosts", "encrypted_secret", "key_id", "updated_at"],
+				[`${API_ROLE} SELECT on webhooks`]: ["created_at", "owner_id", "rotated_at", "secret_set_at", "workflow_id"],
 			});
 		});
 
@@ -225,6 +228,12 @@ describe.skipIf(!url)("database roles", () => {
 			await t.api.pool.query("SELECT session_destroy('token-hash-of-roles-test')");
 			expect((await t.api.pool.query("SELECT session_validate('token-hash-of-roles-test') AS user_id")).rows).toEqual([{ user_id: null }]);
 			expect((await t.api.pool.query("SELECT sessions_delete_expired() AS deleted")).rows).toEqual([{ deleted: 0 }]);
+		});
+
+		it("lets the API's role, and not the worker's, find the workflow of a webhook token through the function (migration 014)", async () => {
+			expect((await t.api.pool.query("SELECT * FROM webhook_lookup('0000000000000000000000000000000000000000000000000000000000000000')")).rows).toEqual([]);
+			await refused(t.worker.pool, "SELECT * FROM webhook_lookup('0000000000000000000000000000000000000000000000000000000000000000')");
+			await refused(t.worker.pool, "SELECT workflow_id FROM webhooks");
 		});
 
 		it.each([

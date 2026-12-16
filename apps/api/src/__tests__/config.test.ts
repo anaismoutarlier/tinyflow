@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { generateKeyPair, readOpeningKey } from "@tinyflow/credentials/open";
-import { allowedPrivateHostsFrom, credentialsKeyFrom, secureCookiesFrom, trustProxyFrom } from "../config.js";
+import { allowedPrivateHostsFrom, credentialsKeyFrom, secureCookiesFrom, trustProxyFrom, webhookLimitsFrom } from "../config.js";
 
 describe("secureCookiesFrom", () => {
 	it("marks the session cookie Secure unless told otherwise", () => {
@@ -110,5 +110,21 @@ describe("credentialsKeyFrom", () => {
 	])("refuses %s instead of starting without a key", (_, value, message) => {
 		expect(() => credentialsKeyFrom({ CREDENTIALS_PUBLIC_KEY: value })).toThrow(message);
 		expect(() => credentialsKeyFrom({ CREDENTIALS_PUBLIC_KEY: value })).toThrow(/^CREDENTIALS_PUBLIC_KEY cannot be read: /);
+	});
+});
+
+describe("webhookLimitsFrom", () => {
+	it("leaves both limits at the defaults of decision F33 when nothing is set: 60 runs a minute, 100 unfinished", () => {
+		expect(webhookLimitsFrom({})).toEqual({ runsPerMinute: 60, maxUnfinishedRuns: 100 });
+		expect(webhookLimitsFrom({ WEBHOOK_RUNS_PER_MINUTE: "", WEBHOOK_MAX_UNFINISHED_RUNS: " " })).toEqual({ runsPerMinute: 60, maxUnfinishedRuns: 100 });
+	});
+
+	it("reads each as a whole number, 1 or more", () => {
+		expect(webhookLimitsFrom({ WEBHOOK_RUNS_PER_MINUTE: "1", WEBHOOK_MAX_UNFINISHED_RUNS: " 250 " })).toEqual({ runsPerMinute: 1, maxUnfinishedRuns: 250 });
+	});
+
+	it.each(["0", "-1", "1.5", "sixty", "1e2"])("refuses %j for either, naming the variable", (value) => {
+		expect(() => webhookLimitsFrom({ WEBHOOK_RUNS_PER_MINUTE: value })).toThrow(/^WEBHOOK_RUNS_PER_MINUTE must be a whole number, 1 or more/);
+		expect(() => webhookLimitsFrom({ WEBHOOK_MAX_UNFINISHED_RUNS: value })).toThrow(/^WEBHOOK_MAX_UNFINISHED_RUNS must be a whole number, 1 or more/);
 	});
 });

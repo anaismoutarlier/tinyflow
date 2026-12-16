@@ -4,16 +4,18 @@ import { Pool } from 'pg';
 import { pathToFileURL } from 'node:url';
 import { LoginLimiter, SessionStore } from '@tinyflow/auth';
 import type { SealingKey } from '@tinyflow/credentials';
-import { DatabaseClient, checkRole, resolveConnectionString } from '@tinyflow/database';
+import { DatabaseClient, checkRole, resolveConnectionString, type WebhookLimits } from '@tinyflow/database';
 import { NodeRegistry } from '@tinyflow/engine';
 import { registerBuiltinNodes } from '@tinyflow/nodes';
 import { createAuthRouter, requireAuth, LoginLimiterLike, SessionLike } from './auth.js';
-import { allowedPrivateHostsFrom, credentialsKeyFrom, secureCookiesFrom, trustProxyFrom } from './config.js';
+import { allowedPrivateHostsFrom, credentialsKeyFrom, secureCookiesFrom, trustProxyFrom, webhookLimitsFrom } from './config.js';
 import { createCredentialsRouter } from './credentials.js';
 import { errorHandler } from './errors.js';
+import { createHooksRouter } from './hooks.js';
 import { jsonBody, notFound, requireJsonBody } from './http.js';
 import { createNodeTypesRouter } from './nodeTypes.js';
 import { createRunsRouter } from './runs.js';
+import { createWebhooksRouter } from './webhooks.js';
 import { createWorkflowsRouter } from './workflows.js';
 
 export interface AppOptions {
@@ -38,6 +40,8 @@ export interface AppOptions {
    * no key pair was made, and the credential routes answer 503.
    */
   credentialsKey?: SealingKey | null;
+  /** The limits on runs a webhook starts, per workflow (decision F10). Default: 60 a minute, 100 unfinished. */
+  webhookLimits?: WebhookLimits;
 }
 
 /** A login body is a username and a password. */
@@ -56,7 +60,8 @@ export function createApp({
   loginLimiter,
   secureCookies = true,
   trustProxy = false,
-  credentialsKey = null
+  credentialsKey = null,
+  webhookLimits
 }: AppOptions): Express {
   const app = express();
 
@@ -69,6 +74,11 @@ export function createApp({
     res.json({ status: 'ok' });
   });
 
+  // The receiver of webhook requests has no session: a request arrives with a
+  // token (decision F33). It comes before the router below, with a body parser
+  // of its own that keeps the raw body for the signature.
+  app.use('/api/hooks', createHooksRouter({ store, registry, limits: webhookLimits }));
+
   // Everything under /api needs a session. The check comes first, so that a
   // caller without one learns nothing else: its body is not read, and an
   // unknown route is answered like a known one.
@@ -78,6 +88,7 @@ export function createApp({
   api.use(jsonBody());
   api.use(createNodeTypesRouter(registry));
   api.use(createWorkflowsRouter({ registry, store }));
+  api.use(createWebhooksRouter({ store }));
   api.use(createRunsRouter({ store }));
   api.use(createCredentialsRouter({ store, credentialsKey }));
   app.use('/api', api);
@@ -105,11 +116,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   let trustProxy: false | number | string[];
   let allowedPrivateHosts: string[];
   let credentialsKey: SealingKey | null;
+  let webhookLimits: WebhookLimits;
   try {
     secureCookies = secureCookiesFrom(process.env);
     trustProxy = trustProxyFrom(process.env);
     allowedPrivateHosts = allowedPrivateHostsFrom(process.env);
     credentialsKey = credentialsKeyFrom(process.env);
+    webhookLimits = webhookLimitsFrom(process.env);
   } catch (error) {
     console.error(error instanceof Error ? error.message : error);
     process.exit(1);
@@ -121,7 +134,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   // The API executes no node. It knows the worker's exceptions so that a workflow which calls one of them passes validation (decision F47).
   const registry = registerBuiltinNodes(new NodeRegistry(), { allowedPrivateHosts });
 
-  const app = createApp({ db, store: new DatabaseClient(db), sessions, registry, loginLimiter, secureCookies, trustProxy, credentialsKey });
+  const app = createApp({ db, store: new DatabaseClient(db), sessions, registry, loginLimiter, secureCookies, trustProxy, credentialsKey, webhookLimits });
   const port = parseInt(process.env.PORT || '3000', 10);
 
   app.listen(port, () => {

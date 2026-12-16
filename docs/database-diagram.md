@@ -5,7 +5,7 @@ title: TinyFlow — Database Tables and Relations
 
 # TinyFlow Database Diagram
 
-Every table of the PostgreSQL database, every foreign key between them, every function, and every policy of row-level security, as the database stands after migrations `001_initial.sql` to `013_credential_for_run.sql` (`packages/database/migrations/`).
+Every table of the PostgreSQL database, every foreign key between them, every function, and every policy of row-level security, as the database stands after migrations `001_initial.sql` to `014_webhooks.sql` (`packages/database/migrations/`).
 
 > **Keep this file current.** Any change to the database (a new migration, a table, a column, a foreign key, a unique key, a check, an index, a function, a policy) updates this diagram and the tables below it in the same piece of work. The line above names the last migration the file reflects.
 
@@ -54,6 +54,17 @@ erDiagram
         timestamptz created_at
         timestamptz updated_at "nullable"
         timestamptz archived_at "nullable; set while archived"
+        boolean active "default true; false switches the webhook off"
+    }
+
+    webhooks {
+        uuid workflow_id PK, FK "one webhook per workflow"
+        uuid owner_id FK "the owner of the workflow"
+        char(64) token_hash UK "SHA-256 of the token; the API cannot read it"
+        text signing_secret "nullable; the API cannot read it"
+        timestamptz secret_set_at "nullable; set with the secret"
+        timestamptz created_at "default now"
+        timestamptz rotated_at "default now; when the token was last made anew"
     }
 
     workflow_drafts {
@@ -89,6 +100,7 @@ erDiagram
         uuid draft_snapshot_id FK "nullable; set for a test run"
         uuid rerun_of_run_id FK "nullable"
         varchar(50) status "default queued"
+        varchar(50) trigger_source "manual, test, rerun or webhook"
         jsonb trigger_payload_json "nullable"
         timestamptz created_at
         timestamptz started_at "nullable"
@@ -180,6 +192,7 @@ erDiagram
     workflows ||--o{ draft_snapshots : "workflow_id"
     workflows ||--o{ runs : "workflow_id"
     workflows ||--o{ trigger_deliveries : "workflow_id"
+    workflows ||--o| webhooks : "workflow_id"
 
     workflow_versions |o--o{ runs : "workflow_version_id"
     draft_snapshots |o--o{ runs : "draft_snapshot_id"
@@ -200,7 +213,7 @@ Migration 005 also creates the database roles `tinyflow_api` and `tinyflow_worke
 
 Migration 007 takes the API's privileges on `users` and `sessions` away again: one on `users`, four on `sessions`, so the 46 privileges of the two roles are 41. No service role has a privilege on either table since. The API reaches them through the five [functions](#functions) further down. The table in §12.1 shows the privileges as they are since.
 
-Since migration 006 every table that holds a user's data has an `owner_id`. On `workflows`, `sessions` and `credentials` it points at `users`. On the nine tables below `workflows` (eight since migration 006, `step_logs` since 011) it is the second column of a key to the row above (`…_same_owner` under [Foreign keys](#foreign-keys)), so a row always has the owner of its workflow. These keys follow the lines that are drawn and have no line of their own; the key of `step_logs` is the line that is drawn, as the table has no other. A migration that adds a table with a user's data gives it an `owner_id` and such a key. Why each row names its owner is in [PHASE_3_PLAN.md](PHASE_3_PLAN.md) (decision R1).
+Since migration 006 every table that holds a user's data has an `owner_id`. On `workflows`, `sessions` and `credentials` it points at `users`. On the ten tables below `workflows` (eight since migration 006, `step_logs` since 011, `webhooks` since 014) it is the second column of a key to the row above (`…_same_owner` under [Foreign keys](#foreign-keys)), so a row always has the owner of its workflow. These keys follow the lines that are drawn and have no line of their own; the key of `step_logs` is the line that is drawn, as the table has no other. A migration that adds a table with a user's data gives it an `owner_id` and such a key. Why each row names its owner is in [PHASE_3_PLAN.md](PHASE_3_PLAN.md) (decision R1).
 
 Since migration 008 the `owner_id` is what the database itself compares: the API's role reaches the rows of the user its transaction has stated, and no others. Policies are not drawn here; they are under [Row-level security](#row-level-security) at the end of this file.
 
@@ -234,6 +247,16 @@ Why: [PHASE_4_PLAN.md](PHASE_4_PLAN.md) (decisions F26, F27, and F29) and [syste
 
 Migration 013 adds one function and nothing else: no table, no column, no key, no index, no policy. `credential_for_run(run_id, name)` hands the worker one credential, with its sealed secret: the one of that name among the credentials of the owner of that run, or no row. The worker's role still has no privilege on `credentials`; the function is its one way to a row of the table, and it needs a run that exists to ask. The API's role cannot call it. The function is described under [Functions](#functions) with the five of migration 007. Why: [PHASE_4_PLAN.md](PHASE_4_PLAN.md) (decision F30) and [system-design.md §12.2](system-design.md) (decisions C5 and C6).
 
+Migration 014 adds the table `webhooks`, the function `webhook_lookup`, and a column on each of `workflows` and `runs`, for the webhook trigger. A webhook request arrives with a token and no user, like a login: the API finds the workflow and its owner through the function and starts the run as that owner.
+
+- **`webhooks`** has one row per workflow (`workflow_id` is its primary key): the SHA-256 of the token in `token_hash`, never the token, which is shown once; the signing secret of the signature in `signing_secret`, when one was set, and `secret_set_at` beside it (`webhooks_secret_dated`: both or neither), so that the API can tell that a secret exists without reading it; `created_at` when the webhook was made, and `rotated_at` when its token was last made anew. `webhooks_same_owner` gives the row the owner of its workflow, and the row goes with the workflow.
+- **`webhook_lookup(token_hash)`** answers the workflow, its owner, and the signing secret for one token's hash, for the API's role alone, with the three properties of the other functions. The API's role has no privilege to read either secret column; the function is its one way to the secret, for a token it holds. The worker's role has nothing on the table and cannot call the function.
+- **`workflows.active`**, true by default: false switches the workflow's webhook off and nothing else; a run by hand and a test run go on.
+- **`runs.trigger_source`** says how a run began: `manual`, `test`, `rerun`, or `webhook` (`runs_trigger_source_check`). The limits on webhook starts count the runs with the source `webhook`. The runs from before are filled from what they executed: `rerun` where they repeat another run, `test` where they ran a snapshot, `manual` otherwise. Every insert states it since; the column has no default.
+- **Grants and policies.** `tinyflow_api` gets `INSERT`, `UPDATE`, and `DELETE` on `webhooks` and `SELECT` on every column but `token_hash` and `signing_secret`; `tinyflow_worker` gets nothing. Counted table by table, the 45 privileges of the two roles are 48 (33 and 15). The API's policy `api_own_rows`, and none for the worker. Row-level security is on for fourteen tables now.
+
+Why: [PHASE_4_PLAN.md](PHASE_4_PLAN.md) (decisions F10, F31, F32, and F33) and [PHASE_3_HANDOFF.md](PHASE_3_HANDOFF.md) (point 1).
+
 ## Foreign keys
 
 | From | To | On delete | Notes |
@@ -256,6 +279,7 @@ Migration 013 adds one function and nothing else: no table, no column, no key, n
 | `jobs.step_execution_id` | `step_executions.id` | cascade | |
 | `trigger_deliveries.workflow_id` | `workflows.id` | cascade | |
 | `trigger_deliveries.run_id` | `runs.id` | refused | Nullable. |
+| `webhooks.workflow_id` | `workflows.id` | cascade | Also the primary key, so a workflow has at most one webhook (migration 014). |
 | `workflow_drafts (workflow_id, owner_id)` | `workflows (id, owner_id)` | cascade | `workflow_drafts_same_owner`: the draft has the owner of its workflow. |
 | `workflow_versions (workflow_id, owner_id)` | `workflows (id, owner_id)` | cascade | `workflow_versions_same_owner` |
 | `draft_snapshots (workflow_id, owner_id)` | `workflows (id, owner_id)` | cascade | `draft_snapshots_same_owner` |
@@ -265,10 +289,11 @@ Migration 013 adds one function and nothing else: no table, no column, no key, n
 | `step_attempts (step_execution_id, owner_id)` | `step_executions (id, owner_id)` | cascade | `step_attempts_same_owner`: the attempt has the owner of its step. |
 | `jobs (step_execution_id, owner_id)` | `step_executions (id, owner_id)` | cascade | `jobs_same_owner`: the job has the owner of its step. |
 | `step_logs (step_execution_id, owner_id)` | `step_executions (id, owner_id)` | cascade | `step_logs_same_owner` (migration 011): the record has the owner of its step. The only foreign key of the table. |
+| `webhooks (workflow_id, owner_id)` | `workflows (id, owner_id)` | cascade | `webhooks_same_owner` (migration 014): the webhook has the owner of its workflow. |
 
 "Refused" is PostgreSQL's default (`NO ACTION`): the referenced row cannot be deleted while a row still points at it.
 
-The eight `…_same_owner` keys of migration 006 stand beside the single-column key to the same row and delete as that one does. `step_logs_same_owner` stands alone. None of the nine follows an update.
+The eight `…_same_owner` keys of migration 006 and `webhooks_same_owner` stand beside the single-column key to the same row and delete as that one does. `step_logs_same_owner` stands alone. None of the ten follows an update.
 
 What follows from the table:
 
@@ -286,10 +311,13 @@ Unique keys over several columns, and checks. A diagram cannot show these.
 | `workflow_versions` | `UNIQUE (workflow_id, version)` | Version numbers are a sequence per workflow. Two publishes at once cannot both get the same number. |
 | `workflow_versions` | `uq_workflow_versions_id_workflow UNIQUE (id, workflow_id)` | Target of `runs_version_same_workflow`. |
 | `draft_snapshots` | `uq_draft_snapshots_id_workflow UNIQUE (id, workflow_id)` | Target of `runs_snapshot_same_workflow`. |
-| `workflows` | `uq_workflows_id_owner UNIQUE (id, owner_id)` | Target of the `…_same_owner` keys of drafts, versions, snapshots, runs and trigger deliveries. |
+| `workflows` | `uq_workflows_id_owner UNIQUE (id, owner_id)` | Target of the `…_same_owner` keys of drafts, versions, snapshots, runs, trigger deliveries and webhooks. |
 | `runs` | `uq_runs_id_owner UNIQUE (id, owner_id)` | Target of `step_executions_same_owner`. |
 | `step_executions` | `uq_step_executions_id_owner UNIQUE (id, owner_id)` | Target of `step_attempts_same_owner` and `jobs_same_owner`. |
 | `runs` | `runs_version_xor_snapshot CHECK (num_nonnulls(workflow_version_id, draft_snapshot_id) = 1)` | A run executes a published version or a draft snapshot, never both and never neither. Which one is set tells a published run from a test run. |
+| `runs` | `runs_trigger_source_check CHECK (trigger_source IN ('manual', 'test', 'rerun', 'webhook'))` | How a run began (migration 014). The limits on webhook starts count on it. |
+| `webhooks` | `UNIQUE (token_hash)` | A token names one workflow (migration 014). |
+| `webhooks` | `webhooks_secret_dated CHECK ((signing_secret IS NULL) = (secret_set_at IS NULL))` | The time a secret was set goes with the secret: it is what the API reads to know that one exists. |
 | `step_executions` | `uq_step_executions_run_node UNIQUE (run_id, node_id)` | One step per node per run. |
 | `step_attempts` | `uq_step_attempts_execution_attempt UNIQUE (step_execution_id, attempt_no)` | Attempt numbers are a sequence per step. |
 | `jobs` | `uq_jobs_step_execution UNIQUE (step_execution_id)` | One job per step. |
@@ -300,7 +328,7 @@ Unique keys over several columns, and checks. A diagram cannot show these.
 | `users` | `UNIQUE (username)` | |
 | `sessions` | `UNIQUE (token_hash)` | |
 
-Not enforced by the database: the values of the `status` columns, of `step_attempts.error_category` and of `credentials.kind` (plain `varchar`), the shape of a credential's name and of its hosts (the API checks both before it seals the secret for them), that every workflow has a draft (migration 004 added the missing ones, and the application creates the draft together with the workflow), and that `step_logs.run_id` and `step_logs.attempt_no` name the run and an attempt of the record's step (the statement that writes a batch reads the run from the step, and the worker states the attempt it has begun).
+Not enforced by the database: the values of the `status` columns, of `step_attempts.error_category` and of `credentials.kind` (plain `varchar`), the shape of a webhook's token hash (64 hex characters), the shape of a credential's name and of its hosts (the API checks both before it seals the secret for them), that every workflow has a draft (migration 004 added the missing ones, and the application creates the draft together with the workflow), and that `step_logs.run_id` and `step_logs.attempt_no` name the run and an attempt of the record's step (the statement that writes a batch reads the run from the step, and the worker states the attempt it has begun).
 
 ## Other indexes
 
@@ -327,7 +355,7 @@ Not enforced by the database: the values of the `status` columns, of `step_attem
 
 ## Functions
 
-Six functions: five of migration 007 for the API, one of migration 013 for the worker. The API checks a login and a session before it knows which user it works for; it does both through its functions and has no privilege on `users` or `sessions` itself. The worker has no privilege on `credentials` and gets one credential at a time through its function. A function reaches one row, for the username, the token hash, or the run and the name it is given; `sessions_delete_expired` is the exception.
+Seven functions: five of migration 007 and one of 014 for the API, one of migration 013 for the worker. The API checks a login, a session, and a webhook token before it knows which user it works for; it does all three through its functions and has no privilege on `users` or `sessions` itself, nor on the secret columns of `webhooks`. The worker has no privilege on `credentials` and gets one credential at a time through its function. A function reaches one row, for the username, the token hash, or the run and the name it is given; `sessions_delete_expired` is the exception.
 
 | Function | Returns | What it does |
 | --- | --- | --- |
@@ -336,21 +364,22 @@ Six functions: five of migration 007 for the API, one of migration 013 for the w
 | `session_validate(token_hash text)` | `uuid`: the user, or `NULL` | Finds the session with that hash if it has not expired (`expires_at > now()`) and sets its `last_seen_at`. An expired session is left as it is. |
 | `session_destroy(token_hash text)` | nothing | Deletes the session with that hash, if there is one. |
 | `sessions_delete_expired()` | `integer`: how many | Deletes the expired sessions of every user. Nothing calls it yet outside the tests. |
+| `webhook_lookup(token_hash text)` | `workflow_id uuid, owner_id uuid, signing_secret text`: one row, or none | The workflow whose webhook has exactly that token hash, with its owner and its signing secret (`NULL` for none). Called by the receiver of webhook requests (`apps/api/src/hooks.ts`, migration 014), which then starts the run as that owner. |
 | `credential_for_run(run_id uuid, name text)` | `id uuid, owner_id uuid, name text, kind text, allowed_hosts text[], key_id text, encrypted_secret bytea`: one row, or none | The credential of exactly that name among the credentials of the owner of that run, with its sealed secret. No row for a run that does not exist, for a name the owner has no credential of, and for another user's credential of that name. Called by the worker when a step names a credential (`DatabaseClient.credentialForRun`, migration 013). |
 
 The four session functions are what `SessionStore` (`packages/auth/src/session-store.ts`) calls, one function per method.
 
-All six have the same three properties, and a migration that adds a function gives it the same:
+All seven have the same three properties, and a migration that adds a function gives it the same:
 
 - **`SECURITY DEFINER`.** A function runs with the rights of its owner, which is the role the migrations run as and the owner of the tables. That is what lets it read a table its caller cannot.
-- **`search_path` set to the schema of the tables, then `pg_temp`.** The names `users` and `sessions` inside a function mean the tables of this schema, whatever the caller has set and whatever temporary table the caller has made.
-- **`EXECUTE` for one role only.** PostgreSQL lets every role execute a new function; the migration takes that from `PUBLIC` and gives it to the role the function is for: `tinyflow_api` for the five of migration 007, which the worker's role cannot call, and `tinyflow_worker` for `credential_for_run`, which the API's role cannot call (the API seals and never opens).
+- **`search_path` set to the schema of the tables, then `pg_temp`.** The names `users`, `sessions`, `webhooks`, `runs`, and `credentials` inside a function mean the tables of this schema, whatever the caller has set and whatever temporary table the caller has made.
+- **`EXECUTE` for one role only.** PostgreSQL lets every role execute a new function; the migration takes that from `PUBLIC` and gives it to the role the function is for: `tinyflow_api` for the five of migration 007 and `webhook_lookup`, which the worker's role cannot call, and `tinyflow_worker` for `credential_for_run`, which the API's role cannot call (the API seals and never opens).
 
-A token hash is compared as the type of the column (`char(64)`), so that the unique key on `sessions.token_hash` is used. A hash that is longer or shorter than the stored one finds nothing.
+A token hash is compared as the type of the column (`char(64)`), so that the unique key on `sessions.token_hash`, or on `webhooks.token_hash`, is used. A hash that is longer or shorter than the stored one finds nothing.
 
 ## Row-level security
 
-Since migration 008 PostgreSQL decides for every row whether a service role reaches it. Row-level security is on for the thirteen tables that have an `owner_id`: twelve since migration 008, and `step_logs` since the migration that created it (011). On such a table a role reaches a row only through a policy written for that role, and no row where it has none. This holds for every statement the role sends, whatever its `WHERE` says.
+Since migration 008 PostgreSQL decides for every row whether a service role reaches it. Row-level security is on for the fourteen tables that have an `owner_id`: twelve since migration 008, `step_logs` since the migration that created it (011), and `webhooks` since its own (014). On such a table a role reaches a row only through a policy written for that role, and no row where it has none. This holds for every statement the role sends, whatever its `WHERE` says.
 
 | Table | `tinyflow_api` | `tinyflow_worker` |
 | --- | --- | --- |
@@ -360,6 +389,7 @@ Since migration 008 PostgreSQL decides for every row whether a service role reac
 | `workflows` | `api_own_rows` | no policy |
 | `workflow_drafts` | `api_own_rows` | no policy |
 | `trigger_deliveries` | `api_own_rows` | no policy |
+| `webhooks` | `api_own_rows` | no policy |
 | `workflow_versions` | `api_own_rows` | `worker_all_rows` |
 | `draft_snapshots` | `api_own_rows` | `worker_all_rows` |
 | `runs` | `api_own_rows` | `worker_all_rows` |
@@ -382,11 +412,11 @@ How the API's policy works:
 - **A transaction states its user** in the setting `tinyflow.user_id`, for that transaction only. `DatabaseClient` does it at the start of every method that is called for a user (`asUser` in `packages/database/src/queries.ts`).
 - **Nobody stated, no row.** The setting is `NULL` on a connection that never set it and empty after a transaction that did. An `owner_id` equals neither, so a statement outside such a transaction reads nothing and changes nothing. It is not an error. A value that is no UUID is one.
 - **Rows that are written are checked too.** The policy has no `WITH CHECK`, and PostgreSQL then asks the `USING` condition of a new row as well: an `INSERT` for another user and an `UPDATE` that hands a row to another user are refused (`new row violates row-level security policy`).
-- **A policy decides which rows, a privilege which commands.** Migration 008 changed no privilege. `sessions` has a policy for the API although the API has no privilege on it, and `credentials` had one for as long before migration 012 gave the API its privileges there; `users` has none because no service role is meant to read it. On `credentials` the privileges go further than the commands: the API reads and changes single columns of the rows of its user, and never reads the sealed secret. On `step_logs` each role has one command: the API reads the records of the user it has stated and writes none, and the worker writes records for the steps of every user and reads none.
+- **A policy decides which rows, a privilege which commands.** Migration 008 changed no privilege. `sessions` has a policy for the API although the API has no privilege on it, and `credentials` had one for as long before migration 012 gave the API its privileges there; `users` has none because no service role is meant to read it. On `credentials` the privileges go further than the commands: the API reads and changes single columns of the rows of its user, and never reads the sealed secret. On `webhooks` it reads single columns too, and never the hash of the token or the signing secret. On `step_logs` each role has one command: the API reads the records of the user it has stated and writes none, and the worker writes records for the steps of every user and reads none.
 
 What row-level security does not apply to:
 
-- **The role that owns the tables,** which the migrations and the setup wizard run as. No table is forced (`FORCE ROW LEVEL SECURITY`). The five [functions](#functions) run with the rights of that role and reach `users` and `sessions` as before.
+- **The role that owns the tables,** which the migrations and the setup wizard run as. No table is forced (`FORCE ROW LEVEL SECURITY`). The seven [functions](#functions) run with the rights of that role and reach `users`, `sessions`, `webhooks`, and `credentials` as it does.
 - **A superuser, and a role with `BYPASSRLS`.** Neither service role is one or has it.
 - **The checks of foreign keys.** A row is refused for a missing parent, and a parent is kept while a row points at it, also where the role cannot see the other row.
 

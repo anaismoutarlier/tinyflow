@@ -7,8 +7,10 @@ import { ifElseNode } from "./ifElse.js";
 import { logNode } from "./log.js";
 import { manualTriggerNode } from "./manualTrigger.js";
 import { setNode } from "./set.js";
+import { webhookTriggerNode } from "./webhookTrigger.js";
 
 export { manualTriggerNode, type ManualTriggerConfig } from "./manualTrigger.js";
+export { webhookTriggerNode, type WebhookTriggerConfig } from "./webhookTrigger.js";
 export { setNode, MAX_SET_FIELDS, type SetConfig } from "./set.js";
 export { ifElseNode, type IfElseConfig } from "./ifElse.js";
 export { delayNode, MAX_DELAY_MS, MIN_DELAY_MS, type DelayConfig } from "./delay.js";
@@ -34,7 +36,7 @@ export { logNode, MAX_LOG_FIELDS, MISSING_FIELD, type LogConfig } from "./log.js
 export { endNode, type EndConfig } from "./end.js";
 
 /** The Phase 1 nodes, and the Delay and HTTP Request nodes of Phase 4. Each lives in its own file. */
-export const builtinNodes: NodeDefinition[] = [manualTriggerNode, setNode, ifElseNode, delayNode, httpRequestNode, logNode, endNode];
+export const builtinNodes: NodeDefinition[] = [manualTriggerNode, webhookTriggerNode, setNode, ifElseNode, delayNode, httpRequestNode, logNode, endNode];
 
 /**
  * Registers the built-in nodes. The options are those of the HTTP Request
