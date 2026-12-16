@@ -6,6 +6,7 @@
  * A setting that is not set is `undefined` here: the default is the worker's
  * (see WorkerOptions).
  */
+import { readOpeningKey, type OpeningKey } from "@tinyflow/credentials/open";
 import { parseAllowedPrivateHosts } from "@tinyflow/nodes";
 
 type Env = Record<string, string | undefined>;
@@ -65,6 +66,23 @@ export function shutdownGraceMsFrom(env: Env): number | undefined {
  */
 export function allowedPrivateHostsFrom(env: Env): string[] {
 	return parseAllowedPrivateHosts(env.HTTP_ALLOWED_PRIVATE_HOSTS);
+}
+
+/**
+ * The private key of the pair for credentials (decision F26), set as
+ * CREDENTIALS_PRIVATE_KEY the way the setup wizard prints it. Null when the
+ * variable is not set: the worker starts, and a step that names a credential
+ * fails with CREDENTIALS_NOT_CONFIGURED. The error for a value that is no key
+ * names the variable and never repeats the value.
+ */
+export function credentialsKeyFrom(env: Env): OpeningKey | null {
+	const value = (env.CREDENTIALS_PRIVATE_KEY ?? "").trim();
+	if (value === "") return null;
+	try {
+		return readOpeningKey(value);
+	} catch (error) {
+		throw new Error(`CREDENTIALS_PRIVATE_KEY cannot be read: ${error instanceof Error ? error.message : String(error)}`);
+	}
 }
 
 /** A time in whole seconds, a day at most: a timer cannot wait much longer than three weeks, and nothing here should. */

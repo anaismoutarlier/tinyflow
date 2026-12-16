@@ -31,6 +31,7 @@ export const ApiErrorCodeSchema = z.enum([
 	"RUN_NOT_FINISHED", // 409: the run is still in progress and cannot be rerun yet
 	"RUN_FINISHED", // 409: the run has succeeded or failed and can no longer be canceled
 	"CREDENTIAL_NAME_TAKEN", // 409: the user has a credential of that name already
+	"CREDENTIAL_IN_USE", // 409: the latest published version of a workflow that is not archived refers to the credential (decision C11)
 	"PAYLOAD_TOO_LARGE", // 413: the request body, or the trigger payload in it
 	"UNSUPPORTED_MEDIA_TYPE", // 415: a body that is not application/json
 	"WORKFLOW_INVALID", // 422: the draft has structural errors and cannot be published or run
@@ -454,6 +455,15 @@ export type CredentialMetadata = z.infer<typeof CredentialMetadataSchema>;
 // All the credentials of the user, by name. This list is not paged.
 export const CredentialListResponseSchema = z.object({ credentials: z.array(CredentialMetadataSchema) });
 
+// One entry of `details` in a 409 CREDENTIAL_IN_USE: a workflow whose latest published version refers to the credential, and that version.
+export const CredentialInUseDetailSchema = z.object({
+	id: z.string().uuid(),
+	name: z.string(),
+	version: VersionNumberSchema,
+});
+
+export type CredentialInUseDetail = z.infer<typeof CredentialInUseDetailSchema>;
+
 export type CredentialListResponse = z.infer<typeof CredentialListResponseSchema>;
 
 // --- Workflow validation ---
@@ -492,6 +502,9 @@ export const NodeTypeSchema = z.object({
 	// JSON Schema generated from the node's config schema. A hint for building
 	// forms: rules it cannot express are only enforced by the validator.
 	configSchema: z.record(z.unknown()),
+	// The paths of the config whose text may name a credential, as {{ credentials.<name> }}
+	// (decision F28): the keys from the config down, joined by dots, `*` for any key. Empty for a kind that sends none.
+	secretFields: z.array(z.string()),
 	// When a failed step of this kind is tried again, unless its node states a `retry` of its own.
 	defaultRetry: RetryPolicySchema,
 });

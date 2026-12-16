@@ -1,7 +1,7 @@
 import { ExpressionError } from "./errors.js";
 import { tokenize, type Punctuation, type Token } from "./tokenizer.js";
 
-export type PathRoot = "input" | "trigger" | "nodes";
+export type PathRoot = "input" | "trigger" | "nodes" | "credentials";
 export type PathSegment = string | number;
 export type ComparisonOperator = "==" | "!=" | ">" | ">=" | "<" | "<=";
 export type BinaryOperator = ComparisonOperator | "&&" | "||";
@@ -22,7 +22,9 @@ export const MAX_NESTING_DEPTH = 32;
 
 // Reading these would reach into the prototype chain instead of the data.
 const FORBIDDEN_SEGMENTS = new Set(["__proto__", "prototype", "constructor"]);
-const ROOTS = new Set<string>(["input", "trigger", "nodes"]);
+const ROOTS = new Set<string>(["input", "trigger", "nodes", "credentials"]);
+// The longest name a credential can have (CredentialNameSchema of @tinyflow/schemas).
+const MAX_CREDENTIAL_NAME_LENGTH = 64;
 const COMPARISON_OPERATORS = new Set<string>(["==", "!=", ">", ">=", "<", "<="]);
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -40,6 +42,11 @@ const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
  * "??" binds tightest, so a default always belongs to the reference written
  * next to it: `input.discount ?? 0 > 5` compares the discount (or 0) with 5.
  * This is not JavaScript's precedence, where it would read `?? (0 > 5)`.
+ *
+ * `credentials.<name>` names a credential (decisions C3, F28). It is a path
+ * of the root `credentials` with the name as its one segment, and the only
+ * thing its expression holds: the name is written out, and no operator can
+ * ask a question about what it stands for.
  *
  * Recursive descent: one function per grammar rule, each consuming tokens and
  * returning an AST node. Nothing is ever handed to eval or new Function.
@@ -98,6 +105,13 @@ class Parser {
 	parseComplete(): Expression {
 		const expression = this.parseOr();
 		this.expectEnd();
+		if (!isCredentialPath(expression) && namesCredential(expression)) {
+			throw new ExpressionError(
+				"EXPR_SYNTAX",
+				"A credential stands on its own between the braces, as {{ credentials.<name> }}: it cannot be compared, negated, combined, or given a default",
+				0,
+			);
+		}
 		return expression;
 	}
 
@@ -206,6 +220,8 @@ class Parser {
 			throw new ExpressionError("EXPR_UNKNOWN_ROOT", hint, position);
 		}
 
+		if (root === "credentials") return this.parseCredential(position);
+
 		const segments = this.parseSegments();
 
 		if (root === "nodes") {
@@ -216,6 +232,26 @@ class Parser {
 		}
 
 		return { type: "path", root: root as PathRoot, segments };
+	}
+
+	/** What follows `credentials`: a dot, a name, and nothing that reads further. */
+	private parseCredential(position: number): PathExpression {
+		const malformed = () =>
+			new ExpressionError("EXPR_SYNTAX", "A credential reference must look like credentials.<name>: the name written out after a dot, and nothing after it", position);
+
+		const dot = this.peek();
+		if (dot.type !== "punct" || dot.value !== ".") throw malformed();
+		this.index++;
+
+		const name = this.peek();
+		if (name.type !== "ident" || name.value.length > MAX_CREDENTIAL_NAME_LENGTH) throw malformed();
+		this.index++;
+		checkSegment(name.value, name.position);
+
+		const next = this.peek();
+		if (next.type === "punct" && (next.value === "." || next.value === "[")) throw malformed();
+
+		return { type: "path", root: "credentials", segments: [name.value] };
 	}
 
 	private parseSegments(): PathSegment[] {
@@ -293,6 +329,24 @@ class Parser {
 	private unexpected(token: Token, expected: string): ExpressionError {
 		const found = token.type === "end" ? "the end of the expression" : JSON.stringify(describe(token));
 		return new ExpressionError("EXPR_SYNTAX", `Expected ${expected} but found ${found}`, token.position);
+	}
+}
+
+function isCredentialPath(expression: Expression): boolean {
+	return expression.type === "path" && expression.root === "credentials";
+}
+
+function namesCredential(expression: Expression): boolean {
+	switch (expression.type) {
+		case "literal":
+			return false;
+		case "path":
+			return isCredentialPath(expression);
+		case "not":
+			return namesCredential(expression.operand);
+		case "binary":
+		case "coalesce":
+			return namesCredential(expression.left) || namesCredential(expression.right);
 	}
 }
 

@@ -10,4 +10,4 @@ export { seal, CredentialSealError } from "./seal.js";
 export { readSealingKey, CredentialKeyError, RSA_MODULUS_BITS, type SealingKey } from "./keys.js";
 export { type CredentialIdentity, type SealedCredential } from "./envelope.js";
 export { CREDENTIAL_KINDS, type ApiKeyDocument, type CredentialDocument, type CredentialKindDefinition } from "./kinds.js";
-export { parseHostEntry, normalizeAllowedHosts, type HostEntry, type NormalizedHosts, type ParsedHostEntry } from "./hosts.js";
+export { isAllowedDestination, parseHostEntry, normalizeAllowedHosts, type HostEntry, type NormalizedHosts, type ParsedHostEntry } from "./hosts.js";

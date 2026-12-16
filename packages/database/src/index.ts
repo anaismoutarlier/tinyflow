@@ -31,6 +31,7 @@ export {
   type DraftRecord,
   type SaveDraftParams,
   type SaveDraftResult,
+  type LockCredentials,
   type PublishDraftParams,
   type PublishDraftResult,
   type VersionListEntry,
@@ -62,7 +63,10 @@ export {
   type CreateCredentialParams,
   type CreateCredentialResult,
   type CredentialChange,
-  type DeleteCredentialResult
+  type DeleteCredentialParams,
+  type WorkflowInUse,
+  type DeleteCredentialResult,
+  type RunCredential
 } from './queries.js';
 export { runMigrations, listMigrationFiles, defaultMigrationsDir, type MigrationResult } from './migrator.js';
 export {

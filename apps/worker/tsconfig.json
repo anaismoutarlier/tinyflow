@@ -11,6 +11,7 @@
 	},
 	"include": ["src"],
 	"references": [
+		{ "path": "../../packages/credentials" },
 		{ "path": "../../packages/database" },
 		{ "path": "../../packages/engine" },
 		{ "path": "../../packages/nodes" },

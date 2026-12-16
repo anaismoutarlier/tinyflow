@@ -254,6 +254,22 @@ describe.skipIf(!url)("database roles", () => {
 			await refused(t.worker.pool, "DELETE FROM credentials");
 		});
 
+		// Migration 013: the function that hands the worker one credential, for a run that exists.
+		it("lets the worker's role, and not the API's, take one credential of the owner of a run through the function", async () => {
+			const versionId = await seedWorkflowVersion(t.pool, { schemaVersion: 1, nodes: [], edges: [] });
+			const { runId } = await seedRun(t.pool, { workflowVersionId: versionId, triggerNodeId: "trigger", triggerPayload: null });
+			await t.pool.query(
+				"INSERT INTO credentials (owner_id, kind, name, allowed_hosts, key_id, encrypted_secret) SELECT owner_id, 'apiKey', 'of_roles_test', ARRAY['api.example.com'], 'k', '\\x0102' FROM runs WHERE id = $1",
+				[runId],
+			);
+
+			const rows = (await t.worker.pool.query("SELECT name, encrypted_secret FROM credential_for_run($1, 'of_roles_test')", [runId])).rows;
+			expect(rows).toEqual([{ name: "of_roles_test", encrypted_secret: Buffer.from([1, 2]) }]);
+			expect((await t.worker.pool.query("SELECT name FROM credential_for_run($1, 'another')", [runId])).rows).toEqual([]);
+
+			await refused(t.api.pool, `SELECT name FROM credential_for_run('${runId}', 'of_roles_test')`);
+		});
+
 		it("lets no role delete a workflow, a version, or a run", async () => {
 			for (const { pool } of roles()) {
 				await refused(pool, "DELETE FROM workflows");

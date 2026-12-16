@@ -654,6 +654,26 @@ describe.skipIf(!url)("DatabaseClient starting runs", () => {
 				expect((await stepRows(runOf(result).id)).map((step) => step.node_id)).toEqual([NODE.log]);
 			});
 
+			// Decision F29: as for a publish, the credentials the draft names are taken FOR SHARE.
+			it("hand the validator a way to lock the user's credentials by name, and wait for an answer that comes later", async () => {
+				const id = await workflowWithDraft();
+				await t.api.db.createCredential(alice, { id: crypto.randomUUID(), name: "stripe_live", kind: "apiKey", allowedHosts: ["api.example.com"], keyId: "k", encryptedSecret: Buffer.from("x") });
+				const seen: string[][] = [];
+
+				const result = await t.api.db.createTestRun<Problem>(alice, id, {
+					validate: async (_definition, lockCredentials) => {
+						seen.push((await lockCredentials(["stripe_live", "missing"])).map((credential) => credential.name));
+						await new Promise((resolve) => setTimeout(resolve, 20));
+						return [];
+					},
+					findTrigger,
+				});
+
+				expect(result).toMatchObject({ status: "started" });
+				expect(seen).toEqual([["stripe_live"]]);
+				await t.pool.query("DELETE FROM credentials");
+			});
+
 			it("keep the draft from being run when the validator reports problems, which are returned", async () => {
 				const id = await workflowWithDraft();
 				const problems = [{ code: "NO_TRIGGER" }, { code: "UNREACHABLE_NODE" }];

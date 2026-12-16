@@ -194,9 +194,9 @@ const METHODS: Method[] = [
 	},
 	{
 		name: "deleteCredential",
-		call: async (db, f) => status(await db.deleteCredential(f.owner, f.credentialId)),
+		call: async (db, f) => status(await db.deleteCredential(f.owner, f.credentialId, { credentialNamesIn: () => [] })),
 		went: "deleted",
-		refused: (db, f) => db.deleteCredential(f.owner, NOT_AN_ID),
+		refused: (db, f) => db.deleteCredential(f.owner, NOT_AN_ID, { credentialNamesIn: () => [] }),
 	},
 ];
 

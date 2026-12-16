@@ -5,7 +5,10 @@ import { SESSION, definition, edge, id, makeTestApp, node } from "./test-helpers
 
 const VALIDATE = "/api/workflows/validate";
 
-const validate = (body: unknown) => request(makeTestApp().app).post(VALIDATE).set("Cookie", SESSION).send(body as object);
+// The store as far as this route reads it: the user has one credential, for one host (decisions F28, F29).
+const store = { listCredentials: async () => [{ id: id(1), name: "stripe_live", kind: "apiKey", allowedHosts: ["api.stripe.com"], keyId: "k", createdAt: new Date(), updatedAt: new Date() }] } as never;
+
+const validate = (body: unknown) => request(makeTestApp(undefined, { store }).app).post(VALIDATE).set("Cookie", SESSION).send(body as object);
 
 /** Validates a definition that is well-formed and returns the codes the validator reported. */
 async function codesFor(workflow: WorkflowDefinition): Promise<string[]> {
@@ -141,6 +144,9 @@ describe("POST /api/workflows/validate", () => {
 			["INVALID_REFERENCE", definition([trigger, node(2, "end", { config: { output: "{{ nodes.missing.output }}" } })], [edge(1, 1, 2)])],
 			["INVALID_SOURCE_PORT", definition([trigger, node(2, "end")], [edge(1, 1, 2, { from: "true" })])],
 			["INVALID_TARGET_PORT", definition([trigger, node(2, "end")], [edge(1, 1, 2, { to: "left" })])],
+			["CREDENTIAL_NOT_ALLOWED", definition([trigger, node(2, "end", { config: { output: "{{ credentials.stripe_live }}" } })], [edge(1, 1, 2)])],
+			["CREDENTIAL_NOT_FOUND", definition([trigger, node(2, "httpRequest", { config: { url: "https://api.stripe.com", headers: { "X-Key": "{{ credentials.github }}" } } })], [edge(1, 1, 2)])],
+			["CREDENTIAL_HOST_NOT_ALLOWED", definition([trigger, node(2, "httpRequest", { config: { url: "https://api.example.com", headers: { "X-Key": "{{ credentials.stripe_live }}" } } })], [edge(1, 1, 2)])],
 		];
 
 		it.each(cases)("%s", async (code, workflow) => {
@@ -156,8 +162,8 @@ describe("POST /api/workflows/validate", () => {
 
 		it("covers the codes the validator can produce", () => {
 			// The codes are part of the API contract. A new one belongs in the list above.
-			expect(cases.map(([code]) => code)).toHaveLength(16);
-			expect(new Set(cases.map(([code]) => code)).size).toBe(16);
+			expect(cases.map(([code]) => code)).toHaveLength(19);
+			expect(new Set(cases.map(([code]) => code)).size).toBe(19);
 		});
 	});
 

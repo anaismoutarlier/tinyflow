@@ -14,6 +14,7 @@
   },
   "dependencies": {
     "@tinyflow/database": "workspace:*",
+    "@tinyflow/credentials": "workspace:*",
     "@tinyflow/engine": "workspace:*",
     "@tinyflow/expressions": "workspace:*",
     "@tinyflow/nodes": "workspace:*",

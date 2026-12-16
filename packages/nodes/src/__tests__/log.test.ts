@@ -87,6 +87,14 @@ describe("log — message template", () => {
 		expect(logs).toEqual([]);
 	});
 
+	it("refuses a credential in the message: a log record is no place for one (decision F28)", async () => {
+		const logs: unknown[] = [];
+		const error = await runError(logNode, { message: "key {{ credentials.stripe_live }}" }, {}, { context: { logger: { log: (record) => logs.push(record) } } });
+
+		expect(error).toMatchObject({ code: "EXPR_CREDENTIAL_NOT_ALLOWED" });
+		expect(logs).toEqual([]);
+	});
+
 	it("truncates a long message", async () => {
 		const { logs } = await runOk(logNode, { message: "{{ input.text }}" }, { text: "z".repeat(5000) });
 		expect(logs[0].message.length).toBeLessThanOrEqual(LIMITS.logStringLength + 40);

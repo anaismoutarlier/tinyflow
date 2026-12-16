@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { normalizeAllowedHosts, parseHostEntry } from "../hosts.js";
+import { isAllowedDestination, normalizeAllowedHosts, parseHostEntry } from "../hosts.js";
 
 /** The entry as it is stored, or the problem with it. */
 const read = (text: string): string => {
@@ -122,5 +122,49 @@ describe("normalizeAllowedHosts", () => {
 
 	it("has nothing to store for an empty list", () => {
 		expect(normalizeAllowedHosts([])).toEqual({ ok: true, hosts: [] });
+	});
+});
+
+describe("isAllowedDestination", () => {
+	const hosts = ["api.example.com", "files.example.com:8443", "[2001:db8::1]", "xn--bcher-kva.example"];
+	const allowed = (url: string, among: readonly string[] = hosts) => isAllowedDestination(new URL(url), among);
+
+	it.each([
+		"https://api.example.com/v1/charges?limit=3#top",
+		"https://api.example.com:443/",
+		"https://API.Example.COM/",
+		"https://files.example.com:8443/hook",
+		"https://[2001:db8::1]/",
+		"https://[2001:DB8:0:0:0:0:0:1]:443/",
+		"https://bücher.example/",
+	])("accepts %s", (url) => {
+		expect(allowed(url)).toBe(true);
+	});
+
+	it.each([
+		["http", "http://api.example.com/"],
+		["http on the port of https", "http://api.example.com:443/"],
+		["another scheme", "wss://api.example.com/"],
+		["another port", "https://api.example.com:8443/"],
+		["the port of https for a host named with another", "https://files.example.com/"],
+		["another host", "https://example.com/"],
+		["a host below it", "https://v2.api.example.com/"],
+		["a host that ends like it", "https://evilapi.example.com/"],
+		["a host that begins like it", "https://api.example.com.evil.test/"],
+		["the name with a dot at its end", "https://api.example.com./"],
+		["the host as the user of another", "https://api.example.com@evil.test/"],
+		["another address", "https://[2001:db8::2]/"],
+	])("refuses %s", (_what, url) => {
+		expect(allowed(url)).toBe(false);
+	});
+
+	it("accepts every entry that normalizeAllowedHosts stores", () => {
+		const stored = normalizeAllowedHosts(["Files.Example.com:8443", "api.example.com:443", "bücher.example", "[2001:DB8::1]:9000", "192.0.2.7"]);
+
+		expect(stored.ok && stored.hosts.every((entry) => allowed(`https://${entry}/`, stored.hosts))).toBe(true);
+	});
+
+	it("accepts no destination for a credential without hosts", () => {
+		expect(allowed("https://api.example.com/", [])).toBe(false);
 	});
 });

@@ -5,6 +5,7 @@ import {
 	CREDENTIAL_SECRET_MAX_LENGTH,
 	CREDENTIAL_SECRET_MIN_LENGTH,
 	CreateCredentialRequestSchema,
+	CredentialInUseDetailSchema,
 	CredentialKindSchema,
 	CredentialListResponseSchema,
 	CredentialMetadataSchema,
@@ -31,8 +32,20 @@ function issues(schema: { safeParse(value: unknown): unknown }, value: unknown):
 const issuePaths = (schema: { safeParse(value: unknown): unknown }, value: unknown): string[] => issues(schema, value).map((issue) => issue.path.join("."));
 
 describe("ApiErrorCodeSchema", () => {
-	it.each(["CREDENTIAL_NAME_TAKEN", "CREDENTIALS_NOT_CONFIGURED"])("knows %s", (code) => {
+	it.each(["CREDENTIAL_NAME_TAKEN", "CREDENTIALS_NOT_CONFIGURED", "CREDENTIAL_IN_USE"])("knows %s", (code) => {
 		expect(ApiErrorCodeSchema.safeParse(code).success).toBe(true);
+	});
+});
+
+describe("CredentialInUseDetailSchema (decision C11)", () => {
+	const detail = { id: "00000000-0000-4000-8000-000000000001", name: "Orders", version: 3 };
+
+	it("is a workflow and the version that refers to the credential", () => {
+		expect(CredentialInUseDetailSchema.strict().safeParse(detail).success).toBe(true);
+		expect(issuePaths(CredentialInUseDetailSchema, { ...detail, id: "42" })).toEqual(["id"]);
+		expect(issuePaths(CredentialInUseDetailSchema, { ...detail, version: 0 })).toEqual(["version"]);
+		expect(issuePaths(CredentialInUseDetailSchema, { ...detail, version: 1.5 })).toEqual(["version"]);
+		expect(issuePaths(CredentialInUseDetailSchema, { id: detail.id, name: detail.name })).toEqual(["version"]);
 	});
 });
 

@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
 import { randomUUID } from "node:crypto";
-import type { CreateCredentialParams, CredentialRecord } from "../queries.js";
+import type { CreateCredentialParams, CredentialRecord, DeleteCredentialResult } from "../queries.js";
 import { createTestDatabase, seedUser, type TestDatabase } from "../testing.js";
 
 // Integration tests: need a real PostgreSQL. Skipped unless TEST_DATABASE_URL
@@ -9,6 +9,26 @@ const url = process.env.TEST_DATABASE_URL;
 
 const UNKNOWN_ID = "00000000-0000-4000-8000-00000000dead";
 const LOCK_NOT_AVAILABLE = "55P03";
+const NODE = { trigger: "00000000-0000-4000-8000-000000000001", call: "00000000-0000-4000-8000-000000000002" };
+
+/** A definition whose one node refers to these credentials, as a workflow of `id` would. The database does not read it. */
+const graph = (id: string, names: string[], version = 0) => ({
+	schemaVersion: 1,
+	id,
+	version,
+	nodes: [
+		{ id: NODE.trigger, kind: "manualTrigger", config: {}, position: { x: 0, y: 0 } },
+		{ id: NODE.call, kind: "httpRequest", config: { url: "https://api.example.com", headers: Object.fromEntries(names.map((name, i) => [`X-${i}`, `{{ credentials.${name} }}`])) }, position: { x: 200, y: 0 } },
+	],
+	edges: [{ id: "00000000-0000-4000-8000-000000000501", from: { nodeId: NODE.trigger, port: "default" }, to: { nodeId: NODE.call, port: "default" } }],
+});
+
+/** What the engine does for the API: the names a stored definition refers to. */
+const namesIn = (definition: unknown): string[] => [...JSON.stringify(definition).matchAll(/\{\{ credentials\.(\w+) \}\}/g)].map((match) => match[1]);
+
+/** Whether the promise settles within `ms`. */
+const settlesWithin = (promise: Promise<unknown>, ms: number): Promise<boolean> =>
+	Promise.race([promise.then(() => true), new Promise<false>((resolve) => setTimeout(() => resolve(false), ms))]);
 
 /** What the API hands over for a new credential. The database does not look into the sealed secret: any bytes do. */
 const credential = (name: string, rest: Partial<CreateCredentialParams> = {}): CreateCredentialParams => ({
@@ -67,7 +87,26 @@ describe.skipIf(!url)("DatabaseClient and credentials", () => {
 
 	beforeEach(async () => {
 		await t.pool.query("DELETE FROM credentials");
+		await t.pool.query("TRUNCATE workflows CASCADE");
 	});
+
+	const remove = (ownerId: string, credentialId: string, credentialNamesIn = namesIn): Promise<DeleteCredentialResult> =>
+		t.api.db.deleteCredential(ownerId, credentialId, { credentialNamesIn });
+
+	/** A workflow of `owner` whose draft refers to these credentials. */
+	const workflowNaming = async (names: string[], owner = alice, name = "Invoices"): Promise<string> => {
+		const { id } = await t.api.db.createWorkflow(owner, { name, definition: graph(UNKNOWN_ID, names) });
+		return id;
+	};
+	/** Saves a draft that refers to these credentials and publishes it as the next version. */
+	const publishNaming = async (workflowId: string, names: string[], owner = alice): Promise<number> => {
+		const draft = await t.api.db.getDraft(owner, workflowId);
+		if (!draft) throw new Error("no draft");
+		await t.api.db.saveDraft(owner, workflowId, { definition: graph(workflowId, names), revision: draft.revision });
+		const result = await t.api.db.publishDraft<string>(owner, workflowId, { validate: () => [] });
+		if (result.status !== "published") throw new Error(`Expected the draft to be published, got ${result.status}`);
+		return result.version;
+	};
 
 	describe("createCredential", () => {
 		it("writes the credential under the ID it is handed, for the user, and answers it without its secret", async () => {
@@ -247,7 +286,7 @@ describe.skipIf(!url)("DatabaseClient and credentials", () => {
 			const kept = await created(alice, credential("kept"));
 			const gone = await created(alice, credential("gone"));
 
-			expect(await t.api.db.deleteCredential(alice, gone.id)).toEqual({ status: "deleted" });
+			expect(await remove(alice, gone.id)).toEqual({ status: "deleted" });
 
 			expect(await rowOf(gone.id)).toBeUndefined();
 			expect((await t.api.db.listCredentials(alice)).map((entry) => entry.id)).toEqual([kept.id]);
@@ -256,22 +295,225 @@ describe.skipIf(!url)("DatabaseClient and credentials", () => {
 		it("finds nothing to remove the second time, for an ID that does not exist, or for another user's credential", async () => {
 			const own = await created(alice, credential("stripe_live"));
 			const ofBob = await created(bob, credential("github"));
-			await t.api.db.deleteCredential(alice, own.id);
+			await remove(alice, own.id);
 
-			expect(await t.api.db.deleteCredential(alice, own.id)).toEqual({ status: "not_found" });
-			expect(await t.api.db.deleteCredential(alice, UNKNOWN_ID)).toEqual({ status: "not_found" });
-			expect(await t.api.db.deleteCredential(alice, ofBob.id)).toEqual({ status: "not_found" });
+			expect(await remove(alice, own.id)).toEqual({ status: "not_found" });
+			expect(await remove(alice, UNKNOWN_ID)).toEqual({ status: "not_found" });
+			expect(await remove(alice, ofBob.id)).toEqual({ status: "not_found" });
 
 			expect(await rowOf(ofBob.id)).toBeDefined();
 		});
 
 		it("frees the name for a new credential", async () => {
 			const first = await created(alice, credential("stripe_live"));
-			await t.api.db.deleteCredential(alice, first.id);
+			await remove(alice, first.id);
 
 			const second = await created(alice, credential("stripe_live"));
 
 			expect(second.id).not.toBe(first.id);
+		});
+
+		// Decision C11: a credential the latest published version of a workflow refers to stays, unless the workflow is archived.
+		describe("a credential a workflow refers to", () => {
+			it("is kept, and the workflows whose latest version refers to it are answered, by name", async () => {
+				const stripe = await created(alice, credential("stripe_live"));
+				const invoices = await workflowNaming([], alice, "Invoices");
+				const alerts = await workflowNaming([], alice, "Alerts");
+				const other = await workflowNaming([], alice, "Other");
+				await publishNaming(invoices, ["stripe_live"]);
+				await publishNaming(alerts, ["github", "stripe_live"]);
+				await publishNaming(other, ["github"]);
+
+				const result = await remove(alice, stripe.id);
+
+				expect(result).toEqual({
+					status: "in_use",
+					workflows: [
+						{ id: alerts, name: "Alerts", version: 1 },
+						{ id: invoices, name: "Invoices", version: 1 },
+					],
+				});
+				expect(await rowOf(stripe.id)).toBeDefined();
+			});
+
+			it("names the latest version, which is the one that counts", async () => {
+				const stripe = await created(alice, credential("stripe_live"));
+				const invoices = await workflowNaming([]);
+				await publishNaming(invoices, []);
+				await publishNaming(invoices, ["stripe_live"]);
+				await publishNaming(invoices, ["stripe_live"]);
+
+				expect(await remove(alice, stripe.id)).toEqual({ status: "in_use", workflows: [{ id: invoices, name: "Invoices", version: 3 }] });
+			});
+
+			it("is asked about the latest published version of every workflow of the user that is not archived, and nothing else", async () => {
+				const stripe = await created(alice, credential("stripe_live"));
+				const published = await workflowNaming(["stripe_live"]);
+				await publishNaming(published, ["a"]);
+				await publishNaming(published, ["b"]);
+				const draftOnly = await workflowNaming(["stripe_live"], alice, "Draft only");
+				const archived = await workflowNaming([], alice, "Archived");
+				await publishNaming(archived, ["stripe_live"]);
+				await t.api.db.updateWorkflow(alice, archived, { archived: true });
+				const ofBob = await workflowNaming([], bob, "Bob's");
+				await publishNaming(ofBob, ["stripe_live"], bob);
+				const asked: unknown[] = [];
+
+				const result = await remove(alice, stripe.id, (definition) => {
+					asked.push(definition);
+					return namesIn(definition);
+				});
+
+				expect(result).toEqual({ status: "deleted" });
+				expect(asked).toEqual([graph(published, ["b"], 2)]);
+				expect(draftOnly).toBeDefined();
+			});
+
+			it.each([
+				["an older version", async (id: string) => (await publishNaming(id, ["stripe_live"]), await publishNaming(id, []))],
+				["the draft only", async (id: string) => (await publishNaming(id, []), await t.api.db.saveDraft(alice, id, { definition: graph(id, ["stripe_live"]), revision: 2 }))],
+				["an archived workflow", async (id: string) => (await publishNaming(id, ["stripe_live"]), await t.api.db.updateWorkflow(alice, id, { archived: true }))],
+				[
+					"a test run of the draft",
+					async (id: string) => {
+						await t.api.db.saveDraft(alice, id, { definition: graph(id, ["stripe_live"]), revision: 1 });
+						await t.api.db.createTestRun<string>(alice, id, { validate: () => [], findTrigger: () => NODE.trigger });
+					},
+				],
+			])("is removed when only %s refers to it", async (_what, arrange) => {
+				const stripe = await created(alice, credential("stripe_live"));
+				const id = await workflowNaming([]);
+				await arrange(id);
+
+				expect(await remove(alice, stripe.id)).toEqual({ status: "deleted" });
+				expect(await rowOf(stripe.id)).toBeUndefined();
+			});
+
+			it("is removed when a run of the version that refers to it is under way: the run keeps its name, not the row", async () => {
+				const stripe = await created(alice, credential("stripe_live"));
+				const id = await workflowNaming([]);
+				await publishNaming(id, ["stripe_live"]);
+				await t.api.db.startRun(alice, id, { findTrigger: () => NODE.trigger });
+				await publishNaming(id, []);
+
+				expect(await remove(alice, stripe.id)).toEqual({ status: "deleted" });
+			});
+
+			it("tells the name apart from another user's credential of the same name", async () => {
+				const ofAlice = await created(alice, credential("stripe_live"));
+				const ofBob = await created(bob, credential("stripe_live"));
+				const invoices = await workflowNaming([], bob);
+				await publishNaming(invoices, ["stripe_live"], bob);
+
+				expect(await remove(alice, ofAlice.id)).toEqual({ status: "deleted" });
+				expect(await remove(bob, ofBob.id)).toMatchObject({ status: "in_use" });
+			});
+
+			it("is kept when the names cannot be read: the error is passed on", async () => {
+				const stripe = await created(alice, credential("stripe_live"));
+				const id = await workflowNaming([]);
+				await publishNaming(id, []);
+
+				await expect(
+					remove(alice, stripe.id, () => {
+						throw new Error("The stored version cannot be read");
+					}),
+				).rejects.toThrow("The stored version cannot be read");
+
+				expect(await rowOf(stripe.id)).toBeDefined();
+				// The lock went with the transaction.
+				expect(await remove(alice, stripe.id)).toEqual({ status: "deleted" });
+			});
+		});
+	});
+
+	// Decision F29: a publish holds the credentials it names FOR SHARE, a delete takes its row FOR UPDATE.
+	describe("a delete and a publish at the same moment", () => {
+		/** A validator that, once it has locked the credentials, waits to be let go. */
+		function pausingValidator(names: string[]) {
+			let release: () => void = () => {};
+			const released = new Promise<void>((resolve) => (release = resolve));
+			let locked: Promise<CredentialRecord[]> | undefined;
+			const validate = async (_definition: unknown, lockCredentials: (names: readonly string[]) => Promise<CredentialRecord[]>): Promise<string[]> => {
+				locked = lockCredentials(names);
+				const found = await locked;
+				await released;
+				return names.filter((name) => !found.some((record) => record.name === name)).map((name) => `CREDENTIAL_NOT_FOUND:${name}`);
+			};
+			return { validate, release: () => release(), hasLocked: () => locked !== undefined };
+		}
+
+		it("refuses the delete when the publish came first: the delete waits for the publish, then sees the version", async () => {
+			const stripe = await created(alice, credential("stripe_live"));
+			const id = await workflowNaming(["stripe_live"]);
+			const validator = pausingValidator(["stripe_live"]);
+
+			const publishing = t.api.db.publishDraft<string>(alice, id, { validate: validator.validate });
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			expect(validator.hasLocked()).toBe(true);
+
+			const deleting = remove(alice, stripe.id);
+			expect(await settlesWithin(deleting, 200)).toBe(false);
+
+			validator.release();
+			expect(await publishing).toMatchObject({ status: "published", version: 1 });
+			expect(await deleting).toEqual({ status: "in_use", workflows: [{ id, name: "Invoices", version: 1 }] });
+			expect(await rowOf(stripe.id)).toBeDefined();
+		});
+
+		it("refuses the publish when the delete came first: there is no credential left to lock", async () => {
+			const stripe = await created(alice, credential("stripe_live"));
+			const id = await workflowNaming(["stripe_live"]);
+			expect(await remove(alice, stripe.id)).toEqual({ status: "deleted" });
+
+			const validator = pausingValidator(["stripe_live"]);
+			validator.release();
+			const result = await t.api.db.publishDraft<string>(alice, id, { validate: validator.validate });
+
+			expect(result).toEqual({ status: "invalid", errors: ["CREDENTIAL_NOT_FOUND:stripe_live"] });
+			expect((await t.pool.query("SELECT count(*)::int AS n FROM workflow_versions")).rows[0].n).toBe(0);
+		});
+
+		it("makes a publish that names the credential wait while a delete holds its row, and refuses it once the row is gone", async () => {
+			const stripe = await created(alice, credential("stripe_live"));
+			const id = await workflowNaming(["stripe_live"]);
+			const validator = pausingValidator(["stripe_live"]);
+			validator.release();
+
+			// A transaction of the test stands in for the delete between its lock and its commit.
+			const client = await t.pool.connect();
+			try {
+				await client.query("BEGIN");
+				await client.query("SELECT id FROM credentials WHERE id = $1 FOR UPDATE", [stripe.id]);
+
+				const publishing = t.api.db.publishDraft<string>(alice, id, { validate: validator.validate });
+				expect(await settlesWithin(publishing, 200)).toBe(false);
+
+				await client.query("DELETE FROM credentials WHERE id = $1", [stripe.id]);
+				await client.query("COMMIT");
+
+				expect(await publishing).toEqual({ status: "invalid", errors: ["CREDENTIAL_NOT_FOUND:stripe_live"] });
+			} finally {
+				await client.query("ROLLBACK").catch(() => undefined);
+				client.release();
+			}
+		});
+
+		it("lets two publishes that name one credential go on together: both hold it for sharing", async () => {
+			await created(alice, credential("stripe_live"));
+			const first = await workflowNaming(["stripe_live"], alice, "First");
+			const second = await workflowNaming(["stripe_live"], alice, "Second");
+			const validator = pausingValidator(["stripe_live"]);
+
+			const publishing = t.api.db.publishDraft<string>(alice, first, { validate: validator.validate });
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			const other = pausingValidator(["stripe_live"]);
+			other.release();
+
+			expect(await t.api.db.publishDraft<string>(alice, second, { validate: other.validate })).toMatchObject({ status: "published" });
+
+			validator.release();
+			expect(await publishing).toMatchObject({ status: "published" });
 		});
 	});
 });

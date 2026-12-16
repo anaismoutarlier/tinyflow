@@ -15,6 +15,30 @@ export interface ExpressionScope {
 export type PathLookup = { found: true; value: unknown } | { found: false; reason: string };
 
 /**
+ * What `{{ credentials.<name> }}` evaluates to (decision F28): the name of a
+ * credential, and nothing of it. This package never holds a secret. Whoever
+ * accepts a reference asks for the secret where it is sent, and whoever does
+ * not accept one must not pass it on as a value: `renderTemplate` refuses it.
+ *
+ * Turned into text or JSON by mistake, it reads as the reference that was written.
+ */
+export class CredentialReference {
+	constructor(readonly name: string) {}
+
+	toString(): string {
+		return `{{ credentials.${this.name} }}`;
+	}
+
+	toJSON(): string {
+		return this.toString();
+	}
+}
+
+export function isCredentialReference(value: unknown): value is CredentialReference {
+	return value instanceof CredentialReference;
+}
+
+/**
  * Evaluates a parsed expression against a scope.
  *
  * Deliberately strict (decision D4): a missing reference is an error rather
@@ -25,6 +49,9 @@ export type PathLookup = { found: true; value: unknown } | { found: false; reaso
  * The one way out is explicit: `reference ?? default` yields the default when
  * the reference is missing or null. It applies to that reference alone, so a
  * typo anywhere else in the expression still fails.
+ *
+ * A credential is not data: `credentials.<name>` answers a CredentialReference
+ * and reads nothing from the scope.
  */
 export function evaluate(expression: Expression, scope: ExpressionScope): unknown {
 	switch (expression.type) {
@@ -32,6 +59,9 @@ export function evaluate(expression: Expression, scope: ExpressionScope): unknow
 			return expression.value;
 
 		case "path": {
+			// The parser guarantees the shape credentials.<name>, alone in its expression
+			if (expression.root === "credentials") return new CredentialReference(expression.segments[0] as string);
+
 			const lookup = lookupPath(expression, scope);
 			if (!lookup.found) throw missingReference(expression, lookup.reason);
 			return lookup.value;
@@ -103,6 +133,8 @@ export function getPath(value: unknown, segments: readonly PathSegment[], label 
  * is a mistake in the workflow, not optional data, and no default covers it.
  */
 function lookupPath({ root, segments }: PathExpression, scope: ExpressionScope): PathLookup {
+	// Not reached for an expression the parser made: a credential has no default and is not looked up
+	if (root === "credentials") return { found: false, reason: "a credential is not data" };
 	if (root !== "nodes") return getPath(scope[root], segments, root);
 
 	// The parser guarantees the shape nodes.<name>.output…

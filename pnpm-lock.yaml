@@ -329,6 +329,9 @@ importers:
 
   apps/worker:
     dependencies:
+      '@tinyflow/credentials':
+        specifier: workspace:*
+        version: link:../../packages/credentials
       '@tinyflow/database':
         specifier: workspace:*
         version: link:../../packages/database
@@ -460,6 +463,9 @@ importers:
 
   packages/nodes:
     dependencies:
+      '@tinyflow/credentials':
+        specifier: workspace:*
+        version: link:../credentials
       '@tinyflow/engine':
         specifier: workspace:*
         version: link:../engine

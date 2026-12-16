@@ -5,7 +5,7 @@ title: TinyFlow — Database Tables and Relations
 
 # TinyFlow Database Diagram
 
-Every table of the PostgreSQL database, every foreign key between them, every function, and every policy of row-level security, as the database stands after migrations `001_initial.sql` to `012_credentials.sql` (`packages/database/migrations/`).
+Every table of the PostgreSQL database, every foreign key between them, every function, and every policy of row-level security, as the database stands after migrations `001_initial.sql` to `013_credential_for_run.sql` (`packages/database/migrations/`).
 
 > **Keep this file current.** Any change to the database (a new migration, a table, a column, a foreign key, a unique key, a check, an index, a function, a policy) updates this diagram and the tables below it in the same piece of work. The line above names the last migration the file reflects.
 
@@ -232,6 +232,8 @@ Migration 012 makes `credentials` the table a user keeps secrets in. Until then 
 
 Why: [PHASE_4_PLAN.md](PHASE_4_PLAN.md) (decisions F26, F27, and F29) and [system-design.md §12.2](system-design.md) (decisions C1 to C11).
 
+Migration 013 adds one function and nothing else: no table, no column, no key, no index, no policy. `credential_for_run(run_id, name)` hands the worker one credential, with its sealed secret: the one of that name among the credentials of the owner of that run, or no row. The worker's role still has no privilege on `credentials`; the function is its one way to a row of the table, and it needs a run that exists to ask. The API's role cannot call it. The function is described under [Functions](#functions) with the five of migration 007. Why: [PHASE_4_PLAN.md](PHASE_4_PLAN.md) (decision F30) and [system-design.md §12.2](system-design.md) (decisions C5 and C6).
+
 ## Foreign keys
 
 | From | To | On delete | Notes |
@@ -325,7 +327,7 @@ Not enforced by the database: the values of the `status` columns, of `step_attem
 
 ## Functions
 
-The functions of migration 007, the only ones in the schema. The API checks a login and a session before it knows which user it works for; it does both through these functions and has no privilege on `users` or `sessions` itself. A function reaches one row, for the username or the token hash it is given; `sessions_delete_expired` is the exception.
+Six functions: five of migration 007 for the API, one of migration 013 for the worker. The API checks a login and a session before it knows which user it works for; it does both through its functions and has no privilege on `users` or `sessions` itself. The worker has no privilege on `credentials` and gets one credential at a time through its function. A function reaches one row, for the username, the token hash, or the run and the name it is given; `sessions_delete_expired` is the exception.
 
 | Function | Returns | What it does |
 | --- | --- | --- |
@@ -334,14 +336,15 @@ The functions of migration 007, the only ones in the schema. The API checks a lo
 | `session_validate(token_hash text)` | `uuid`: the user, or `NULL` | Finds the session with that hash if it has not expired (`expires_at > now()`) and sets its `last_seen_at`. An expired session is left as it is. |
 | `session_destroy(token_hash text)` | nothing | Deletes the session with that hash, if there is one. |
 | `sessions_delete_expired()` | `integer`: how many | Deletes the expired sessions of every user. Nothing calls it yet outside the tests. |
+| `credential_for_run(run_id uuid, name text)` | `id uuid, owner_id uuid, name text, kind text, allowed_hosts text[], key_id text, encrypted_secret bytea`: one row, or none | The credential of exactly that name among the credentials of the owner of that run, with its sealed secret. No row for a run that does not exist, for a name the owner has no credential of, and for another user's credential of that name. Called by the worker when a step names a credential (`DatabaseClient.credentialForRun`, migration 013). |
 
-The last four are what `SessionStore` (`packages/auth/src/session-store.ts`) calls, one function per method.
+The four session functions are what `SessionStore` (`packages/auth/src/session-store.ts`) calls, one function per method.
 
-All five have the same three properties, and a migration that adds a function gives it the same:
+All six have the same three properties, and a migration that adds a function gives it the same:
 
 - **`SECURITY DEFINER`.** A function runs with the rights of its owner, which is the role the migrations run as and the owner of the tables. That is what lets it read a table its caller cannot.
 - **`search_path` set to the schema of the tables, then `pg_temp`.** The names `users` and `sessions` inside a function mean the tables of this schema, whatever the caller has set and whatever temporary table the caller has made.
-- **`EXECUTE` for `tinyflow_api` only.** PostgreSQL lets every role execute a new function; the migration takes that from `PUBLIC`. The worker's role cannot call any of the five.
+- **`EXECUTE` for one role only.** PostgreSQL lets every role execute a new function; the migration takes that from `PUBLIC` and gives it to the role the function is for: `tinyflow_api` for the five of migration 007, which the worker's role cannot call, and `tinyflow_worker` for `credential_for_run`, which the API's role cannot call (the API seals and never opens).
 
 A token hash is compared as the type of the column (`char(64)`), so that the unique key on `sessions.token_hash` is used. A hash that is longer or shorter than the stored one finds nothing.
 

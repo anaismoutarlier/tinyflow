@@ -12,6 +12,8 @@ function describeNode(node: NodeDefinition): NodeType {
 		category: node.category,
 		ports: { inputs: [...node.ports.inputs], outputs: [...node.ports.outputs] },
 		configSchema,
+		// Where the config may name a credential (decision F28); a kind that states none sends no secret.
+		secretFields: [...(node.secretFields ?? [])],
 		// What the worker applies to a node of this kind that states no policy of its own (decision F42).
 		defaultRetry: node.defaultRetry ?? DEFAULT_RETRY_POLICY,
 	};

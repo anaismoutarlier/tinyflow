@@ -1,9 +1,13 @@
+import { randomUUID } from "node:crypto";
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from "vitest";
+import { readSealingKey, seal } from "@tinyflow/credentials";
+import { generateKeyPair, readOpeningKey } from "@tinyflow/credentials/open";
 import { FencingError } from "@tinyflow/database";
 import { assertWorkerSeesEveryRow, createTestDatabase, expireLease, seedRun, seedWorkflowVersion, type TestDatabase } from "@tinyflow/database/testing";
 import { NodeRegistry, REDACTED } from "@tinyflow/engine";
-import { registerBuiltinNodes } from "@tinyflow/nodes";
+import { createHttpRequestNode, registerBuiltinNodes } from "@tinyflow/nodes";
 import type { NodeDefinition, NodeExecutionContext, NodeLogRecord, WorkflowDefinition, WorkflowNode } from "@tinyflow/schemas";
+import { json, startHttpsTestServer, type HttpsTestServer } from "./https-test-server.js";
 import { RETRYING, failure, fakeNode, id, workflow } from "./test-helpers.js";
 import { WorkflowWorker, type WorkerLogEntry, type WorkerOptions, type WorkerStore } from "../worker.js";
 
@@ -82,6 +86,7 @@ describe.skipIf(!url)("worker against PostgreSQL", { timeout: 30_000 }, () => {
 		failStep: (params) => t.worker.db.failStep(params),
 		parkStep: (params) => t.worker.db.parkStep(params),
 		appendStepLogs: (stepExecutionId, attemptNo, records) => t.worker.db.appendStepLogs(stepExecutionId, attemptNo, records),
+		credentialForRun: (runId, name) => t.worker.db.credentialForRun(runId, name),
 		...methods,
 	});
 
@@ -1661,6 +1666,131 @@ describe.skipIf(!url)("worker against PostgreSQL", { timeout: 30_000 }, () => {
 				{ node: 2, attempt: 1, source: "node", level: "info", message: "the record after it", data: null },
 			]);
 			expect(workerLogs).toEqual([]);
+		});
+	});
+
+	// Decisions C3, C5, C11, F30: the credential of a step is the one of its name among the credentials of the owner of the run, found when the step runs.
+	describe("credentials", () => {
+		const SECRET = "sk_live_51Hq8dK2eZvKYlo2C";
+		const REFERENCE = "{{ credentials.stripe_live }}";
+
+		let server: HttpsTestServer;
+		let keys: { opening: ReturnType<typeof readOpeningKey>; sealing: ReturnType<typeof readSealingKey> };
+
+		beforeAll(async () => {
+			// The server of the tests has a self-signed certificate: this process accepts it.
+			process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+			server = await startHttpsTestServer();
+			const pair = generateKeyPair();
+			keys = { opening: readOpeningKey(pair.privateKey), sealing: readSealingKey(pair.publicKey) };
+		});
+
+		afterAll(async () => {
+			await server.close();
+			delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+		});
+
+		beforeEach(async () => {
+			server.reset();
+			await t.pool.query("DELETE FROM credentials");
+		});
+
+		/** trigger → httpRequest → end: a call of the server of the tests with the credential in a header. */
+		const callingFlow = (headers: Record<string, string> = { Authorization: `Bearer ${REFERENCE}` }): WorkflowDefinition =>
+			workflow(
+				[
+					{ n: 1, kind: "manualTrigger" },
+					{ n: 2, kind: "httpRequest", config: { url: server.url("/charges"), headers } },
+					{ n: 3, kind: "end" },
+				],
+				[
+					[1, "default", 2],
+					[2, "default", 3],
+				],
+			);
+
+		/** A credential of this user, sealed as the API seals one, for the server of the tests. */
+		async function credentialOf(ownerId: string, name = "stripe_live"): Promise<string> {
+			const credentialId = randomUUID();
+			const identity = { id: credentialId, ownerId, name, kind: "apiKey" as const, allowedHosts: [server.host] };
+			const envelope = seal(keys.sealing, identity, { apiKey: SECRET });
+			const result = await t.api.db.createCredential(ownerId, { id: credentialId, name, kind: "apiKey", allowedHosts: [server.host], ...envelope });
+			if (result.status !== "created") throw new Error(`Expected the credential to be created, got ${result.status}`);
+			return credentialId;
+		}
+
+		const httpNode = () => createHttpRequestNode({ allowedPrivateHosts: [server.host] });
+
+		const stepOf = async (runId: string, n: number) =>
+			(await t.pool.query("SELECT status, input_json, output_json FROM step_executions WHERE run_id = $1 AND node_id = $2", [runId, id(n)])).rows[0];
+
+		it("sends the credential of the owner of the run, and stores the reference, the output, and the logs without the secret", async () => {
+			server.handle((request, response) => json(response, 200, { got: request.headers.authorization }));
+			const runId = await startRun(callingFlow(), { order: 7 });
+			await credentialOf(await ownerOf(runId));
+			const { worker, nodeLogs } = makeWorker({ nodes: [httpNode()], credentialsKey: keys.opening });
+
+			expect(await runUntilOver(worker, runId)).toBe("succeeded");
+
+			expect(server.requests.map((request) => request.headers.authorization)).toEqual([`Bearer ${SECRET}`]);
+			const step = await stepOf(runId, 2);
+			expect(step.output_json).toMatchObject({ body: { got: `Bearer ${REDACTED}` } });
+			// What was stored of the run says nothing of the secret: the definition keeps the reference, the steps and the logs hold none of it.
+			const stored = await t.pool.query("SELECT definition_json FROM workflow_versions WHERE id = (SELECT workflow_version_id FROM runs WHERE id = $1)", [runId]);
+			expect(JSON.stringify(stored.rows[0].definition_json)).toContain(REFERENCE);
+			const steps = await t.pool.query("SELECT input_json, output_json FROM step_executions WHERE run_id = $1", [runId]);
+			const logs = await t.pool.query("SELECT message, data FROM step_logs WHERE run_id = $1", [runId]);
+			const attempts = await t.pool.query("SELECT error FROM step_attempts WHERE step_execution_id IN (SELECT id FROM step_executions WHERE run_id = $1)", [runId]);
+			expect(JSON.stringify([steps.rows, logs.rows, attempts.rows, nodeLogs])).not.toContain(SECRET);
+		});
+
+		it("does not find another user's credential of the same name: the step fails, naming the credential", async () => {
+			const runId = await startRun(callingFlow(), {});
+			const somebodyElse = await ownerOf(await startRun(callingFlow(), {}));
+			await credentialOf(somebodyElse);
+			const { worker } = makeWorker({ nodes: [httpNode()], credentialsKey: keys.opening });
+
+			expect(await runUntilOver(worker, runId)).toBe("failed");
+
+			const attempt = (await t.pool.query("SELECT error_code, error_category, error FROM step_attempts WHERE step_execution_id = (SELECT id FROM step_executions WHERE run_id = $1 AND node_id = $2)", [runId, id(2)])).rows[0];
+			expect(attempt).toMatchObject({ error_code: "CREDENTIAL_NOT_FOUND", error_category: "configuration" });
+			expect(attempt.error).toContain("credentials.stripe_live");
+			expect(server.requests).toEqual([]);
+		});
+
+		it("fails the step of a run whose credential was deleted in the meantime, naming it", async () => {
+			const runId = await startRun(callingFlow(), {});
+			const credentialId = await credentialOf(await ownerOf(runId));
+			// The rule of C11 holds a credential for a published version that names it; here the version was seeded around the API, so nothing holds it.
+			expect(await t.api.db.deleteCredential(await ownerOf(runId), credentialId, { credentialNamesIn: () => [] })).toEqual({ status: "deleted" });
+			const { worker } = makeWorker({ nodes: [httpNode()], credentialsKey: keys.opening });
+
+			expect(await runUntilOver(worker, runId)).toBe("failed");
+
+			const attempt = (await t.pool.query("SELECT error_code, error FROM step_attempts WHERE step_execution_id = (SELECT id FROM step_executions WHERE run_id = $1 AND node_id = $2)", [runId, id(2)])).rows[0];
+			expect(attempt.error_code).toBe("CREDENTIAL_NOT_FOUND");
+			expect(attempt.error).toContain("credentials.stripe_live");
+		});
+
+		it("lets a payload shaped like a reference choose no credential: it is sent as the text it is", async () => {
+			const runId = await startRun(callingFlow({ "X-Echo": "{{ trigger.token }}" }), { token: REFERENCE });
+			const { worker } = makeWorker({ nodes: [httpNode()], credentialsKey: keys.opening });
+
+			expect(await runUntilOver(worker, runId)).toBe("succeeded");
+
+			expect(server.requests[0].headers["x-echo"]).toBe(REFERENCE);
+			expect((await stepOf(runId, 2)).input_json).toEqual({ token: REFERENCE });
+		});
+
+		it("fails the step without a key, and the worker goes on with the next job (decision F26)", async () => {
+			const runId = await startRun(callingFlow(), {});
+			await credentialOf(await ownerOf(runId));
+			const { worker, workerLogs } = makeWorker({ nodes: [httpNode()] });
+
+			expect(await runUntilOver(worker, runId)).toBe("failed");
+
+			expect(workerLogs.find((entry) => entry.message === "Step failed")).toMatchObject({ errorCode: "CREDENTIALS_NOT_CONFIGURED", errorCategory: "configuration" });
+			expect(server.requests).toEqual([]);
 		});
 	});
 });

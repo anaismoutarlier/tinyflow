@@ -1,7 +1,7 @@
 import { Router, type Request } from "express";
 import { z } from "zod";
-import type { DatabaseClient, VersionListEntry, WorkflowListEntry, WorkflowRecord } from "@tinyflow/database";
-import { validateWorkflow, type NodeRegistry } from "@tinyflow/engine";
+import type { CredentialRecord, DatabaseClient, LockCredentials, VersionListEntry, WorkflowListEntry, WorkflowRecord } from "@tinyflow/database";
+import { findCredentialNames, validateWorkflow, type NodeRegistry } from "@tinyflow/engine";
 import {
 	CreateWorkflowRequestSchema,
 	EmptyRequestSchema,
@@ -14,10 +14,12 @@ import {
 	VersionNumberSchema,
 	WorkflowDefinitionSchema,
 	type DraftConflictDetail,
+	type KnownCredential,
 	type SaveDraftResponse,
 	type ValidateWorkflowResponse,
 	type ValidationIssue,
 	type VersionListResponse,
+	type WorkflowDefinition,
 	type VersionSummary,
 	type WorkflowListResponse,
 	type WorkflowMetadata,
@@ -99,20 +101,42 @@ export function createWorkflowsRouter({ registry, store }: WorkflowsRouterOption
 
 	router.param("id", uuidParam);
 
+	const known = (credentials: CredentialRecord[]): KnownCredential[] => credentials.map(({ name, allowedHosts }) => ({ name, allowedHosts }));
+
 	/**
-	 * What keeps a stored draft from being published. Every draft was parsed
-	 * when it was saved, so one that does not parse now is not the caller's
-	 * mistake: the error is not caught here and becomes a 500.
+	 * Validates a definition against the user's credentials as well (decisions
+	 * C4, F28): a credential it names must be the user's, and a URL written out
+	 * must be one of that credential's hosts. The credentials are read only
+	 * when the definition names one; most do not.
 	 */
-	const validateStored = (stored: unknown): ValidateWorkflowResponse => validateWorkflow(WorkflowDefinitionSchema.parse(stored), registry);
+	const validateFor = async (userId: string, definition: WorkflowDefinition): Promise<ValidateWorkflowResponse> => {
+		const credentials = findCredentialNames(definition).length > 0 ? known(await store.listCredentials(userId)) : [];
+		return validateWorkflow(definition, registry, { credentials });
+	};
+
+	/**
+	 * What keeps a stored draft from being published or run: the same checks,
+	 * with the credentials it names locked in the transaction of the publish
+	 * (decision F29), so that none of them is deleted before the version is
+	 * written. Every draft was parsed when it was saved, so one that does not
+	 * parse now is not the caller's mistake: the error is not caught here and
+	 * becomes a 500.
+	 */
+	const validateStored = async (stored: unknown, lockCredentials: LockCredentials): Promise<WorkflowValidationError[]> => {
+		const definition = WorkflowDefinitionSchema.parse(stored);
+		const credentials = known(await lockCredentials(findCredentialNames(definition)));
+		return validateWorkflow(definition, registry, { credentials }).errors;
+	};
 
 	// Validates a definition that is not saved anywhere. A body of the wrong
 	// shape is a 400; structural errors are the answer, so they come with a 200.
-	router.post("/workflows/validate", (req, res) => {
-		const { definition } = parseBody(ValidateWorkflowRequestSchema, req.body);
-		const result: ValidateWorkflowResponse = validateWorkflow(definition, registry);
-		res.json(result);
-	});
+	router.post(
+		"/workflows/validate",
+		asyncHandler(async (req, res) => {
+			const { definition } = parseBody(ValidateWorkflowRequestSchema, req.body);
+			res.json(await validateFor(userOf(req), definition));
+		}),
+	);
 
 	router.get(
 		"/workflows",
@@ -224,7 +248,7 @@ export function createWorkflowsRouter({ registry, store }: WorkflowsRouterOption
 			const draft = await store.getDraft(userOf(req), req.params.id);
 			if (!draft) throw workflowNotFound();
 
-			res.json(validateStored(draft.definition));
+			res.json(await validateFor(userOf(req), WorkflowDefinitionSchema.parse(draft.definition)));
 		}),
 	);
 
@@ -239,7 +263,7 @@ export function createWorkflowsRouter({ registry, store }: WorkflowsRouterOption
 
 			const result = await store.publishDraft<WorkflowValidationError>(userOf(req), req.params.id, {
 				revision,
-				validate: (stored) => validateStored(stored).errors,
+				validate: validateStored,
 			});
 
 			switch (result.status) {
@@ -353,7 +377,7 @@ export function createWorkflowsRouter({ registry, store }: WorkflowsRouterOption
 				revision,
 				payload,
 				idempotencyKey,
-				validate: (stored) => validateStored(stored).errors,
+				validate: validateStored,
 				findTrigger: (stored) => triggerOf(stored).id,
 			});
 

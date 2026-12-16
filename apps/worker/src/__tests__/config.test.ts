@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
-import { allowedPrivateHostsFrom, attemptTimeoutMsFrom, concurrencyFrom, maxAbandonedAttemptsFrom, runLifetimeMsFrom, shutdownGraceMsFrom } from "../config.js";
+import { generateKeyPair } from "@tinyflow/credentials/open";
+import { allowedPrivateHostsFrom, attemptTimeoutMsFrom, concurrencyFrom, credentialsKeyFrom, maxAbandonedAttemptsFrom, runLifetimeMsFrom, shutdownGraceMsFrom } from "../config.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -105,4 +106,28 @@ describe("allowedPrivateHostsFrom", () => {
 			expect(() => allowedPrivateHostsFrom({ HTTP_ALLOWED_PRIVATE_HOSTS: `localhost:8080,${value}` })).toThrow(/HTTP_ALLOWED_PRIVATE_HOSTS/);
 		},
 	);
+});
+
+describe("credentialsKeyFrom", () => {
+	it.each([[undefined], [""], ["  "]])("is no key for %j: the worker starts, and a step that names a credential fails (decision F26)", (value) => {
+		expect(credentialsKeyFrom({ CREDENTIALS_PRIVATE_KEY: value })).toBeNull();
+	});
+
+	it("reads the private key the setup wizard prints, with spaces around it", () => {
+		const pair = generateKeyPair();
+
+		const key = credentialsKeyFrom({ CREDENTIALS_PRIVATE_KEY: ` ${pair.privateKey}\n` });
+
+		expect(key).not.toBeNull();
+		expect(key?.keyId).toMatch(/^[0-9a-f]{16}$/);
+	});
+
+	it.each([
+		["text that is no key", "not-a-key"],
+		["the public key", generateKeyPair().publicKey],
+		["a PEM header", "-----BEGIN PRIVATE KEY-----"],
+	])("refuses %s, naming the variable and never repeating the value", (_what, value) => {
+		expect(() => credentialsKeyFrom({ CREDENTIALS_PRIVATE_KEY: value })).toThrow(/^CREDENTIALS_PRIVATE_KEY /);
+		expect(() => credentialsKeyFrom({ CREDENTIALS_PRIVATE_KEY: value })).not.toThrow(new RegExp(value.slice(0, 12).replace(/[-]/g, "\\-")));
+	});
 });

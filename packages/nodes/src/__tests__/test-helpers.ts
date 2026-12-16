@@ -30,6 +30,8 @@ export async function runNode<TConfig>(node: NodeDefinition<TConfig>, config: un
 		signal: new AbortController().signal,
 		scope: { input, trigger: options.trigger ?? {}, nodes: options.nodes ?? {} },
 		logger: { log: (record) => logs.push(record) },
+		// A test that names a credential hands over a resolver of its own.
+		credentials: { resolve: (name) => Promise.reject(new Error(`This test has no credential named ${name}`)) },
 		...options.context,
 	};
 

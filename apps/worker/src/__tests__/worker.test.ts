@@ -14,12 +14,16 @@ import {
 	type ParkStepParams,
 	type ParkStepResult,
 	type RenewedLease,
+	type RunCredential,
 	type StepContext,
 	type StepLogInput,
 } from "@tinyflow/database";
-import { NodeRegistry } from "@tinyflow/engine";
+import { readSealingKey, seal } from "@tinyflow/credentials";
+import { generateKeyPair, readOpeningKey, type OpeningKey } from "@tinyflow/credentials/open";
+import { NodeRegistry, REDACTED } from "@tinyflow/engine";
 import { createHttpRequestNode, registerBuiltinNodes } from "@tinyflow/nodes";
-import type { NodeDefinition, NodeExecutionContext, NodeLogRecord, RetryPolicy, WorkflowDefinition, WorkflowNode } from "@tinyflow/schemas";
+import { json, startHttpsTestServer, type HttpsTestServer } from "./https-test-server.js";
+import type { NodeDefinition, NodeExecutionContext, NodeLogRecord, NodeResult, RetryPolicy, WorkflowDefinition, WorkflowNode } from "@tinyflow/schemas";
 import { RETRYING, failure, fakeNode, id, workflow } from "./test-helpers.js";
 import { WorkflowWorker, type WorkerLogEntry, type WorkerOptions, type WorkerStore } from "../worker.js";
 
@@ -75,6 +79,11 @@ class FakeStore implements WorkerStore {
 	/** How often a batch was to be written, the ones that failed included. */
 	logWrites = 0;
 
+	/** The credentials of the owner of the run, as the function of migration 013 would answer them. */
+	credentials: RunCredential[] = [];
+	/** What was asked of `credentialForRun`, in order. */
+	credentialAsks: Array<{ runId: string; name: string }> = [];
+
 	constructor(public context: StepContext) {}
 
 	async claimJob(): Promise<Job | null> {
@@ -123,6 +132,12 @@ class FakeStore implements WorkerStore {
 		this.logWrites++;
 		if (this.errors.appendStepLogs) throw this.errors.appendStepLogs;
 		this.logged.push({ stepExecutionId, attemptNo, records });
+	}
+
+	async credentialForRun(runId: string, name: string): Promise<RunCredential | null> {
+		this.credentialAsks.push({ runId, name });
+		if (this.errors.credentialForRun) throw this.errors.credentialForRun;
+		return this.credentials.find((credential) => credential.name === name) ?? null;
 	}
 }
 
@@ -2194,5 +2209,290 @@ describe("WorkflowWorker — the HTTP Request node (decisions F14, F17, and F46)
 		await once.worker.runOnce();
 
 		expect(once.store.failed[0]).toMatchObject({ errorCategory: "server_error", retryDelayMs: undefined });
+	});
+});
+
+describe("WorkflowWorker — credentials (decisions C3 to C8, F26, F30)", () => {
+	const SECRET = "sk_live_51Hq8dK2eZvKYlo2C";
+	const REFERENCE = "{{ credentials.stripe_live }}";
+
+	let server: HttpsTestServer;
+	let node: NodeDefinition;
+	let keys: { opening: OpeningKey; sealing: ReturnType<typeof readSealingKey> };
+	let otherKeys: { opening: OpeningKey; sealing: ReturnType<typeof readSealingKey> };
+
+	const makeKeys = () => {
+		const pair = generateKeyPair();
+		return { opening: readOpeningKey(pair.privateKey), sealing: readSealingKey(pair.publicKey) };
+	};
+
+	/** A credential of the run's owner, sealed for these hosts (the server's by default) and this secret. */
+	const sealed = (allowedHosts: string[] = [server.host], secret = SECRET, sealWith = keys, name = "stripe_live", changed: Partial<RunCredential> = {}): RunCredential => {
+		const identity = { id: id(700), ownerId: "user-1", name, kind: "apiKey" as const, allowedHosts };
+		const envelope = seal(sealWith.sealing, identity, { apiKey: secret });
+		return { ...identity, keyId: envelope.keyId, encryptedSecret: envelope.encryptedSecret, ...changed };
+	};
+
+	beforeAll(async () => {
+		// The server of the tests has a self-signed certificate: this process accepts it. The worker under test is not told anything.
+		process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+		server = await startHttpsTestServer();
+		node = createHttpRequestNode({ allowedPrivateHosts: [server.host, server.otherHost] });
+		keys = makeKeys();
+		otherKeys = makeKeys();
+	});
+
+	afterAll(async () => {
+		await server.close();
+		delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+	});
+
+	beforeEach(() => {
+		server.reset();
+	});
+
+	/** trigger → httpRequest (with this config) → end, with the worker holding the key unless told otherwise. */
+	const calling = (config: Record<string, unknown>, credentials: RunCredential[] = [sealed()], options: Partial<SetupOptions> = {}) => {
+		const made = setup({
+			definition: workflow(
+				[
+					{ n: 1, kind: "manualTrigger", name: "start" },
+					{ n: 2, kind: "httpRequest", name: "call", config },
+					{ n: 3, kind: "end" },
+				],
+				[
+					[1, "default", 2],
+					[2, "default", 3],
+				],
+			),
+			node: 2,
+			input: { order: 7 },
+			outputs: [[1, { order: 7 }]],
+			extraNodes: [node],
+			worker: { credentialsKey: keys.opening },
+			...options,
+		});
+		made.store.credentials = credentials;
+		return made;
+	};
+
+	const authorization = { Authorization: `Bearer ${REFERENCE}` };
+
+	it("sends the secret in the header to one of the credential's hosts, and stores nothing of it", async () => {
+		const { store, worker, nodeLogs } = calling({ url: server.url("/charges"), headers: authorization });
+
+		await worker.runOnce();
+
+		expect(store.failed).toEqual([]);
+		expect(server.requests.map((request) => request.headers.authorization)).toEqual([`Bearer ${SECRET}`]);
+		expect(store.credentialAsks).toEqual([{ runId: "run-1", name: "stripe_live" }]);
+		expect(JSON.stringify([store.completed, store.logged, nodeLogs])).not.toContain(SECRET);
+		// The definition keeps the reference as it was written (decision C3); nothing resolves it in place.
+		expect(JSON.stringify(store.context.definition)).toContain(REFERENCE);
+	});
+
+	it("scrubs the secret from the output and the logs of a step whose other side echoes it", async () => {
+		server.handle((request, response) => json(response, 200, { got: request.headers.authorization }, { "x-echo": String(request.headers.authorization) }));
+		const { store, worker, nodeLogs } = calling({ url: server.url("/echo"), headers: authorization });
+
+		await worker.runOnce();
+
+		expect(store.completed[0].output).toMatchObject({ status: 200, body: { got: `Bearer ${REDACTED}` }, headers: { "x-echo": `Bearer ${REDACTED}` } });
+		expect(JSON.stringify([store.completed, store.logged, nodeLogs])).not.toContain(SECRET);
+	});
+
+	it.each([
+		["another host", () => ({ url: `https://${server.otherHost}/charges`, hosts: [server.host], named: server.otherHost })],
+		["another port", () => ({ url: server.url("/charges"), hosts: [`127.0.0.1:${server.port + 1}`], named: server.host })],
+		["http", () => ({ url: `http://${server.host}/charges`, hosts: [server.host], named: "https" })],
+	])("refuses %s, fails the step for good, names the credential and sends nothing", async (_what, make) => {
+		const { url, hosts, named } = make();
+		const { store, worker } = calling({ url, headers: authorization }, [sealed(hosts)]);
+
+		await worker.runOnce();
+
+		expect(store.failed[0]).toMatchObject({ errorCode: "CREDENTIAL_HOST_NOT_ALLOWED", errorCategory: "refused", retryDelayMs: undefined });
+		expect(store.failed[0].error).toContain("credentials.stripe_live");
+		expect(store.failed[0].error).toContain(named);
+		expect(store.failed[0].error).not.toContain(SECRET);
+		expect(server.requests).toEqual([]);
+	});
+
+	it("keeps the secret across a redirect to a second host of the credential, asking the store once", async () => {
+		server.handle((request, response) => {
+			if (request.url === "/start") {
+				response.writeHead(302, { location: `https://${server.otherHost}/there` });
+				response.end();
+				return;
+			}
+			json(response, 200, { host: request.headers.host });
+		});
+		const { store, worker } = calling({ url: server.url("/start"), headers: authorization }, [sealed([server.host, server.otherHost])]);
+
+		await worker.runOnce();
+
+		expect(store.failed).toEqual([]);
+		expect(server.requests.map((request) => [request.headers.host, request.headers.authorization])).toEqual([
+			[server.host, `Bearer ${SECRET}`],
+			[server.otherHost, `Bearer ${SECRET}`],
+		]);
+		expect(store.credentialAsks).toHaveLength(1);
+	});
+
+	it("does not follow a redirect to a host the credential is not for, and fails the step naming it", async () => {
+		server.handle((request, response) => {
+			response.writeHead(302, { location: `https://${server.otherHost}/there` });
+			response.end();
+		});
+		const { store, worker } = calling({ url: server.url("/start"), headers: authorization });
+
+		await worker.runOnce();
+
+		expect(store.failed[0]).toMatchObject({ errorCode: "CREDENTIAL_HOST_NOT_ALLOWED", errorCategory: "refused" });
+		expect(store.failed[0].error).toContain(server.otherHost);
+		expect(server.requests).toHaveLength(1);
+	});
+
+	it("fails the step for good without a key, and asks the store for nothing (decision F26)", async () => {
+		const { store, worker } = calling({ url: server.url("/charges"), headers: authorization }, [sealed()], { worker: { credentialsKey: null } });
+
+		await worker.runOnce();
+
+		expect(store.failed[0]).toMatchObject({ errorCode: "CREDENTIALS_NOT_CONFIGURED", errorCategory: "configuration", retryDelayMs: undefined });
+		expect(store.failed[0].error).toContain("credentials.stripe_live");
+		expect(store.credentialAsks).toEqual([]);
+		expect(server.requests).toEqual([]);
+	});
+
+	it("fails the step for good when the owner of the run has no credential of the name", async () => {
+		const { store, worker } = calling({ url: server.url("/charges"), headers: authorization }, []);
+
+		await worker.runOnce();
+
+		expect(store.failed[0]).toMatchObject({ errorCode: "CREDENTIAL_NOT_FOUND", errorCategory: "configuration", retryDelayMs: undefined });
+		expect(store.failed[0].error).toContain("credentials.stripe_live");
+		expect(server.requests).toEqual([]);
+	});
+
+	it("fails the step for good when the credential is sealed for another key (decision F26)", async () => {
+		const { store, worker } = calling({ url: server.url("/charges"), headers: authorization }, [sealed([server.host], SECRET, otherKeys)]);
+
+		await worker.runOnce();
+
+		expect(store.failed[0]).toMatchObject({ errorCode: "CREDENTIAL_KEY_MISMATCH", errorCategory: "configuration", retryDelayMs: undefined });
+		expect(store.failed[0].error).not.toContain(SECRET);
+		expect(server.requests).toEqual([]);
+	});
+
+	it("fails the step for good when the row is not the one that was sealed", async () => {
+		const tampered = sealed(["evil.example"], SECRET, keys, "stripe_live", { allowedHosts: [server.host] });
+		const { store, worker } = calling({ url: server.url("/charges"), headers: authorization }, [tampered]);
+
+		await worker.runOnce();
+
+		expect(store.failed[0]).toMatchObject({ errorCode: "CREDENTIAL_UNREADABLE", errorCategory: "configuration" });
+		expect(server.requests).toEqual([]);
+	});
+
+	it("tries the step again when the lookup itself fails, as for any failure of the network", async () => {
+		const { store, worker } = calling({ url: server.url("/charges"), headers: authorization });
+		store.errors.credentialForRun = new Error("connection terminated");
+
+		await worker.runOnce();
+
+		expect(store.failed[0]).toMatchObject({ errorCode: "CREDENTIAL_LOOKUP_FAILED", errorCategory: "network" });
+		expect(store.failed[0].retryDelayMs).toEqual(expect.any(Number));
+		expect(server.requests).toEqual([]);
+	});
+
+	it("sends a reference that arrives as data as the text it is, and asks the store for nothing", async () => {
+		// A payload shaped like a reference (a webhook could send one) chooses no credential.
+		const { store, worker } = calling({ url: server.url("/echo"), headers: { "X-Echo": "{{ input.text }}" } }, [sealed()], { input: { text: REFERENCE } });
+
+		await worker.runOnce();
+
+		expect(store.failed).toEqual([]);
+		expect(server.requests[0].headers["x-echo"]).toBe(REFERENCE);
+		expect(store.credentialAsks).toEqual([]);
+	});
+
+	it("asks the store for nothing when the step names no credential", async () => {
+		const { store, worker } = calling({ url: server.url("/charges"), headers: { Authorization: "Bearer written-out" } });
+
+		await worker.runOnce();
+
+		expect(store.failed).toEqual([]);
+		expect(store.credentialAsks).toEqual([]);
+	});
+
+	describe("what a node does with a secret it was handed", () => {
+		/** A node of the kind httpRequest that asks for the credential and then does as told with the secret. */
+		const using = (then: (secret: string, context: NodeExecutionContext) => Promise<NodeResult>) =>
+			fakeNode(async (_config, _input, context) => then(await context.credentials.resolve("stripe_live", new URL("https://api.stripe.com/v1")), context), { defaultRetry: RETRYING });
+
+		const run = (execute: NodeDefinition) => {
+			const made = setupFake(execute.execute, { worker: { credentialsKey: keys.opening } });
+			made.store.credentials = [sealed(["api.stripe.com"])];
+			return made;
+		};
+
+		it("scrubs it from the output, keys included", async () => {
+			const { store, worker } = run(using(async (secret) => ({ type: "success", output: { token: secret, list: [`x ${secret} y`], [secret]: 1 }, selectedPort: "default" })));
+
+			await worker.runOnce();
+
+			expect(store.completed[0].output).toEqual({ token: REDACTED, list: [`x ${REDACTED} y`], [REDACTED]: 1 });
+		});
+
+		it("scrubs it from the message and the data of every record the node logs, on stdout and in the log of the step", async () => {
+			const { store, worker, nodeLogs } = run(
+				using(async (secret, context) => {
+					context.logger.log({ level: "info", message: `token ${secret}`, data: { token: secret, list: [secret] }, runId: context.runId, nodeId: context.nodeId, attempt: context.attempt });
+					return { type: "success", output: null, selectedPort: "default" };
+				}),
+			);
+
+			await worker.runOnce();
+
+			expect(nodeLogs).toEqual([expect.objectContaining({ message: `token ${REDACTED}`, data: { token: REDACTED, list: [REDACTED] } })]);
+			const stored = store.logged.flatMap((batch) => batch.records).filter((record) => record.source === "node");
+			expect(stored).toEqual([expect.objectContaining({ message: `token ${REDACTED}`, data: { token: REDACTED, list: [REDACTED] } })]);
+			expect(JSON.stringify([nodeLogs, store.logged])).not.toContain(SECRET);
+		});
+
+		it("scrubs it from the error of a step that fails, wherever the failure is written", async () => {
+			const { store, worker, workerLogs } = run(
+				using(async (secret) => {
+					throw failure("HTTP_ERROR_STATUS", "client_error", `POST api.stripe.com answered 401: the key ${secret} was refused`);
+				}),
+			);
+
+			await worker.runOnce();
+
+			expect(store.failed[0]).toMatchObject({ errorCode: "HTTP_ERROR_STATUS", errorCategory: "client_error", error: `POST api.stripe.com answered 401: the key ${REDACTED} was refused` });
+			expect(JSON.stringify([store.failed, store.logged, workerLogs])).not.toContain(SECRET);
+		});
+
+		it("scrubs a secret before the message is cut to its stored length, so the cut leaves nothing of it", async () => {
+			// Cut first, the message would end seven characters into the secret.
+			const { store, worker } = run(
+				using(async (secret) => {
+					throw new Error(`${"x".repeat(980)} ${secret} ${"y".repeat(100)}`);
+				}),
+			);
+
+			await worker.runOnce();
+
+			expect(store.failed[0].error).toContain("…[truncated]");
+			expect(store.failed[0].error).not.toContain(SECRET.slice(0, 4));
+		});
+
+		it("scrubs it from the output of a step that waits", async () => {
+			const { store, worker } = run(using(async (secret) => ({ type: "wait", output: { token: secret }, delayMs: 1000 })));
+
+			await worker.runOnce();
+
+			expect(store.parked[0].output).toEqual({ token: REDACTED });
+		});
 	});
 });

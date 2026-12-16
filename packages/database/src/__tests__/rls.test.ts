@@ -413,6 +413,21 @@ describe.skipIf(!url)("row-level security", () => {
 				const removed = await stated(t.worker.pool, null, (client) => client.query("DELETE FROM jobs"));
 				expect(removed.rowCount).toBe(ROWS);
 			});
+
+			// Migration 013: the one way of the worker's role to a credential, whatever the policies say of the table.
+			it("takes the credential of the owner of a run through the function, with no user stated and with one, and reaches no row of the table", async () => {
+				const runs = (await t.pool.query<{ run_id: string; owner_id: string; name: string }>("SELECT r.id AS run_id, r.owner_id, c.name FROM runs r JOIN credentials c ON c.owner_id = r.owner_id ORDER BY r.owner_id")).rows;
+				expect(runs.map((row) => row.owner_id)).toEqual([alice, bob, bob].sort());
+
+				for (const { run_id, owner_id, name } of runs) {
+					const found = (await t.worker.pool.query("SELECT owner_id, name FROM credential_for_run($1, $2)", [run_id, name])).rows;
+					expect(found).toEqual([{ owner_id, name }]);
+					expect((await stated(t.worker.pool, alice, (client) => client.query("SELECT owner_id FROM credential_for_run($1, $2)", [run_id, name]))).rows).toEqual([{ owner_id }]);
+				}
+				if (!widened) {
+					await expect(t.worker.pool.query("SELECT name FROM credentials")).rejects.toMatchObject(refusedByPrivilege("credentials"));
+				}
+			});
 		});
 
 		if (!widened) {

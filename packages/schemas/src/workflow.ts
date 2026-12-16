@@ -199,6 +199,23 @@ export interface NodeLogger {
 	log(record: NodeLogRecord): void;
 }
 
+// What a validator is told of a credential (decisions C4, F28): its name and
+// the hosts it may be sent to, each written as a URL writes its host. Never the secret.
+export interface KnownCredential {
+	name: string;
+	allowedHosts: string[];
+}
+
+// Hands a node the secret of a credential for one request (decisions C5, F30).
+// The worker finds the credential by its name among those of the run's owner
+// and refuses a destination that is not one of its hosts: a node asks again
+// for every request it sends, a redirect included. It throws when there is no
+// such credential, when the destination is refused, or when the worker cannot
+// open it. A node sends the secret and keeps it nowhere.
+export interface CredentialResolver {
+	resolve(name: string, destination: URL): Promise<string>;
+}
+
 // Node execution context
 export interface NodeExecutionContext {
 	runId: string;
@@ -212,6 +229,7 @@ export interface NodeExecutionContext {
 	// Data that {{ expressions }} in this node's config can read
 	scope: ExpressionScope;
 	logger: NodeLogger;
+	credentials: CredentialResolver;
 }
 
 // Node result types.
@@ -246,6 +264,15 @@ export interface NodeDefinition<TConfig = unknown> {
 	// Paths the node's {{ expressions }} read, for static validation
 	// (a nodes.<name> reference must point at an upstream node). Omit if the config has no templates.
 	references?(config: TConfig): PathReference[];
+	// The paths of the config whose text may name a credential, as {{ credentials.<name> }}
+	// (decision F28): the keys from the config down, joined by dots, `*` for any key.
+	// Omit for a node that sends no secret: the validator refuses a credential anywhere else.
+	secretFields?: string[];
+	// What the config already tells of where a credential would be sent, for
+	// static validation: one message for each credential that a destination
+	// written out in the config does not accept (decision C4). Called with the
+	// credentials the node names. Omit if the node cannot tell before it runs.
+	credentialProblems?(config: TConfig, credentials: KnownCredential[]): string[];
 	// When a failed step of this kind is tried again. Omit for DEFAULT_RETRY_POLICY: one attempt.
 	// A node of the kind may state its own `retry` over it.
 	defaultRetry?: RetryPolicy;

@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
-import type { PublishDraftResult } from "../queries.js";
+import type { CredentialRecord, PublishDraftResult } from "../queries.js";
 import { createTestDatabase, seedUser, type TestDatabase } from "../testing.js";
 
 // Integration tests: need a real PostgreSQL. Skipped unless TEST_DATABASE_URL
@@ -175,6 +175,43 @@ describe.skipIf(!url)("DatabaseClient publishing and versions", () => {
 				});
 
 				expect(seen).toEqual([graph(id, 0)]);
+			});
+
+			// Decision F29: the credentials the draft names are taken FOR SHARE in the transaction of the publish.
+			it("is handed a way to lock the user's credentials by name, which answers the ones that exist, by name", async () => {
+				const id = await workflowWithDraft();
+				const sealed = (name: string) => ({ id: crypto.randomUUID(), name, kind: "apiKey" as const, allowedHosts: ["api.example.com"], keyId: "k", encryptedSecret: Buffer.from(name) });
+				await t.api.db.createCredential(alice, sealed("stripe_live"));
+				await t.api.db.createCredential(alice, sealed("github"));
+				await t.api.db.createCredential(bob, sealed("slack"));
+				let locked: CredentialRecord[] = [];
+
+				const result = await t.api.db.publishDraft<Problem>(alice, id, {
+					validate: async (_definition, lockCredentials) => {
+						locked = await lockCredentials(["stripe_live", "slack", "missing", "github", "stripe_live"]);
+						return [];
+					},
+				});
+
+				expect(result).toMatchObject({ status: "published" });
+				expect(locked.map((credential) => credential.name)).toEqual(["github", "stripe_live"]);
+				expect(locked[0]).toMatchObject({ kind: "apiKey", allowedHosts: ["api.example.com"], keyId: "k" });
+				expect(Object.keys(locked[0]).sort()).toEqual(["allowedHosts", "createdAt", "id", "keyId", "kind", "name", "updatedAt"]);
+			});
+
+			it("may answer later, and the publish waits for it", async () => {
+				const id = await workflowWithDraft();
+
+				const result = await t.api.db.publishDraft<Problem>(alice, id, {
+					validate: async (_definition, lockCredentials) => {
+						expect(await lockCredentials([])).toEqual([]);
+						await new Promise((resolve) => setTimeout(resolve, 20));
+						return [{ code: "LATE" }];
+					},
+				});
+
+				expect(result).toEqual({ status: "invalid", errors: [{ code: "LATE" }] });
+				expect(await versionRows(id)).toEqual([]);
 			});
 
 			it("keeps the draft from being published by reporting problems, which are returned", async () => {

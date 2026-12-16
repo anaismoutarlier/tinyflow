@@ -2,7 +2,7 @@ import { Pool } from "pg";
 import { DatabaseClient, checkRole, resolveConnectionString } from "@tinyflow/database";
 import { NodeRegistry } from "@tinyflow/engine";
 import { registerBuiltinNodes } from "@tinyflow/nodes";
-import { allowedPrivateHostsFrom, attemptTimeoutMsFrom, concurrencyFrom, maxAbandonedAttemptsFrom, runLifetimeMsFrom, shutdownGraceMsFrom } from "./config.js";
+import { allowedPrivateHostsFrom, attemptTimeoutMsFrom, concurrencyFrom, credentialsKeyFrom, maxAbandonedAttemptsFrom, runLifetimeMsFrom, shutdownGraceMsFrom } from "./config.js";
 import { createNodeLogger, createWorkerLog } from "./logger.js";
 import { WorkflowWorker, type WorkerOptions } from "./worker.js";
 
@@ -21,7 +21,7 @@ if (!connectionString) {
 }
 
 // A setting that cannot be read stops the worker here, before it takes a job.
-let settings: Pick<WorkerOptions, "concurrency" | "attemptTimeoutMs" | "shutdownGraceMs" | "maxAbandonedAttempts" | "runLifetimeMs">;
+let settings: Pick<WorkerOptions, "concurrency" | "attemptTimeoutMs" | "shutdownGraceMs" | "maxAbandonedAttempts" | "runLifetimeMs" | "credentialsKey">;
 let allowedPrivateHosts: string[];
 try {
 	settings = {
@@ -30,6 +30,8 @@ try {
 		shutdownGraceMs: shutdownGraceMsFrom(process.env),
 		maxAbandonedAttempts: maxAbandonedAttemptsFrom(process.env),
 		runLifetimeMs: runLifetimeMsFrom(process.env),
+		// The private half of the pair for credentials (decision F26). Only this process holds it, and only in memory.
+		credentialsKey: credentialsKeyFrom(process.env),
 	};
 	allowedPrivateHosts = allowedPrivateHostsFrom(process.env);
 } catch (error) {
@@ -47,6 +49,11 @@ const worker = new WorkflowWorker({
 	log,
 	...settings,
 });
+
+// Said at every start: a step that names a credential fails until the key is given.
+if (settings.credentialsKey === null) {
+	log({ level: "warn", message: "CREDENTIALS_PRIVATE_KEY is not set: a step that names a credential fails with CREDENTIALS_NOT_CONFIGURED. Run the setup wizard's keygen to make a pair.", workerId: worker.workerId });
+}
 
 // Said at every start: with an exception, a workflow can reach a system that is not meant for the people who write workflows.
 if (allowedPrivateHosts.length > 0) {

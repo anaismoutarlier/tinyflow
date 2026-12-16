@@ -1,8 +1,31 @@
 import { z } from "zod";
 import { fetch, type Dispatcher, type Response } from "undici";
-import { ExpressionError, collectReferences, parseTemplate, renderTemplate, resolveDeep, type ExpressionScope } from "@tinyflow/expressions";
+import { isAllowedDestination } from "@tinyflow/credentials";
+import {
+	ExpressionError,
+	collectReferences,
+	credentialNames,
+	isCredentialReference,
+	parseTemplate,
+	renderSecretTemplate,
+	renderTemplate,
+	resolveDeep,
+	type CredentialReference,
+	type ExpressionScope,
+	type Template,
+} from "@tinyflow/expressions";
 import { LIMITS, REDACTED, findJsonProblem, jsonByteLength, sanitizeLogMessage } from "@tinyflow/engine";
-import { NodeInputError, TRANSIENT_ERROR_CATEGORIES, TinyFlowError, type ErrorCategory, type LogLevel, type NodeDefinition, type NodeExecutionContext } from "@tinyflow/schemas";
+import {
+	NodeInputError,
+	TRANSIENT_ERROR_CATEGORIES,
+	TinyFlowError,
+	type CredentialResolver,
+	type ErrorCategory,
+	type KnownCredential,
+	type LogLevel,
+	type NodeDefinition,
+	type NodeExecutionContext,
+} from "@tinyflow/schemas";
 import { hostAndPort, urlProblem, type UrlProblem } from "./httpAddress.js";
 import { AddressRefusedError, createAgents, type HttpAgents, type ResolveName } from "./httpClient.js";
 import { JsonSchema, checkTemplates, defineOwn, errorMessage, typeName } from "./shared.js";
@@ -78,7 +101,7 @@ function createConfigSchema(allowed: ReadonlySet<string>) {
 				.record(z.union([z.string(), z.number().finite(), z.boolean()]))
 				.refine((query) => Object.keys(query).length <= MAX_HTTP_QUERY_PARAMETERS, { message: `A request takes at most ${MAX_HTTP_QUERY_PARAMETERS} query parameters` })
 				.optional(),
-			// Each value may contain {{ expressions }}.
+			// Each value may contain {{ expressions }}, and {{ credentials.<name> }} with text around it (decision F28).
 			headers: z
 				.record(z.string())
 				.refine((headers) => Object.keys(headers).length <= MAX_HTTP_HEADERS, { message: `A request takes at most ${MAX_HTTP_HEADERS} headers` })
@@ -148,15 +171,8 @@ function writtenUrlProblem(source: string, allowed: ReadonlySet<string>): string
 		return errorMessage(error);
 	}
 
-	let written: string;
-	if (template.parts.every((part) => part.type === "text")) {
-		written = template.parts.map((part) => (part.type === "text" ? part.value : "")).join("");
-	} else {
-		const [first] = template.parts;
-		const authority = first.type === "text" ? WRITTEN_AUTHORITY.exec(first.value) : null;
-		if (authority === null) return null;
-		written = authority[0];
-	}
+	const written = writtenPart(template);
+	if (written === null) return null;
 
 	let url: URL;
 	try {
@@ -167,6 +183,47 @@ function writtenUrlProblem(source: string, allowed: ReadonlySet<string>): string
 
 	const problem = urlProblem(url, allowed);
 	return problem === null ? null : `This URL is not called: ${problem.message}`;
+}
+
+// As much of a URL as decides where the request goes, when the config writes
+// it out: the whole URL, or its scheme and authority. Null when a template takes part in them.
+function writtenPart(template: Template): string | null {
+	if (template.parts.every((part) => part.type === "text")) {
+		return template.parts.map((part) => (part.type === "text" ? part.value : "")).join("");
+	}
+	const [first] = template.parts;
+	return first.type === "text" ? (WRITTEN_AUTHORITY.exec(first.value)?.[0] ?? null) : null;
+}
+
+/**
+ * The credentials among these that the `url` of a config is not for, one
+ * message each (decision C4). It tells only for a URL whose scheme and host
+ * are written out; any other is held against the credential's hosts by the
+ * worker, when a run has rendered it.
+ */
+function credentialProblems(config: HttpRequestConfig, credentials: KnownCredential[]): string[] {
+	let url: URL;
+	try {
+		const written = writtenPart(parseTemplate(config.url));
+		if (written === null) return [];
+		url = new URL(written);
+	} catch {
+		// The schema of the config has reported this URL.
+		return [];
+	}
+
+	const problems: string[] = [];
+	for (const credential of credentials) {
+		if (isAllowedDestination(url, credential.allowedHosts)) continue;
+
+		const reference = `credentials.${credential.name}`;
+		if (url.protocol !== "https:") {
+			problems.push(`${reference} is not sent to this URL: a credential is sent over https only`);
+		} else {
+			problems.push(`${reference} is not sent to ${url.host}, which is not one of its hosts (${credential.allowedHosts.join(", ")})`);
+		}
+	}
+	return problems;
 }
 
 /** A request that failed. `retryAfterMs` is what a 429 or a 503 asked to wait, when it said so (decision F46). */
@@ -192,12 +249,16 @@ export interface HttpRequestNodeOptions {
 	resolve?: ResolveName;
 }
 
+// The value of a header that names a credential: the text, with each reference in its place.
+// The secret is asked for when a request is sent and is in no request that is kept.
+type SecretValue = Array<string | CredentialReference>;
+
 // One request as it is sent: the first one from the config, every later one from a redirect.
 interface OutgoingRequest {
 	method: HttpMethod;
 	url: URL;
 	// Names as the config wrote them.
-	headers: [name: string, value: string][];
+	headers: [name: string, value: string | SecretValue][];
 	body: Uint8Array | undefined;
 	// The header the node added the key of the step in, in lower case; null when it added none.
 	keyHeader: string | null;
@@ -225,6 +286,12 @@ interface Deadline {
  * out of the log and out of the error, since any of them may carry a secret.
  * The one exception is the beginning of the body of a failing answer, which
  * goes to the log with credentials removed (decision F50).
+ *
+ * A header may name a credential (decisions C3, C8, F28). The node asks the
+ * resolver of the step for its secret once for every request it sends, a
+ * redirect included, and says where that request goes; the resolver refuses a
+ * destination the credential is not for, and the step fails before anything
+ * is sent there. The secret is put into the request and kept nowhere else.
  */
 export function createHttpRequestNode(options: HttpRequestNodeOptions = {}): NodeDefinition<HttpRequestConfig> {
 	const allowed: ReadonlySet<string> = new Set(options.allowedPrivateHosts ?? []);
@@ -241,6 +308,8 @@ export function createHttpRequestNode(options: HttpRequestNodeOptions = {}): Nod
 		references(config) {
 			return collectReferences([config.url, config.query, config.headers, config.body]);
 		},
+		secretFields: ["headers.*"],
+		credentialProblems,
 		// Decision F17: tried three times on the failures that trying again can fix.
 		defaultRetry: {
 			maxAttempts: 3,
@@ -283,15 +352,21 @@ function buildRequest(config: HttpRequestConfig, context: NodeExecutionContext, 
 		url.searchParams.append(name, renderScalar(value, scope, `The query parameter ${JSON.stringify(name)}`));
 	}
 
-	const headers: [string, string][] = [];
+	const headers: OutgoingRequest["headers"] = [];
 	const stated = new Set<string>();
 	for (const [name, source] of Object.entries(config.headers ?? {})) {
-		const value = renderScalar(source, scope, `The header ${JSON.stringify(name)}`);
-		// A line break would start a header of the caller's choosing, or a second request.
-		if (/[\r\n\0]/.test(value)) throw new NodeInputError(`The header ${JSON.stringify(name)} has a line break or a NUL character in its value`);
-		// A header is sent as Latin-1; the client refuses any other character.
-		if (/[^\x00-\xff]/.test(value)) throw new NodeInputError(`The header ${JSON.stringify(name)} has a character in its value that a header cannot carry; encode the value first`);
-		headers.push([name, value]);
+		if (credentialNames(source).length > 0) {
+			const value = renderSecretTemplate(source, scope);
+			// The text beside the secret is checked now, before the secret is asked for.
+			for (const part of value) {
+				if (typeof part === "string") checkHeaderValue(name, part);
+			}
+			headers.push([name, value]);
+		} else {
+			const value = renderScalar(source, scope, `The header ${JSON.stringify(name)}`);
+			checkHeaderValue(name, value);
+			headers.push([name, value]);
+		}
 		stated.add(name.toLowerCase());
 	}
 	if (!stated.has("user-agent")) headers.push(["User-Agent", USER_AGENT]);
@@ -314,6 +389,37 @@ function buildRequest(config: HttpRequestConfig, context: NodeExecutionContext, 
 	}
 
 	return { method: config.method, url, headers, body, keyHeader };
+}
+
+// Throws for a value that a header cannot carry. The message names the header and never the value.
+function checkHeaderValue(name: string, value: string): void {
+	// A line break would start a header of the caller's choosing, or a second request.
+	if (/[\r\n\0]/.test(value)) throw new NodeInputError(`The header ${JSON.stringify(name)} has a line break or a NUL character in its value`);
+	// A header is sent as Latin-1; the client refuses any other character.
+	if (/[^\x00-\xff]/.test(value)) throw new NodeInputError(`The header ${JSON.stringify(name)} has a character in its value that a header cannot carry; encode the value first`);
+}
+
+/**
+ * The headers of a request as they are sent: every credential a header names
+ * is asked for now, for the URL of this request (decision F30). The resolver
+ * throws when the credential may not be sent there, and then nothing is sent.
+ */
+async function headersToSend(request: OutgoingRequest, credentials: CredentialResolver): Promise<[string, string][]> {
+	const headers: [string, string][] = [];
+	for (const [name, value] of request.headers) {
+		if (typeof value === "string") {
+			headers.push([name, value]);
+			continue;
+		}
+
+		let text = "";
+		for (const part of value) {
+			text += isCredentialReference(part) ? await credentials.resolve(part.name, request.url) : part;
+		}
+		checkHeaderValue(name, text);
+		headers.push([name, text]);
+	}
+	return headers;
 }
 
 function renderUrl(source: string, scope: ExpressionScope): URL {
@@ -387,11 +493,14 @@ async function exchange(first: OutgoingRequest, config: HttpRequestConfig, conte
 			throw failure;
 		};
 
+		// Before the connection, and for a redirect as for the first request: a credential that is not for this host fails the step here.
+		const headers = await headersToSend(request, context.credentials);
+
 		let response: Response;
 		try {
 			response = await fetch(request.url, {
 				method,
-				headers: request.headers,
+				headers,
 				body: request.body,
 				// The node follows a redirect itself, so that it can check where it leads first.
 				redirect: "manual",
@@ -467,7 +576,8 @@ function redirected(request: OutgoingRequest, status: number, location: string, 
 		keyHeader = null;
 	}
 	if (url.origin !== request.url.origin) {
-		headers = headers.filter(([name]) => !ORIGIN_HEADERS.has(name.toLowerCase()));
+		// A header that names a credential stays: whether the next server may have it is asked when the request is sent (decision C8).
+		headers = headers.filter(([name, value]) => typeof value !== "string" || !ORIGIN_HEADERS.has(name.toLowerCase()));
 	}
 
 	return { method, url, headers, body, keyHeader };

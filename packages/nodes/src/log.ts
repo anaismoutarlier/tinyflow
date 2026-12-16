@@ -1,7 +1,7 @@
 import { z } from "zod";
 import {
 	collectReferences,
-	evaluate,
+	evaluateValue,
 	formatPath,
 	getPath,
 	parsePath,
@@ -109,7 +109,7 @@ function renderMessage(source: string, scope: ExpressionScope): string {
 		}
 
 		// Evaluated even when the result is hidden, so a missing reference still fails.
-		const value = evaluate(part.expression, scope);
+		const value = evaluateValue(part.expression, scope);
 		message += readsSecret(part.expression) ? REDACTED : stringify(value);
 	}
 	return sanitizeLogMessage(message);

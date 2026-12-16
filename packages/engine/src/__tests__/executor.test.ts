@@ -12,6 +12,7 @@ const context: NodeExecutionContext = {
 	signal: new AbortController().signal,
 	scope: { input: null, trigger: null, nodes: {} },
 	logger: { log: () => {} },
+	credentials: { resolve: () => Promise.reject(new Error("These tests name no credential")) },
 };
 
 // A node whose result is whatever the test hands it, registered under an existing kind.

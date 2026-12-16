@@ -100,3 +100,12 @@ export function normalizeAllowedHosts(entries: readonly string[]): NormalizedHos
 
 	return problems.length > 0 ? { ok: false, problems } : { ok: true, hosts };
 }
+
+/**
+ * Whether a credential with these stored entries may be sent to this URL
+ * (decisions C4, C8): over https, to a host and a port that one entry names
+ * exactly. A URL spells its host as an entry is stored, so the two are compared as text.
+ */
+export function isAllowedDestination(url: URL, allowedHosts: readonly string[]): boolean {
+	return url.protocol === "https:" && allowedHosts.includes(url.host);
+}

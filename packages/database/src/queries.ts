@@ -204,6 +204,15 @@ export type SaveDraftResult =
 	/** The draft is not at the revision the save was based on. */
 	| { status: "conflict"; currentRevision: number };
 
+/**
+ * Takes the user's credentials of these names `FOR SHARE` until the end of
+ * the transaction, and answers them, by name (decision F29). A name the user
+ * has no credential of answers nothing; it is the validator's to report. A
+ * credential that is held this way cannot be deleted before the transaction
+ * ends, so what is published or run refers to credentials that exist.
+ */
+export type LockCredentials = (names: readonly string[]) => Promise<CredentialRecord[]>;
+
 export interface PublishDraftParams<TProblem> {
 	/** Publish only if the draft is at this revision. Omit to publish the draft as it is. */
 	revision?: number;
@@ -211,9 +220,11 @@ export interface PublishDraftParams<TProblem> {
 	 * Decides whether the draft may be published. It is handed the stored
 	 * definition and returns what is wrong with it; an empty list lets the
 	 * publish go ahead. A throw publishes nothing and is passed on. Called
-	 * inside the transaction, with the workflow locked: it must not wait for anything.
+	 * inside the transaction, with the workflow locked: the one thing it may
+	 * wait for is the lock on the credentials the draft names, which it takes
+	 * with the function it is handed.
 	 */
-	validate: (definition: unknown) => TProblem[];
+	validate: (definition: unknown, lockCredentials: LockCredentials) => TProblem[] | Promise<TProblem[]>;
 }
 
 export type PublishDraftResult<TProblem> =
@@ -301,7 +312,7 @@ export interface CreateTestRunParams<TProblem> {
 	/** At most one run is started per key and workflow. */
 	idempotencyKey?: string;
 	/** Decides whether the draft may be run, as for a publish: see `PublishDraftParams.validate`. */
-	validate: (definition: unknown) => TProblem[];
+	validate: (definition: unknown, lockCredentials: LockCredentials) => TProblem[] | Promise<TProblem[]>;
 	/** Names the node the run starts at. Called after `validate` found nothing, with the same definition and under the same rules. */
 	findTrigger: (definition: unknown) => string;
 }
@@ -537,7 +548,42 @@ export interface CredentialChange {
 	encryptedSecret: Buffer;
 }
 
-export type DeleteCredentialResult = { status: "deleted" } | { status: "not_found" };
+export interface DeleteCredentialParams {
+	/**
+	 * The names of the credentials a stored definition refers to. Asked about
+	 * the latest published version of each of the user's workflows that is not
+	 * archived (decision C11). A throw deletes nothing and is passed on.
+	 */
+	credentialNamesIn: (definition: unknown) => string[];
+}
+
+/** A workflow whose latest published version refers to a credential. */
+export interface WorkflowInUse {
+	id: string;
+	name: string;
+	version: number;
+}
+
+export type DeleteCredentialResult =
+	| { status: "deleted" }
+	| { status: "not_found" }
+	/** The latest published version of these workflows, none of them archived, refers to the credential. Nothing was deleted. */
+	| { status: "in_use"; workflows: WorkflowInUse[] };
+
+/**
+ * A credential as the worker is handed it (decision F30): the row of the
+ * name a step refers to, among the credentials of the owner of the run, with
+ * the sealed secret that only the worker can open.
+ */
+export interface RunCredential {
+	id: string;
+	ownerId: string;
+	name: string;
+	kind: CredentialKind;
+	allowedHosts: string[];
+	keyId: string;
+	encryptedSecret: Buffer;
+}
 
 /** The levels of a record, lowest first. */
 const LOG_LEVELS: LogLevel[] = ["debug", "info", "warn", "error"];
@@ -1521,7 +1567,7 @@ export class DatabaseClient {
 				return { status: "conflict", currentRevision: revision };
 			}
 
-			const errors = params.validate(definition);
+			const errors = await params.validate(definition, this.credentialLocker(client, ownerId));
 			if (errors.length > 0) return { status: "invalid", errors };
 
 			// Copied in SQL, so the version is the draft exactly as it is stored.
@@ -1707,7 +1753,7 @@ export class DatabaseClient {
 				return { status: "conflict", currentRevision: revision };
 			}
 
-			const errors = params.validate(definition);
+			const errors = await params.validate(definition, this.credentialLocker(client, ownerId));
 			if (errors.length > 0) return { status: "invalid", errors };
 			const triggerNodeId = params.findTrigger(definition);
 
@@ -2181,11 +2227,78 @@ export class DatabaseClient {
 		});
 	}
 
-	/** Removes a credential. */
-	async deleteCredential(ownerId: string, credentialId: string): Promise<DeleteCredentialResult> {
-		const result = await this.asUser(ownerId, (client) => client.query("DELETE FROM credentials WHERE id = $2 AND owner_id = $1 RETURNING id", [ownerId, credentialId]));
+	/**
+	 * Removes a credential, unless the latest published version of one of the
+	 * user's workflows that is not archived refers to it (decision C11): then
+	 * nothing is removed and those workflows are answered. Older versions,
+	 * drafts, the snapshots of test runs, and runs under way do not hold it.
+	 *
+	 * The row is locked `FOR UPDATE` before the versions are read, and a
+	 * publish holds the credentials it names `FOR SHARE` while it writes its
+	 * version (decision F29). So a publish that was first is seen, and the
+	 * delete is refused; a publish that comes second finds no credential to
+	 * lock, and its validator refuses it.
+	 */
+	async deleteCredential(ownerId: string, credentialId: string, params: DeleteCredentialParams): Promise<DeleteCredentialResult> {
+		return this.asUser(ownerId, async (client) => {
+			const credential = await client.query<{ name: string }>("SELECT name FROM credentials WHERE id = $2 AND owner_id = $1 FOR UPDATE", [ownerId, credentialId]);
+			if (credential.rows.length === 0) return { status: "not_found" };
+			const { name } = credential.rows[0];
 
-		return result.rows.length > 0 ? { status: "deleted" } : { status: "not_found" };
+			// The latest version of each workflow that is not archived; a workflow without a version has nothing that could refer to the credential.
+			const latest = await client.query<{ id: string; name: string; version: number; definition_json: unknown }>(
+				`
+				SELECT w.id, w.name, v.version, v.definition_json
+				FROM workflows w
+				JOIN LATERAL (
+					SELECT version, definition_json FROM workflow_versions WHERE workflow_id = w.id ORDER BY version DESC LIMIT 1
+				) v ON true
+				WHERE w.owner_id = $1 AND w.archived_at IS NULL
+				ORDER BY w.name, w.id
+				`,
+				[ownerId],
+			);
+
+			const workflows: WorkflowInUse[] = [];
+			for (const row of latest.rows) {
+				if (params.credentialNamesIn(row.definition_json).includes(name)) {
+					workflows.push({ id: row.id, name: row.name, version: row.version });
+				}
+			}
+			if (workflows.length > 0) return { status: "in_use", workflows };
+
+			await client.query("DELETE FROM credentials WHERE id = $2 AND owner_id = $1", [ownerId, credentialId]);
+			return { status: "deleted" };
+		});
+	}
+
+	/**
+	 * The credential of this name among the credentials of the owner of this
+	 * run, with its sealed secret, or null (decision F30). For the worker,
+	 * which has no privilege on the table: the function of migration 013
+	 * answers one row, for a run that exists.
+	 */
+	async credentialForRun(runId: string, name: string): Promise<RunCredential | null> {
+		const result = await this.pool.query<{ id: string; owner_id: string; name: string; kind: CredentialKind; allowed_hosts: string[]; key_id: string; encrypted_secret: Buffer }>(
+			"SELECT id, owner_id, name, kind, allowed_hosts, key_id, encrypted_secret FROM credential_for_run($1, $2)",
+			[runId, name],
+		);
+
+		const row = result.rows[0];
+		if (!row) return null;
+		return { id: row.id, ownerId: row.owner_id, name: row.name, kind: row.kind, allowedHosts: row.allowed_hosts, keyId: row.key_id, encryptedSecret: row.encrypted_secret };
+	}
+
+	/** The `lockCredentials` a validator is handed: the user's credentials of the names it asks for, `FOR SHARE` in this transaction (decision F29). */
+	private credentialLocker(client: PoolClient, ownerId: string): LockCredentials {
+		return async (names) => {
+			if (names.length === 0) return [];
+			const result = await client.query<CredentialRecordRow>(
+				`SELECT ${CREDENTIAL_RECORD_COLUMNS} FROM credentials WHERE owner_id = $1 AND name = ANY($2) ORDER BY name FOR SHARE`,
+				[ownerId, [...names]],
+			);
+			return result.rows.map(toCredentialRecord);
+		};
 	}
 
 	async close(): Promise<void> {

@@ -481,7 +481,7 @@ describe("response schemas", () => {
 
 	it("NodeTypeSchema has the retry policy of the kind (decision F42)", () => {
 		const defaultRetry = { maxAttempts: 3, initialDelayMs: 1000, multiplier: 2, maxDelayMs: 60_000, jitter: "full", retryOn: ["timeout", "network", "rate_limited", "server_error"] };
-		const type = { kind: "log", category: "utility", ports: { inputs: ["default"], outputs: ["default"] }, configSchema: { type: "object" }, defaultRetry };
+		const type = { kind: "log", category: "utility", ports: { inputs: ["default"], outputs: ["default"] }, configSchema: { type: "object" }, secretFields: [], defaultRetry };
 		const { defaultRetry: _defaultRetry, ...withoutPolicy } = type;
 
 		expect(NodeTypeSchema.strict().safeParse(type).success).toBe(true);
@@ -490,12 +490,24 @@ describe("response schemas", () => {
 	});
 
 	it("NodeTypeSchema knows the category of a node that acts on another system (decision F24)", () => {
-		const type = { kind: "httpRequest", ports: { inputs: ["default"], outputs: ["default"] }, configSchema: { type: "object" }, defaultRetry: { maxAttempts: 1, initialDelayMs: 1000, multiplier: 2, maxDelayMs: 60_000, jitter: "full", retryOn: [] } };
+		const type = { kind: "httpRequest", ports: { inputs: ["default"], outputs: ["default"] }, configSchema: { type: "object" }, secretFields: ["headers.*"], defaultRetry: { maxAttempts: 1, initialDelayMs: 1000, multiplier: 2, maxDelayMs: 60_000, jitter: "full", retryOn: [] } };
 
 		for (const category of ["trigger", "transform", "control", "utility", "action"]) {
 			expect(NodeTypeSchema.strict().safeParse({ ...type, category }).success).toBe(true);
 		}
 		expect(issuePaths(NodeTypeSchema, { ...type, category: "integration" })).toEqual(["category"]);
+	});
+
+	it("NodeTypeSchema lists the fields of the config that accept a credential (decision F28)", () => {
+		const defaultRetry = { maxAttempts: 1, initialDelayMs: 1000, multiplier: 2, maxDelayMs: 60_000, jitter: "full", retryOn: [] };
+		const type = { kind: "httpRequest", category: "action", ports: { inputs: ["default"], outputs: ["default"] }, configSchema: { type: "object" }, defaultRetry };
+
+		expect(NodeTypeSchema.strict().safeParse({ ...type, secretFields: ["headers.*"] }).success).toBe(true);
+		// A kind that accepts none says so: the list is always there.
+		expect(NodeTypeSchema.strict().safeParse({ ...type, secretFields: [] }).success).toBe(true);
+		expect(issuePaths(NodeTypeSchema, type)).toEqual(["secretFields"]);
+		expect(issuePaths(NodeTypeSchema, { ...type, secretFields: "headers.*" })).toEqual(["secretFields"]);
+		expect(issuePaths(NodeTypeSchema, { ...type, secretFields: ["headers.*", 7] })).toEqual(["secretFields.1"]);
 	});
 
 	it("StepListResponseSchema is all the steps of a run: it has no cursor", () => {

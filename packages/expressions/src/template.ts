@@ -1,5 +1,5 @@
 import { ExpressionError } from "./errors.js";
-import { evaluate, type ExpressionScope } from "./evaluator.js";
+import { CredentialReference, evaluate, isCredentialReference, type ExpressionScope } from "./evaluator.js";
 import { parseTokens, type Expression, type PathRoot, type PathSegment } from "./parser.js";
 import { tokenize } from "./tokenizer.js";
 
@@ -80,20 +80,46 @@ export function isSingleExpression(template: Template): boolean {
  * A template that is exactly one expression returns the expression's value
  * with its type intact (number, object, null, …). Anything else is text
  * interpolation and returns a string.
+ *
+ * A credential is not a value (decision F28): a template that names one is
+ * refused here, and rendered by `renderSecretTemplate` where a node accepts a secret.
  */
 export function renderTemplate(template: string | Template, scope: ExpressionScope): unknown {
 	const parsed = typeof template === "string" ? parseTemplate(template) : template;
 
 	if (isSingleExpression(parsed)) {
 		const [part] = parsed.parts;
-		return part.type === "expr" ? evaluate(part.expression, scope) : part.value;
+		return part.type === "expr" ? evaluateValue(part.expression, scope) : part.value;
 	}
 
 	let result = "";
 	for (const part of parsed.parts) {
-		result += part.type === "text" ? part.value : stringify(evaluate(part.expression, scope));
+		result += part.type === "text" ? part.value : stringify(evaluateValue(part.expression, scope));
 	}
 	return result;
+}
+
+/**
+ * Renders a template of a field that accepts a secret (decision F28): the
+ * text, with every `{{ credentials.<name> }}` left in its place as a
+ * reference for the caller to resolve. Text on either side of a reference is
+ * one string; an expression that is no credential is written as an
+ * interpolation writes it. A template without a reference is one string, and
+ * an empty one no part at all.
+ */
+export function renderSecretTemplate(template: string | Template, scope: ExpressionScope): Array<string | CredentialReference> {
+	const parsed = typeof template === "string" ? parseTemplate(template) : template;
+	const rendered: Array<string | CredentialReference> = [];
+
+	for (const part of parsed.parts) {
+		const value = part.type === "text" ? part.value : evaluate(part.expression, scope);
+		const last = rendered[rendered.length - 1];
+
+		if (isCredentialReference(value)) rendered.push(value);
+		else if (typeof last === "string") rendered[rendered.length - 1] = last + stringify(value);
+		else rendered.push(stringify(value));
+	}
+	return rendered;
 }
 
 /**
@@ -114,6 +140,15 @@ export function collectReferences(value: unknown): PathReference[] {
 	const references: PathReference[] = [];
 	collect(value, references, 0);
 	return references;
+}
+
+/**
+ * The names of the credentials that the templates in a JSON tree refer to, in
+ * source order, a name as often as it is written. Throws as
+ * `collectReferences` does.
+ */
+export function credentialNames(value: unknown): string[] {
+	return collectReferences(value).flatMap((reference) => (reference.root === "credentials" ? [String(reference.segments[0])] : []));
 }
 
 function resolve(value: unknown, scope: ExpressionScope, depth: number): unknown {
@@ -186,6 +221,22 @@ function clone(value: unknown, depth: number): unknown {
 			setOwn(result, key, clone(value[key], depth + 1));
 		}
 		return result;
+	}
+	return value;
+}
+
+/**
+ * The value of an expression where a credential cannot stand, which is
+ * everywhere but a field that accepts a secret: `evaluate`, with a reference
+ * to a credential refused.
+ */
+export function evaluateValue(expression: Expression, scope: ExpressionScope): unknown {
+	const value = evaluate(expression, scope);
+	if (isCredentialReference(value)) {
+		throw new ExpressionError(
+			"EXPR_CREDENTIAL_NOT_ALLOWED",
+			`credentials.${value.name} cannot be used here: a credential is sent only from a field that accepts a secret, such as a header of an HTTP request`,
+		);
 	}
 	return value;
 }

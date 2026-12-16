@@ -1,9 +1,10 @@
 import {
+  KnownCredential,
   WorkflowDefinition,
   WorkflowNode,
   WorkflowEdge
 } from '@tinyflow/schemas';
-import { formatPath, type PathReference } from '@tinyflow/expressions';
+import { credentialNames, formatPath, type PathReference } from '@tinyflow/expressions';
 import { formatConfigIssues } from './errors.js';
 import { GraphPlanner } from './planner.js';
 import { NodeRegistry } from './registry.js';
@@ -15,6 +16,16 @@ export interface ValidationError {
   message: string;
   nodeId?: string;
   edgeId?: string;
+}
+
+export interface ValidationOptions {
+  /**
+   * The credentials of the workflow's owner. When given, a credential the
+   * definition names must be one of them, and a node is asked whether a
+   * destination written out in its config accepts it. When left out, neither
+   * is checked: the caller does not know whose workflow this is.
+   */
+  credentials?: readonly KnownCredential[];
 }
 
 /**
@@ -33,9 +44,14 @@ export interface ValidationError {
  * - A node's retry is within the bounds of a retry policy
  * - Edges use ports the nodes declare
  * - {{ nodes.<name>.output }} references point at a named upstream node
+ * - {{ credentials.<name> }} stands only in a field the node lists as secret
+ *
+ * With the owner's credentials as well:
+ * - Every credential named exists
+ * - A destination written out in a node's config is one the credential may be sent to
  */
 export class GraphValidator {
-  validate(definition: WorkflowDefinition, registry?: NodeRegistry): { valid: boolean; errors: ValidationError[] } {
+  validate(definition: WorkflowDefinition, registry?: NodeRegistry, options: ValidationOptions = {}): { valid: boolean; errors: ValidationError[] } {
     const errors: ValidationError[] = [];
 
     // Check ids and names are unique
@@ -150,7 +166,7 @@ export class GraphValidator {
     }
 
     if (registry) {
-      errors.push(...this.validateAgainstRegistry(definition, registry));
+      errors.push(...this.validateAgainstRegistry(definition, registry, options));
     }
 
     return {
@@ -164,9 +180,11 @@ export class GraphValidator {
    * workflow which cannot run is rejected when it is saved rather than when
    * a run reaches the broken node.
    */
-  private validateAgainstRegistry(definition: WorkflowDefinition, registry: NodeRegistry): ValidationError[] {
+  private validateAgainstRegistry(definition: WorkflowDefinition, registry: NodeRegistry, options: ValidationOptions): ValidationError[] {
     const errors: ValidationError[] = [];
     const planner = new GraphPlanner();
+
+    const credentialsByName = options.credentials ? new Map(options.credentials.map((credential) => [credential.name, credential])) : undefined;
 
     const nodesById = new Map<string, WorkflowNode>();
     const nodesByName = new Map<string, WorkflowNode>();
@@ -186,6 +204,42 @@ export class GraphValidator {
       const retry = resolveRetryPolicy(implementation.defaultRetry, node.retry);
       if (!retry.ok) {
         errors.push({ code: 'INVALID_RETRY_POLICY', message: `Invalid retry policy for ${node.kind} node: ${retry.message}`, nodeId: node.id });
+      }
+
+      // Read from the config as it is stored, so that a field the node's schema would drop is not passed over
+      const secretFields = implementation.secretFields ?? [];
+      const named: string[] = [];
+      for (const use of findCredentialUses(node.config)) {
+        if (secretFields.some((field) => matchesField(field, use.path))) {
+          for (const name of use.names) {
+            if (!named.includes(name)) named.push(name);
+          }
+          continue;
+        }
+
+        const accepted = secretFields.length > 0 ? `a ${node.kind} node accepts a credential only in ${secretFields.join(', ')}` : `a ${node.kind} node takes no credential`;
+        errors.push({
+          code: 'CREDENTIAL_NOT_ALLOWED',
+          message: `${use.names.map((name) => `credentials.${name}`).join(', ')} cannot be used in ${formatConfigPath(use.path)}: ${accepted}`,
+          nodeId: node.id
+        });
+      }
+
+      // Asked only about a credential that stands where one may: elsewhere the place is the error
+      const known: KnownCredential[] = [];
+      if (credentialsByName) {
+        for (const name of named) {
+          const credential = credentialsByName.get(name);
+          if (credential) {
+            known.push(credential);
+          } else {
+            errors.push({
+              code: 'CREDENTIAL_NOT_FOUND',
+              message: `credentials.${name} cannot be resolved: you have no credential named "${name}"`,
+              nodeId: node.id
+            });
+          }
+        }
       }
 
       const parsed = implementation.configSchema.safeParse(node.config);
@@ -237,6 +291,12 @@ export class GraphValidator {
             message: `Reference ${formatPath(reference.root, reference.segments)} cannot be resolved: ${problem}`,
             nodeId: node.id
           });
+        }
+      }
+
+      if (known.length > 0 && implementation.credentialProblems) {
+        for (const message of implementation.credentialProblems(parsed.data, known)) {
+          errors.push({ code: 'CREDENTIAL_HOST_NOT_ALLOWED', message, nodeId: node.id });
         }
       }
     }
@@ -418,7 +478,100 @@ export function findTriggerNodes(definition: WorkflowDefinition): WorkflowNode[]
   return definition.nodes.filter((n: WorkflowNode) => TRIGGER_KINDS.has(n.kind));
 }
 
-export function validateWorkflow(definition: WorkflowDefinition, registry?: NodeRegistry): { valid: boolean; errors: ValidationError[] } {
+/**
+ * The names of the credentials a definition refers to, wherever it does: each
+ * once, sorted. It needs no registry, so it reads a version that was stored
+ * long ago as it reads a draft (decisions F29, C11).
+ */
+export function findCredentialNames(definition: WorkflowDefinition): string[] {
+  const names = new Set<string>();
+  for (const node of definition.nodes) {
+    for (const use of findCredentialUses(node.config)) {
+      for (const name of use.names) names.add(name);
+    }
+  }
+  return [...names].sort();
+}
+
+type ConfigPath = Array<string | number>;
+
+interface CredentialUse {
+  /** Where the text stands: the keys and indexes from the config down. */
+  path: ConfigPath;
+  /** The credentials the text names, each once, in the order it names them. */
+  names: string[];
+}
+
+/**
+ * Every text in a node's config that names a credential, in the order of the
+ * config. A key is never a template, and a text that is no template names
+ * nothing: the node's own schema reports that one.
+ *
+ * It walks without recursion and to any depth. A definition comes from a
+ * request, and a credential nested deeper than a template is ever rendered
+ * must still be found by the rules that ask whether a workflow names it.
+ */
+function findCredentialUses(config: unknown): CredentialUse[] {
+  interface Place {
+    value: unknown;
+    key?: string | number;
+    parent?: Place;
+  }
+
+  const uses: CredentialUse[] = [];
+  const pending: Place[] = [{ value: config }];
+
+  for (let place = pending.pop(); place !== undefined; place = pending.pop()) {
+    const { value } = place;
+
+    if (typeof value === 'string') {
+      const names = namedIn(value);
+      if (names.length === 0) continue;
+
+      const path: ConfigPath = [];
+      for (let at: Place | undefined = place; at?.key !== undefined; at = at.parent) path.push(at.key);
+      uses.push({ path: path.reverse(), names });
+    } else if (Array.isArray(value)) {
+      for (let index = value.length - 1; index >= 0; index--) {
+        pending.push({ value: value[index], key: index, parent: place });
+      }
+    } else if (typeof value === 'object' && value !== null) {
+      const keys = Object.keys(value);
+      for (let index = keys.length - 1; index >= 0; index--) {
+        pending.push({ value: (value as Record<string, unknown>)[keys[index]], key: keys[index], parent: place });
+      }
+    }
+  }
+
+  return uses;
+}
+
+function namedIn(text: string): string[] {
+  if (!text.includes('{{')) return [];
+  try {
+    return [...new Set(credentialNames(text))];
+  } catch {
+    return [];
+  }
+}
+
+/** Whether a path of a config is the one a secret field names: key for key, `*` standing for any key. */
+function matchesField(field: string, path: ConfigPath): boolean {
+  const keys = field.split('.');
+  return keys.length === path.length && keys.every((key, index) => typeof path[index] === 'string' && (key === '*' || key === path[index]));
+}
+
+function formatConfigPath(path: ConfigPath): string {
+  let text = '';
+  for (const key of path) {
+    if (typeof key === 'number') text += `[${key}]`;
+    else if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) text += text === '' ? key : `.${key}`;
+    else text += `[${JSON.stringify(key)}]`;
+  }
+  return text;
+}
+
+export function validateWorkflow(definition: WorkflowDefinition, registry?: NodeRegistry, options?: ValidationOptions): { valid: boolean; errors: ValidationError[] } {
   const validator = new GraphValidator();
-  return validator.validate(definition, registry);
+  return validator.validate(definition, registry, options);
 }

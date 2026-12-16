@@ -15,6 +15,7 @@
     "test:watch": "vitest"
   },
   "dependencies": {
+    "@tinyflow/credentials": "workspace:*",
     "@tinyflow/engine": "workspace:*",
     "@tinyflow/expressions": "workspace:*",
     "@tinyflow/schemas": "workspace:*",

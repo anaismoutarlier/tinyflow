@@ -71,10 +71,21 @@ const FOR_THE_API: FunctionLine = {
 	worker: false,
 };
 
+/** The same, for the worker's role alone (migration 013). */
+const FOR_THE_WORKER: FunctionLine = {
+	owner: OWNER,
+	securityDefiner: true,
+	settings: ["search_path=<schema>, pg_temp"],
+	mayExecute: [OWNER, WORKER_ROLE],
+	api: false,
+	worker: true,
+};
+
 // Every function of the schema has a line here, under the name PostgreSQL
 // gives it. A new function is executable by every role until a migration
 // takes that away, so one that is added fails this test until it is listed.
 const FUNCTIONS: Record<string, FunctionLine> = {
+	"credential_for_run(uuid, text)": FOR_THE_WORKER,
 	"login_lookup(text)": FOR_THE_API,
 	"session_create(uuid, text, timestamp with time zone)": FOR_THE_API,
 	"session_destroy(text)": FOR_THE_API,
@@ -270,6 +281,8 @@ describe.skipIf(!url)("the catalog", () => {
 			["a function the worker's role may execute", `GRANT EXECUTE ON FUNCTION login_lookup(text) TO ${WORKER_ROLE}`],
 			["a function every role may execute", "GRANT EXECUTE ON FUNCTION session_validate(text) TO PUBLIC"],
 			["a function the API's role may not execute", `REVOKE EXECUTE ON FUNCTION session_create(uuid, text, timestamp with time zone) FROM ${API_ROLE}`],
+			["the worker's function, which the API's role may execute", `GRANT EXECUTE ON FUNCTION credential_for_run(uuid, text) TO ${API_ROLE}`],
+			["the worker's function, which the worker's role may not execute", `REVOKE EXECUTE ON FUNCTION credential_for_run(uuid, text) FROM ${WORKER_ROLE}`],
 		])("are found to differ from the list by %s", async (_name, change) => {
 			expect(await after(change, (db) => readFunctions(db, t.schema))).not.toEqual(FUNCTIONS);
 			expect(await readFunctions(t.pool, t.schema)).toEqual(FUNCTIONS);

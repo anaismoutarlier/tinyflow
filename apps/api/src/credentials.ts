@@ -2,9 +2,12 @@ import { randomUUID } from "node:crypto";
 import { Router, type Request, type RequestHandler } from "express";
 import { normalizeAllowedHosts, seal, type SealingKey } from "@tinyflow/credentials";
 import type { CredentialRecord, DatabaseClient } from "@tinyflow/database";
+import { findCredentialNames } from "@tinyflow/engine";
 import {
 	CreateCredentialRequestSchema,
 	UpdateCredentialRequestSchema,
+	WorkflowDefinitionSchema,
+	type CredentialInUseDetail,
 	type CredentialKind,
 	type CredentialListResponse,
 	type CredentialMetadata,
@@ -129,13 +132,27 @@ export function createCredentialsRouter({ store, credentialsKey }: CredentialsRo
 		}),
 	);
 
-	// Until a workflow can name a credential (step 7 of Phase 4), nothing stands in the way of removing one.
+	// Refused while the latest published version of a workflow that is not
+	// archived names the credential (decision C11); the answer lists those
+	// workflows. Older versions, drafts, test runs, and runs under way do not
+	// hold it. The names are found as the validator finds them; a stored
+	// version that does not read as a definition names none.
 	router.delete(
 		"/credentials/:id",
 		withKey(async (_key, req, res) => {
-			const result = await store.deleteCredential(userOf(req), req.params.id);
+			const result = await store.deleteCredential(userOf(req), req.params.id, {
+				credentialNamesIn: (stored) => {
+					const parsed = WorkflowDefinitionSchema.safeParse(stored);
+					return parsed.success ? findCredentialNames(parsed.data) : [];
+				},
+			});
 			if (result.status === "not_found") {
 				throw credentialNotFound();
+			}
+			if (result.status === "in_use") {
+				const details: CredentialInUseDetail[] = result.workflows;
+				const names = result.workflows.map((workflow) => workflow.name).join(", ");
+				throw new ApiError(409, "CREDENTIAL_IN_USE", `The credential is named by the latest published version of ${names}. Publish a version without it, or archive the workflow, before deleting it`, details);
 			}
 
 			res.status(204).end();

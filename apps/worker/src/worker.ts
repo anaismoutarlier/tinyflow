@@ -10,9 +10,11 @@ import type {
 	ParkStepParams,
 	ParkStepResult,
 	RenewedLease,
+	RunCredential,
 	StepContext,
 	StepLogInput,
 } from "@tinyflow/database";
+import type { OpeningKey } from "@tinyflow/credentials/open";
 import {
 	GraphPlanner,
 	NodeExecutor,
@@ -38,6 +40,7 @@ import {
 	type WorkflowDefinition,
 	type WorkflowNode,
 } from "@tinyflow/schemas";
+import { createStepCredentials, scrubError, scrubRecord, scrubResult, scrubText, type StepCredentials } from "./credentials.js";
 import { createWorkerLog, type WorkerLog } from "./logger.js";
 import { StepLog } from "./stepLog.js";
 
@@ -56,6 +59,8 @@ export interface WorkerStore {
 	failStep(params: FailStepParams): Promise<FailStepResult>;
 	parkStep(params: ParkStepParams): Promise<ParkStepResult>;
 	appendStepLogs(stepExecutionId: string, attemptNo: number, records: StepLogInput[]): Promise<void>;
+	/** The credential of this name among the credentials of the owner of the run, with its sealed secret, or null (decision F30). */
+	credentialForRun(runId: string, name: string): Promise<RunCredential | null>;
 }
 
 /** How many attempts of one step may be lost with their worker before the step fails (decision F18). */
@@ -114,6 +119,12 @@ export interface WorkerOptions {
 	pollIntervalMs?: number;
 	/** How long to wait after a storage error. Default: 1000. */
 	errorBackoffMs?: number;
+	/**
+	 * The private key that opens a credential (decision F26). Null, the
+	 * default, for a worker that has none: it runs every step that names no
+	 * credential, and fails one that does with CREDENTIALS_NOT_CONFIGURED.
+	 */
+	credentialsKey?: OpeningKey | null;
 }
 
 type StepOutcome =
@@ -216,6 +227,12 @@ const noop = () => {};
  * when the lease expires. The cost is that a step may execute more than
  * once (at-least-once), which is why nodes get a stable idempotency key.
  *
+ * A step that names a credential (decisions C5, F30) gets a resolver in its
+ * context: the credential is found by its name among those of the owner of
+ * the run when the step runs, opened with the worker's key, and handed over
+ * for a destination it is allowed for. The secrets a step opened are scrubbed
+ * from its output, its error, and its log before they are stored.
+ *
  * Non-guarantees: a node may ignore its signal. The worker does not wait for
  * such a node: it records what the step came to, or nothing, and whatever the
  * node answers later is dropped. The node itself goes on in this process
@@ -242,6 +259,7 @@ export class WorkflowWorker {
 	private readonly random: () => number;
 	private readonly pollIntervalMs: number;
 	private readonly errorBackoffMs: number;
+	private readonly credentialsKey: OpeningKey | null;
 
 	private loop: Promise<void> | null = null;
 	private stopping = false;
@@ -270,6 +288,7 @@ export class WorkflowWorker {
 		this.random = options.random ?? Math.random;
 		this.pollIntervalMs = options.pollIntervalMs ?? 100;
 		this.errorBackoffMs = options.errorBackoffMs ?? 1000;
+		this.credentialsKey = options.credentialsKey ?? null;
 
 		// A worker that holds no job would claim none, and say nothing about it.
 		if (!Number.isInteger(this.concurrency) || this.concurrency < 1) {
@@ -582,6 +601,9 @@ export class WorkflowWorker {
 
 		const step = await this.store.loadStepContext(lease.stepExecutionId);
 
+		// The credentials of this attempt: what its node may ask for, and what must not be stored (decision F30).
+		const credentials = createStepCredentials(this.store, this.credentialsKey, step.runId);
+
 		// Until the node is known, the policy of a kind that states none: one attempt.
 		let policy = DEFAULT_RETRY_POLICY;
 		try {
@@ -592,7 +614,7 @@ export class WorkflowWorker {
 			}
 			policy = this.retryPolicyOf(node);
 
-			const result = await this.runNode(node, definition, step, attemptNo, job);
+			const result = scrubResult(await this.runNode(node, definition, step, attemptNo, job, credentials), credentials.secrets());
 			return this.toOutcome(definition, node.id, result);
 		} catch (error) {
 			// Not a failure of the step: the step is not this worker's to record any more.
@@ -600,7 +622,10 @@ export class WorkflowWorker {
 
 			// What the policy has seen: the attempts of the trace without the ones that were lost with their worker.
 			const attemptsUsed = attemptNo - abandonedAttempts;
-			const classification = classifyError(error);
+			// Scrubbed before the message is cut, and once more after: nothing of a secret reaches the record.
+			const secrets = credentials.secrets();
+			const classification = classifyError(scrubError(error, secrets));
+			classification.message = scrubText(classification.message, secrets);
 			const retry = shouldRetry(policy, classification.category, attemptsUsed);
 			// What the other side asked to wait makes the wait of a retry longer. It never causes one (decision F46).
 			return { ...failureOf(classification), retryDelayMs: retry ? retryDelayMs(policy, attemptsUsed, this.random, classification.retryAfterMs) : undefined };
@@ -664,7 +689,7 @@ export class WorkflowWorker {
 	 * not what the node made of it; a node that ignores its signal is not
 	 * waited for.
 	 */
-	private async runNode(node: WorkflowNode, definition: WorkflowDefinition, step: StepContext, attemptNo: number, job: HeldJob): Promise<NodeResult> {
+	private async runNode(node: WorkflowNode, definition: WorkflowDefinition, step: StepContext, attemptNo: number, job: HeldJob, credentials: StepCredentials): Promise<NodeResult> {
 		const { signal } = job.controller;
 		// The worker is stopping, and let the job go before its node began.
 		if (signal.aborted) throw signal.reason;
@@ -685,11 +710,13 @@ export class WorkflowWorker {
 		);
 
 		// stdout keeps receiving every record (decision F15); the log of the attempt gets it too, for as long as the attempt lasts.
+		// A secret the step has opened by then is scrubbed from the record first (decision F30).
 		const { stepLog } = job;
 		const logger: NodeLogger = {
 			log: (record) => {
-				this.logger.log(record);
-				stepLog?.logger.log(record);
+				const scrubbed = scrubRecord(record, credentials.secrets());
+				this.logger.log(scrubbed);
+				stepLog?.logger.log(scrubbed);
 			},
 		};
 
@@ -703,6 +730,7 @@ export class WorkflowWorker {
 				signal,
 				scope: this.buildScope(definition, step),
 				logger,
+				credentials: credentials.resolver,
 			});
 			// A node may answer long after it was told to stop. Nobody listens by then.
 			running.catch(noop);

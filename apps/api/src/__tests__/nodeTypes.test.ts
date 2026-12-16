@@ -33,7 +33,7 @@ describe("GET /api/node-types", () => {
 		expect(Object.keys(res.body)).toEqual(["nodeTypes"]);
 		expect(NodeTypesResponseSchema.strict().safeParse(res.body).success).toBe(true);
 		for (const type of res.body.nodeTypes) {
-			expect(Object.keys(type).sort()).toEqual(["category", "configSchema", "defaultRetry", "kind", "ports"]);
+			expect(Object.keys(type).sort()).toEqual(["category", "configSchema", "defaultRetry", "kind", "ports", "secretFields"]);
 		}
 	});
 
@@ -108,6 +108,26 @@ describe("GET /api/node-types", () => {
 			const res = await request(app).get("/api/node-types").set("Cookie", "tinyflow_session=t");
 
 			expect(res.body.nodeTypes[0].defaultRetry).toEqual(defaultRetry);
+		});
+	});
+
+	// Decision F28: where a config may name a credential, for the form that offers one.
+	describe("secretFields", () => {
+		it("is the values of the headers for the HTTP Request node, and nothing for every other node", async () => {
+			for (const type of await catalog()) {
+				expect(type.secretFields, type.kind).toEqual(type.kind === "httpRequest" ? ["headers.*"] : []);
+			}
+		});
+
+		it("is what a node kind states", async () => {
+			const registry = new NodeRegistry();
+			registry.register({ ...builtinNodes[0], secretFields: ["token", "auth.*"] });
+			const sessions = { create: async () => ({ token: "t", expiresAt: new Date() }), validate: async () => "user-1", destroy: async () => {} };
+			const app = createApp({ db: {} as never, store: {} as never, sessions, registry, loginLimiter: allowEveryLogin });
+
+			const res = await request(app).get("/api/node-types").set("Cookie", "tinyflow_session=t");
+
+			expect(res.body.nodeTypes[0].secretFields).toEqual(["token", "auth.*"]);
 		});
 	});
 

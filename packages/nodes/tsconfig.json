@@ -9,5 +9,5 @@
 		"allowImportingTsExtensions": false
 	},
 	"include": ["src"],
-	"references": [{ "path": "../engine" }, { "path": "../expressions" }, { "path": "../schemas" }]
+	"references": [{ "path": "../credentials" }, { "path": "../engine" }, { "path": "../expressions" }, { "path": "../schemas" }]
 }
