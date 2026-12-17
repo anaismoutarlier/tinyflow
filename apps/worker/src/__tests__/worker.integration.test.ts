@@ -877,7 +877,7 @@ describe.skipIf(!url)("worker against PostgreSQL", { timeout: 30_000 }, () => {
 			const job = await t.worker.db.claimJob("worker-a", 30);
 			if (!job) throw new Error("Expected a job to claim");
 			const lease = { jobId: job.id, workerId: "worker-a", leaseToken: job.lease_token, stepExecutionId: job.step_execution_id };
-			expect(await t.worker.db.beginAttempt(lease)).toEqual({ attemptNo: 1, abandonedAttempts: 0, runExpired: false, resume: null });
+			expect(await t.worker.db.beginAttempt(lease)).toEqual({ attemptNo: 1, abandonedAttempts: 0, attemptsBeforeRetry: 0, runExpired: false, resume: null });
 			await expireLease(t.pool, job.id);
 
 			expect(await runUntilOver(worker, runId)).toBe("succeeded");
@@ -1780,6 +1780,26 @@ describe.skipIf(!url)("worker against PostgreSQL", { timeout: 30_000 }, () => {
 
 			expect(server.requests[0].headers["x-echo"]).toBe(REFERENCE);
 			expect((await stepOf(runId, 2)).input_json).toEqual({ token: REFERENCE });
+		});
+
+		it("uses the credential that exists when the step is retried: a run that failed for want of it succeeds (decisions C5, F34)", async () => {
+			server.handle((request, response) => json(response, 200, { got: request.headers.authorization }));
+			const runId = await startRun(callingFlow(), {});
+			const owner = await ownerOf(runId);
+			const { worker } = makeWorker({ nodes: [httpNode()], credentialsKey: keys.opening });
+			expect(await runUntilOver(worker, runId)).toBe("failed");
+			const step = (await t.pool.query<{ id: string }>("SELECT id FROM step_executions WHERE run_id = $1 AND node_id = $2", [runId, id(2)])).rows[0];
+
+			await credentialOf(owner);
+			expect(await t.api.db.retryStep(owner, runId, step.id)).toMatchObject({ status: "retried" });
+
+			expect(await runUntilOver(worker, runId)).toBe("succeeded");
+			expect(server.requests.map((request) => request.headers.authorization)).toEqual([`Bearer ${SECRET}`]);
+			const attempts = (await t.pool.query("SELECT attempt_no, status, error_code FROM step_attempts WHERE step_execution_id = $1 ORDER BY attempt_no", [step.id])).rows;
+			expect(attempts).toEqual([
+				{ attempt_no: 1, status: "failed_terminal", error_code: "CREDENTIAL_NOT_FOUND" },
+				{ attempt_no: 2, status: "succeeded", error_code: null },
+			]);
 		});
 
 		it("fails the step without a key, and the worker goes on with the next job (decision F26)", async () => {

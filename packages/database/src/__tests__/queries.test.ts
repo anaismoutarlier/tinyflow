@@ -176,7 +176,7 @@ describe.skipIf(!url)("DatabaseClient job queue", () => {
 			const { runId, stepExecutionId } = await startRun();
 			const job = (await t.worker.db.claimJob("w1", 30)) as Job;
 
-			expect(await t.worker.db.beginAttempt(leaseOf(job, "w1"))).toEqual({ attemptNo: 1, abandonedAttempts: 0, runExpired: false, resume: null });
+			expect(await t.worker.db.beginAttempt(leaseOf(job, "w1"))).toEqual({ attemptNo: 1, abandonedAttempts: 0, attemptsBeforeRetry: 0, runExpired: false, resume: null });
 			expect(await attempts(stepExecutionId)).toMatchObject([{ attempt_no: 1, status: "running", finished_at: null, error_category: null, retry_at: null }]);
 			expect((await step(runId, NODE.trigger))?.status).toBe("running");
 			const current = await run(runId);
@@ -480,7 +480,8 @@ describe.skipIf(!url)("DatabaseClient job queue", () => {
 			expect(await jobCount()).toBe(1);
 		});
 
-		it("records the result but schedules nothing once the run has failed", async () => {
+		// Decision F54: the plan is recorded all the same, as rows born closed, so that a retry of the run can revive them.
+		it("records the result and its plan as closed rows once the run has failed, and schedules nothing", async () => {
 			const { runId } = await startRun();
 			const { lease, attemptNo } = await begin();
 			await t.pool.query("UPDATE runs SET status = 'failed', finished_at = NOW() WHERE id = $1", [runId]);
@@ -488,7 +489,7 @@ describe.skipIf(!url)("DatabaseClient job queue", () => {
 			await t.worker.db.completeStep({ ...lease, attemptNo, output: 1, next: [{ nodeId: NODE.a, input: 1 }], skippedNodeIds: [] });
 
 			expect((await step(runId, NODE.trigger))?.status).toBe("succeeded");
-			expect(await step(runId, NODE.a)).toBeUndefined();
+			expect(await step(runId, NODE.a)).toMatchObject({ status: "skipped", closed_from: "pending", input_json: 1 });
 			expect(await jobCount()).toBe(0);
 			expect((await run(runId)).status).toBe("failed");
 		});

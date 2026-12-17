@@ -41,6 +41,9 @@ interface Fixture {
 	/** The trigger step of `runId`, pending. */
 	stepId: string;
 	finishedRunId: string;
+	/** A run that failed at its trigger step, which is `failedStepId`. */
+	failedRunId: string;
+	failedStepId: string;
 	credentialId: string;
 }
 
@@ -61,9 +64,9 @@ const status = (result: { status: string }): string => result.status;
 const resealed = () => ({ allowedHosts: ["api.example.com:8443"], keyId: "another key", encryptedSecret: Buffer.from("sealed again") });
 
 /**
- * The twenty-six methods that take a user. Section 1 of PHASE_3_PLAN.md counts eleven single statements and six transactions;
- * `listRunLogs` of Phase 4 is one more statement, the four of credentials are three statements and one transaction, and the
- * four of webhooks are one statement and three transactions.
+ * The twenty-seven methods that take a user. Section 1 of PHASE_3_PLAN.md counts eleven single statements and six transactions;
+ * `listRunLogs` of Phase 4 is one more statement, the four of credentials are three statements and one transaction, the
+ * four of webhooks are one statement and three transactions, and `retryStep` is one more transaction.
  */
 const METHODS: Method[] = [
 	{
@@ -147,7 +150,7 @@ const METHODS: Method[] = [
 	{
 		name: "listRuns",
 		call: async (db, f) => (await db.listRuns(f.owner, { limit: 10 })).runs.length,
-		went: 2,
+		went: 3,
 		refused: (db, f) => db.listRuns(f.owner, { workflowId: NOT_AN_ID, limit: 10 }),
 	},
 	{
@@ -218,6 +221,12 @@ const METHODS: Method[] = [
 		refused: (db, f) => db.startWebhookRun(f.owner, NOT_AN_ID, { limits: { runsPerMinute: 60, maxUnfinishedRuns: 100 }, prepare: () => ({ triggerNodeId: NODE.trigger, payload: null }) }),
 	},
 	{
+		name: "retryStep",
+		call: async (db, f) => status(await db.retryStep(f.owner, f.failedRunId, f.failedStepId)),
+		went: "retried",
+		refused: (db, f) => db.retryStep(f.owner, NOT_AN_ID, f.failedStepId),
+	},
+	{
 		name: "deleteCredential",
 		call: async (db, f) => status(await db.deleteCredential(f.owner, f.credentialId, { credentialNamesIn: () => [] })),
 		went: "deleted",
@@ -277,6 +286,13 @@ describe.skipIf(!url)("DatabaseClient stating its user", () => {
 		const runId = runOf(await t.api.db.startRun(owner, workflowId, { payload: { n: 1 }, findTrigger }));
 		const step = await t.pool.query<{ id: string }>("SELECT id FROM step_executions WHERE run_id = $1", [runId]);
 
+		// A run that failed at its trigger step, as the owner of the tables writes it: a step a retry can take.
+		const failedRunId = runOf(await t.api.db.startRun(owner, workflowId, { payload: { n: 2 }, findTrigger }));
+		await t.pool.query("DELETE FROM jobs WHERE step_execution_id IN (SELECT id FROM step_executions WHERE run_id = $1)", [failedRunId]);
+		await t.pool.query("UPDATE step_executions SET status = 'failed_terminal' WHERE run_id = $1", [failedRunId]);
+		await t.pool.query("UPDATE runs SET status = 'failed', started_at = NOW(), finished_at = NOW() WHERE id = $1", [failedRunId]);
+		const failedStep = await t.pool.query<{ id: string }>("SELECT id FROM step_executions WHERE run_id = $1", [failedRunId]);
+
 		const credentialId = randomUUID();
 		await t.api.db.createCredential(owner, { id: credentialId, name: "stripe_live", kind: "apiKey", allowedHosts: ["api.example.com"], keyId: "a key", encryptedSecret: Buffer.from("sealed") });
 		// A webhook, so that a secret can be set on it; its hash is the user's id written out, which nobody else has.
@@ -284,7 +300,7 @@ describe.skipIf(!url)("DatabaseClient stating its user", () => {
 
 		api.clear();
 		worker.clear();
-		return { owner, workflowId, runId, stepId: step.rows[0].id, finishedRunId, credentialId };
+		return { owner, workflowId, runId, stepId: step.rows[0].id, finishedRunId, failedRunId, failedStepId: failedStep.rows[0].id, credentialId };
 	}
 
 	/**
@@ -327,13 +343,13 @@ describe.skipIf(!url)("DatabaseClient stating its user", () => {
 	});
 
 	describe("the methods that take a user", () => {
-		it("are the twenty-six of the table above, and the two private ones they go through", () => {
+		it("are the twenty-seven of the table above, and the two private ones they go through", () => {
 			// A method that takes a user has `ownerId` as its first parameter. One that
 			// is added and not listed here is not tested below.
 			const prototype = DatabaseClient.prototype as unknown as Record<string, unknown>;
 			const takeUser = Object.getOwnPropertyNames(prototype).filter((name) => /^(async\s+)?\w+\(\s*ownerId\b/.test(String(prototype[name])));
 
-			expect(METHODS).toHaveLength(26);
+			expect(METHODS).toHaveLength(27);
 			expect(takeUser.sort()).toEqual([...METHODS.map((method) => method.name), "asUser", "readSteps"].sort());
 		});
 

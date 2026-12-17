@@ -50,7 +50,7 @@ const orderFlow = workflow(
 /** A store that hands out one job and records what the worker does with it. */
 class FakeStore implements WorkerStore {
 	queue: Job[] = [];
-	attempt: BegunAttempt | null = { attemptNo: 1, abandonedAttempts: 0, runExpired: false, resume: null };
+	attempt: BegunAttempt | null = { attemptNo: 1, abandonedAttempts: 0, attemptsBeforeRetry: 0, runExpired: false, resume: null };
 	/** What `failStep` answers when it is asked for a retry. Null: the database did not schedule it. */
 	retryAt: Date | null = new Date("2026-12-10T12:00:00.000Z");
 	/** An error to throw from the method of that name. */
@@ -168,6 +168,8 @@ interface SetupOptions {
 	attemptNo?: number;
 	/** How many of the attempts before it were lost with their worker. */
 	abandonedAttempts?: number;
+	/** The attempt number the latest retry of the step started after (decision F55). */
+	attemptsBeforeRetry?: number;
 	/** The run has outlived its life. */
 	runExpired?: boolean;
 	/** The step waited, and its time has come: the output it had when it asked to wait. */
@@ -187,7 +189,7 @@ function setup(options: SetupOptions) {
 		outputs: (options.outputs ?? []).map(([n, output]) => ({ nodeId: id(n), output })),
 	});
 	store.queue.push(job());
-	store.attempt = { attemptNo: options.attemptNo ?? 1, abandonedAttempts: options.abandonedAttempts ?? 0, runExpired: options.runExpired ?? false, resume: options.resume ?? null };
+	store.attempt = { attemptNo: options.attemptNo ?? 1, abandonedAttempts: options.abandonedAttempts ?? 0, attemptsBeforeRetry: options.attemptsBeforeRetry ?? 0, runExpired: options.runExpired ?? false, resume: options.resume ?? null };
 
 	const registry = registerBuiltinNodes(new NodeRegistry());
 	for (const node of options.extraNodes ?? []) registry.register(node);
@@ -2554,5 +2556,40 @@ describe("WorkflowWorker — the Filter node (decision F36)", () => {
 
 		expect(store.completed).toEqual([]);
 		expect(store.failed[0]).toMatchObject({ errorCode: "EXPR_TYPE_MISMATCH", errorCategory: "validation", retryDelayMs: undefined });
+	});
+});
+
+describe("WorkflowWorker — a retried step (decisions F34, F55)", () => {
+	it("counts the attempts the policy sees from the retry: the fourth attempt of a step retried after three is its first", async () => {
+		const { store, worker } = setupFake(down, { defaultRetry: RETRYING, attemptNo: 4, attemptsBeforeRetry: 3 });
+
+		await worker.runOnce();
+
+		expect(store.failed[0]).toMatchObject({ errorCode: "HTTP_503", retryDelayMs: expect.any(Number) });
+	});
+
+	it("gives up after the policy's attempts counted from the retry, lost attempts aside", async () => {
+		const third = setupFake(down, { defaultRetry: RETRYING, attemptNo: 6, attemptsBeforeRetry: 3 });
+		await third.worker.runOnce();
+		expect(third.store.failed[0]).toMatchObject({ retryDelayMs: undefined });
+
+		const withLost = setupFake(down, { defaultRetry: RETRYING, attemptNo: 6, attemptsBeforeRetry: 3, abandonedAttempts: 1 });
+		await withLost.worker.runOnce();
+		expect(withLost.store.failed[0]).toMatchObject({ retryDelayMs: expect.any(Number) });
+	});
+
+	it("tells the node the attempt number of the trace, not the one the policy counts", async () => {
+		const seen: number[] = [];
+		const { worker } = setupFake(
+			async (_config, input, context) => {
+				seen.push(context.attempt);
+				return { type: "success", output: input, selectedPort: "default" };
+			},
+			{ attemptNo: 4, attemptsBeforeRetry: 3 },
+		);
+
+		await worker.runOnce();
+
+		expect(seen).toEqual([4]);
 	});
 });

@@ -55,6 +55,7 @@ export {
   type RerunRunResult,
   type RunRecord,
   type CancelRunResult,
+  type RetryStepResult,
   type ListRunsParams,
   type RunPage,
   type RunOutput,

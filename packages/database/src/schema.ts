@@ -70,6 +70,8 @@ export interface Run {
   started_at: Date | null;
   finished_at: Date | null;
   cancellation_requested_at: Date | null;
+  /** When the run was last reopened by a retry (decision F34); null for a run that never was. */
+  reopened_at: Date | null;
 }
 
 export interface StepExecution {

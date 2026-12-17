@@ -5,7 +5,7 @@ title: TinyFlow — Database Tables and Relations
 
 # TinyFlow Database Diagram
 
-Every table of the PostgreSQL database, every foreign key between them, every function, and every policy of row-level security, as the database stands after migrations `001_initial.sql` to `014_webhooks.sql` (`packages/database/migrations/`).
+Every table of the PostgreSQL database, every foreign key between them, every function, and every policy of row-level security, as the database stands after migrations `001_initial.sql` to `015_retry_step.sql` (`packages/database/migrations/`).
 
 > **Keep this file current.** Any change to the database (a new migration, a table, a column, a foreign key, a unique key, a check, an index, a function, a policy) updates this diagram and the tables below it in the same piece of work. The line above names the last migration the file reflects.
 
@@ -106,6 +106,7 @@ erDiagram
         timestamptz started_at "nullable"
         timestamptz finished_at "nullable"
         timestamptz cancellation_requested_at "nullable"
+        timestamptz reopened_at "nullable; when a retry last reopened the run"
     }
 
     step_executions {
@@ -117,6 +118,8 @@ erDiagram
         jsonb input_json "nullable"
         jsonb output_json "nullable"
         timestamptz resume_at "nullable; when a step that waits continues"
+        varchar(50) closed_from "nullable; the status the run's end closed the step from"
+        integer attempts_before_retry "default 0; the attempt the latest retry started after"
         timestamptz created_at "nullable"
         timestamptz updated_at "nullable"
     }
@@ -256,6 +259,14 @@ Migration 014 adds the table `webhooks`, the function `webhook_lookup`, and a co
 - **Grants and policies.** `tinyflow_api` gets `INSERT`, `UPDATE`, and `DELETE` on `webhooks` and `SELECT` on every column but `token_hash` and `signing_secret`; `tinyflow_worker` gets nothing. Counted table by table, the 45 privileges of the two roles are 48 (33 and 15). The API's policy `api_own_rows`, and none for the worker. Row-level security is on for fourteen tables now.
 
 Why: [PHASE_4_PLAN.md](PHASE_4_PLAN.md) (decisions F10, F31, F32, and F33) and [PHASE_3_HANDOFF.md](PHASE_3_HANDOFF.md) (point 1).
+
+Migration 015 adds three columns and nothing else: no table, no key, no index, no grant, no policy. They are what "Retry step" needs: a failed run is reopened at a step that failed for good, and the steps its end had closed come back.
+
+- **`runs.reopened_at`** is when the run was last reopened; the life of a run (migration 009, decision F19) counts from it when it is set. `NULL` for a run that never was.
+- **`step_executions.closed_from`** is the status a step had when the end of its run closed it: `pending`, `running`, `waiting`, or `failed_retryable` (`step_executions_closed_from_check`). Set when a run fails and its unfinished steps are settled, on the rows a step that completed after the failure leaves below itself (born `skipped`, with their input), and on a step whose retry was dropped only because the run was over. A retry sets such a step back to where it was and clears the mark; a step a Filter or an If / Else skipped has no mark and stays skipped. `NULL` for every step from before this migration, so a run that failed before it has only its named step reopened.
+- **`step_executions.attempts_before_retry`** is the attempt number the latest retry of the step started after (`>= 0`, default 0). Attempt numbers continue across a retry; the retry policy and the cap on abandoned attempts count the attempts after it.
+
+The run state machine of [system-design.md §7](system-design.md#7-postgresql-data-model) gains one arrow, `failed → running`, taken only by this retry. Why: [PHASE_4_PLAN.md](PHASE_4_PLAN.md) (decisions F3, F34, and F54 to F56).
 
 ## Foreign keys
 

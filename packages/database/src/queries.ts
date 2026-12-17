@@ -46,8 +46,10 @@ export interface BeginAttemptOptions {
 export interface BegunAttempt {
 	/** The number of the attempt in the trace of the step. For a step that waited: the attempt that asked to wait. */
 	attemptNo: number;
-	/** How many attempts of the step were lost with their worker, the one this call closed included (decision F18). */
+	/** How many attempts of the step were lost with their worker since the latest retry, the one this call closed included (decision F18). */
 	abandonedAttempts: number;
+	/** The attempt number the latest retry of the step started after (decision F55): the policy counts the attempts after it. 0 without a retry. */
+	attemptsBeforeRetry: number;
 	/** The run has outlived its life. The attempt is on record: the worker fails it without executing the step. */
 	runExpired: boolean;
 	/**
@@ -473,6 +475,18 @@ export interface RunDetail extends RunRecord {
 	/** null unless the run is `failed`. */
 	failedStep: FailedStep | null;
 }
+
+export type RetryStepResult =
+	/** The run is running again, with the step and what the end of the run had closed. */
+	| { status: "retried"; run: RunRecord }
+	/** No such run, or it belongs to someone else. */
+	| { status: "not_found" }
+	/** The run has no such step. */
+	| { status: "step_not_found" }
+	/** Only a failed run is reopened; a canceled one is not (decision F34). */
+	| { status: "run_not_failed"; runStatus: Run["status"] }
+	/** Only a step that failed for good is retried. */
+	| { status: "step_not_failed"; stepStatus: StepExecution["status"] };
 
 export type CancelRunResult =
 	/**
@@ -979,8 +993,9 @@ export class DatabaseClient {
 			const run = await this.lockRun(client, lease);
 			await this.assertLease(client, lease);
 
-			const step = await client.query<Pick<StepExecution, "status" | "output_json">>("SELECT status, output_json FROM step_executions WHERE id = $1", [lease.stepExecutionId]);
+			const step = await client.query<Pick<StepExecution, "status" | "output_json"> & { attempts_before_retry: number }>("SELECT status, output_json, attempts_before_retry FROM step_executions WHERE id = $1", [lease.stepExecutionId]);
 			const stepFinished = ["succeeded", "skipped", "failed_terminal"].includes(step.rows[0].status);
+			const attemptsBeforeRetry = step.rows[0].attempts_before_retry;
 
 			if (isFinished(run.status) || isCanceling(run) || stepFinished) {
 				await client.query("DELETE FROM jobs WHERE id = $1", [lease.jobId]);
@@ -1004,7 +1019,8 @@ export class DatabaseClient {
 
 				return {
 					attemptNo,
-					abandonedAttempts: await this.countAbandonedAttempts(client, lease.stepExecutionId),
+					abandonedAttempts: await this.countAbandonedAttempts(client, lease.stepExecutionId, attemptsBeforeRetry),
+					attemptsBeforeRetry,
 					runExpired: false,
 					resume: { output: step.rows[0].output_json },
 				};
@@ -1035,7 +1051,8 @@ export class DatabaseClient {
 
 			return {
 				attemptNo: attempt.rows[0].attempt_no,
-				abandonedAttempts: await this.countAbandonedAttempts(client, lease.stepExecutionId),
+				abandonedAttempts: await this.countAbandonedAttempts(client, lease.stepExecutionId, attemptsBeforeRetry),
+				attemptsBeforeRetry,
 				runExpired: await this.isAfterRun(client, run.id, 0, options.runLifetimeMs),
 				resume: null,
 			};
@@ -1131,21 +1148,25 @@ export class DatabaseClient {
 			}
 
 			// A run that already failed (a sibling branch hit a terminal error while
-			// this step was executing) keeps this step's result but goes no further.
-			if (run.status !== "running") return;
+			// this step was executing) keeps this step's result and goes no further
+			// now. Its plan is recorded all the same (decision F54): the next steps
+			// are born closed, marked as pending when the run's end closed them, so
+			// that a retry revives them; they get no job.
+			const closed = run.status === "failed";
+			if (run.status !== "running" && !closed) return;
 
 			for (const { nodeId, input } of params.next) {
 				const created = await client.query<{ id: string }>(
 					`
-					INSERT INTO step_executions (run_id, owner_id, node_id, status, input_json)
-					VALUES ($1, $2, $3, 'pending', $4::jsonb)
+					INSERT INTO step_executions (run_id, owner_id, node_id, status, input_json, closed_from)
+					VALUES ($1, $2, $3, $4, $5::jsonb, $6)
 					ON CONFLICT (run_id, node_id) DO NOTHING
 					RETURNING id
 					`,
-					[run.id, run.owner_id, nodeId, toJson(input)],
+					[run.id, run.owner_id, nodeId, closed ? "skipped" : "pending", toJson(input), closed ? "pending" : null],
 				);
 				// No row back means the step already exists, and so does (or did) its job.
-				if (created.rows.length > 0) {
+				if (created.rows.length > 0 && !closed) {
 					await client.query("INSERT INTO jobs (step_execution_id, owner_id) VALUES ($1, $2)", [created.rows[0].id, run.owner_id]);
 				}
 			}
@@ -1157,10 +1178,15 @@ export class DatabaseClient {
 				);
 			}
 
+			if (closed) return;
+
+			// Nothing left to do: the run succeeds, or fails again when a step that
+			// failed for good still stands (decision F56), which only a retry can bring about.
 			await client.query(
 				`
 				UPDATE runs
-				SET status = 'succeeded', finished_at = NOW()
+				SET status = CASE WHEN EXISTS (SELECT 1 FROM step_executions WHERE run_id = $1 AND status = 'failed_terminal') THEN 'failed' ELSE 'succeeded' END,
+					finished_at = NOW()
 				WHERE id = $1
 					AND status = 'running'
 					AND NOT EXISTS (
@@ -1221,7 +1247,7 @@ export class DatabaseClient {
 
 			if (!closing && params.runLifetimeMs !== undefined) {
 				const life = await client.query<{ after: boolean }>(
-					`SELECT ${resumeAtSql} > created_at + $4::double precision * INTERVAL '1 millisecond' AS after FROM runs WHERE id = $1`,
+					`SELECT ${resumeAtSql} > COALESCE(reopened_at, created_at) + $4::double precision * INTERVAL '1 millisecond' AS after FROM runs WHERE id = $1`,
 					[run.id, ...wait, params.runLifetimeMs],
 				);
 
@@ -1301,6 +1327,8 @@ export class DatabaseClient {
 
 			// There is no point retrying a step of a run that is already over, or that is being canceled.
 			let retryDelayMs = isFinished(run.status) || isCanceling(run) ? undefined : params.retryDelayMs;
+			// A retry dropped only because the run has failed is marked (decision F55): a retry of the run brings the step back.
+			const droppedByEnd = run.status === "failed" && params.retryDelayMs !== undefined;
 			let failure: Failure = { error: params.error, errorCode: params.errorCode, errorCategory: params.errorCategory };
 
 			if (retryDelayMs !== undefined && (await this.isAfterRun(client, run.id, retryDelayMs, params.runLifetimeMs))) {
@@ -1310,7 +1338,11 @@ export class DatabaseClient {
 
 			const status = retryDelayMs === undefined ? "failed_terminal" : "failed_retryable";
 			const retryAt = await this.finishAttempt(client, params, status, failure, retryDelayMs);
-			await client.query("UPDATE step_executions SET status = $2, updated_at = NOW() WHERE id = $1", [params.stepExecutionId, status]);
+			await client.query("UPDATE step_executions SET status = $2, closed_from = CASE WHEN $3 THEN 'failed_retryable' ELSE closed_from END, updated_at = NOW() WHERE id = $1", [
+				params.stepExecutionId,
+				status,
+				droppedByEnd,
+			]);
 
 			if (retryDelayMs !== undefined) {
 				// The time the attempt was given, not a second reading of the clock.
@@ -2815,10 +2847,12 @@ export class DatabaseClient {
 	}
 
 	/** How many attempts of a step were lost with their worker (decision F18). */
-	private async countAbandonedAttempts(client: PoolClient, stepExecutionId: string): Promise<number> {
-		const abandoned = await client.query<{ count: number }>("SELECT COUNT(*)::int AS count FROM step_attempts WHERE step_execution_id = $1 AND error_code = $2", [
+	/** The attempts of the step that were lost with their worker, counted after the latest retry (decisions F18, F55). */
+	private async countAbandonedAttempts(client: PoolClient, stepExecutionId: string, attemptsBeforeRetry: number): Promise<number> {
+		const abandoned = await client.query<{ count: number }>("SELECT COUNT(*)::int AS count FROM step_attempts WHERE step_execution_id = $1 AND error_code = $2 AND attempt_no > $3", [
 			stepExecutionId,
 			ABANDONED_CODE,
+			attemptsBeforeRetry,
 		]);
 		return abandoned.rows[0].count;
 	}
@@ -2833,7 +2867,7 @@ export class DatabaseClient {
 
 		const result = await client.query<{ after: boolean }>(
 			`
-			SELECT NOW() + $2::double precision * INTERVAL '1 millisecond' > created_at + $3::double precision * INTERVAL '1 millisecond' AS after
+			SELECT NOW() + $2::double precision * INTERVAL '1 millisecond' > COALESCE(reopened_at, created_at) + $3::double precision * INTERVAL '1 millisecond' AS after
 			FROM runs
 			WHERE id = $1
 			`,
@@ -2935,16 +2969,77 @@ export class DatabaseClient {
 			[runId, ABANDONED_CODE, ABANDONED_MESSAGE],
 		);
 
+		// The status the step had is kept as its mark (decision F55), so that a retry of the run can set it back.
 		await client.query(
 			`
 			UPDATE step_executions s
-			SET status = CASE WHEN s.status = 'pending' THEN 'skipped' ELSE 'failed_terminal' END, updated_at = NOW()
+			SET status = CASE WHEN s.status = 'pending' THEN 'skipped' ELSE 'failed_terminal' END, closed_from = s.status, updated_at = NOW()
 			WHERE s.run_id = $1
 				AND s.status IN ('pending', 'running', 'waiting', 'failed_retryable')
 				AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.step_execution_id = s.id)
 			`,
 			[runId],
 		);
+	}
+
+	/**
+	 * Reopens a failed run at a step that failed for good (decisions F3, F34):
+	 * the run is running again and dated as reopened, the step is pending with
+	 * a job, and every step the end of the run had closed (marked by
+	 * `closed_from`, decision F55) is set back to where it was: pending,
+	 * running, and a dropped retry as pending with a job due now, a wait as
+	 * waiting with its job at its time. A step a branch skipped has no mark and
+	 * stays skipped. Attempt numbers continue; the policy counts from here.
+	 *
+	 * One transaction under the run's lock: two retries at the same moment
+	 * make one job, since the second finds the run running. A canceled run is
+	 * not reopened. The run executes the version or the snapshot it had.
+	 */
+	async retryStep(ownerId: string, runId: string, stepId: string): Promise<RetryStepResult> {
+		return this.asUser(ownerId, async (client) => {
+			const run = await client.query<Pick<Run, "status">>("SELECT r.status FROM runs r JOIN workflows w ON w.id = r.workflow_id WHERE r.id = $2 AND w.owner_id = $1 FOR UPDATE OF r", [ownerId, runId]);
+			if (run.rows.length === 0) return { status: "not_found" };
+
+			const step = await client.query<Pick<StepExecution, "status">>("SELECT status FROM step_executions WHERE id = $2 AND run_id = $1", [runId, stepId]);
+			if (step.rows.length === 0) return { status: "step_not_found" };
+
+			if (run.rows[0].status !== "failed") return { status: "run_not_failed", runStatus: run.rows[0].status };
+			if (step.rows[0].status !== "failed_terminal") return { status: "step_not_failed", stepStatus: step.rows[0].status };
+
+			await client.query("UPDATE runs SET status = 'running', reopened_at = NOW(), finished_at = NULL WHERE id = $1", [runId]);
+
+			// The named step, and every step the end of the run closed, as the end found them; a wait keeps its time.
+			const reopened = await client.query<{ id: string; owner_id: string; available_at: Date }>(
+				`
+				UPDATE step_executions s
+				SET status = CASE WHEN s.closed_from = 'waiting' THEN 'waiting' ELSE 'pending' END,
+					attempts_before_retry = CASE
+						WHEN s.closed_from = 'waiting' THEN s.attempts_before_retry
+						ELSE (SELECT COALESCE(MAX(a.attempt_no), 0) FROM step_attempts a WHERE a.step_execution_id = s.id)
+					END,
+					closed_from = NULL,
+					updated_at = NOW()
+				WHERE s.run_id = $1 AND (s.id = $2 OR s.closed_from IS NOT NULL)
+				RETURNING s.id, s.owner_id, CASE WHEN s.status = 'waiting' THEN GREATEST(s.resume_at, NOW()) ELSE NOW() END AS available_at
+				`,
+				[runId, stepId],
+			);
+			for (const row of reopened.rows) {
+				await client.query("INSERT INTO jobs (step_execution_id, owner_id, available_at) VALUES ($1, $2, $3) ON CONFLICT (step_execution_id) DO NOTHING", [row.id, row.owner_id, row.available_at]);
+			}
+
+			const record = await client.query<RunRecordRow>(
+				`
+				SELECT ${RUN_RECORD_COLUMNS}
+				FROM runs r
+				JOIN workflows w ON w.id = r.workflow_id
+				LEFT JOIN workflow_versions v ON v.id = r.workflow_version_id
+				WHERE r.id = $1
+				`,
+				[runId],
+			);
+			return { status: "retried", run: toRunRecord(record.rows[0]) };
+		});
 	}
 }
 

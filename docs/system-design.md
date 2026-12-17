@@ -180,13 +180,14 @@ Separate `step_executions` from `step_attempts`: one HTTP step might need three 
 
 ```text
 QUEUED -> RUNNING <-> WAITING
-   |          |
+   |          |  ^
+   |          |  | retry step (Phase 4, F34)
    |          +----> SUCCEEDED
-   |          +----> FAILED
+   |          +----> FAILED --+
    +----------+----> CANCELED
 ```
 
-A run that is canceled before a worker began its first step goes from `QUEUED` to `CANCELED` without running. A run enters `WAITING` when unfinished work is delayed. Individual attempts have their own running, success, retryable-failure, and terminal-failure states. Centralize transition validation; terminal runs must not become running again.
+A run that is canceled before a worker began its first step goes from `QUEUED` to `CANCELED` without running. A run enters `WAITING` when unfinished work is delayed. Individual attempts have their own running, success, retryable-failure, and terminal-failure states. Centralize transition validation; terminal runs must not become running again, with one exception since Phase 4: a `FAILED` run is reopened by "Retry step" (section 11.4, decisions F3 and F34 of [PHASE_4_PLAN.md](PHASE_4_PLAN.md)), on the owner's request and at a step that failed for good. A `CANCELED` run is never reopened.
 
 ## 8. Worker claims, leases, and fencing
 

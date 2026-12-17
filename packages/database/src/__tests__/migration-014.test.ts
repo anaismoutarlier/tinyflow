@@ -117,8 +117,9 @@ describe.skipIf(!url)("migration 014: webhooks", () => {
 		if (before014Dir) await rm(before014Dir, { recursive: true, force: true });
 	});
 
-	it("applies as the first pending migration", () => {
-		expect(applied).toEqual(["014_webhooks.sql"]);
+	it("applies as the first pending migration, and the ones after it apply on top", () => {
+		expect(applied[0]).toBe("014_webhooks.sql");
+		expect(applied).toEqual([...applied].sort());
 	});
 
 	describe("workflows.active (decision F33)", () => {

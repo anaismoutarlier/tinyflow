@@ -34,6 +34,8 @@ export const ApiErrorCodeSchema = z.enum([
 	"WEBHOOK_NOT_CREATED", // 409: a signing secret needs a webhook, and the workflow has no token yet (decision F32)
 	"RUN_NOT_FINISHED", // 409: the run is still in progress and cannot be rerun yet
 	"RUN_FINISHED", // 409: the run has succeeded or failed and can no longer be canceled
+	"RUN_NOT_FAILED", // 409: only a run that failed is reopened by a retry of a step (decision F34)
+	"STEP_NOT_FAILED", // 409: only a step that failed for good is retried
 	"CREDENTIAL_NAME_TAKEN", // 409: the user has a credential of that name already
 	"CREDENTIAL_IN_USE", // 409: the latest published version of a workflow that is not archived refers to the credential (decision C11)
 	"PAYLOAD_TOO_LARGE", // 413: the request body, or the trigger payload in it

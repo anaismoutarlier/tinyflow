@@ -154,7 +154,7 @@ describe("the webhook schemas", () => {
 		expect(TriggerSourceSchema.options).toEqual(["manual", "test", "rerun", "webhook"]);
 	});
 
-	it.each(["INVALID_SIGNATURE", "WORKFLOW_INACTIVE", "TRIGGER_NOT_WEBHOOK", "WEBHOOK_NOT_CREATED", "RATE_LIMITED"])("ApiErrorCodeSchema knows %s", (code) => {
+	it.each(["INVALID_SIGNATURE", "WORKFLOW_INACTIVE", "TRIGGER_NOT_WEBHOOK", "WEBHOOK_NOT_CREATED", "RATE_LIMITED", "RUN_NOT_FAILED", "STEP_NOT_FAILED"])("ApiErrorCodeSchema knows %s", (code) => {
 		expect(ApiErrorCodeSchema.safeParse(code).success).toBe(true);
 	});
 });

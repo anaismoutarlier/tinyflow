@@ -620,8 +620,8 @@ export class WorkflowWorker {
 			// Not a failure of the step: the step is not this worker's to record any more.
 			if (error instanceof JobGivenUp) throw error;
 
-			// What the policy has seen: the attempts of the trace without the ones that were lost with their worker.
-			const attemptsUsed = attemptNo - abandonedAttempts;
+			// What the policy has seen: the attempts since the latest retry (decision F55), without the ones that were lost with their worker.
+			const attemptsUsed = attemptNo - attempt.attemptsBeforeRetry - abandonedAttempts;
 			// Scrubbed before the message is cut, and once more after: nothing of a secret reaches the record.
 			const secrets = credentials.secrets();
 			const classification = classifyError(scrubError(error, secrets));

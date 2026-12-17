@@ -38,6 +38,8 @@ const runIdParam: RequestParamHandler = (req, res, next, value) => {
 	next(UuidSchema.safeParse(value).success ? undefined : runNotFound());
 };
 
+const stepNotFound = (): ApiError => new ApiError(404, "NOT_FOUND", "Step not found");
+
 const TimeSchema = z.string().datetime({ offset: true });
 
 /**
@@ -258,6 +260,35 @@ export function createRunsRouter({ store }: RunsRouterOptions): Router {
 					throw new ApiError(409, "RUN_NOT_FINISHED", "Run is not finished. Only a run that succeeded, failed, or was canceled can be rerun");
 				case "not_published":
 					throw notPublished();
+			}
+		}),
+	);
+
+	// Reopens a failed run at a step that failed for good (decisions F3, F34):
+	// the step runs again in the same trace, with the same idempotency key, and
+	// the steps the failure had closed run again too. Answers 202 with the run,
+	// running again. After the request and the 404s: 409 RUN_NOT_FAILED (a
+	// canceled run is not reopened), 409 STEP_NOT_FAILED.
+	router.post(
+		"/runs/:runId/steps/:stepId/retry",
+		asyncHandler(async (req, res) => {
+			parseBody(EmptyRequestSchema, req.body);
+			if (!UuidSchema.safeParse(req.params.stepId).success) throw stepNotFound();
+
+			const result = await store.retryStep(userOf(req), req.params.runId, req.params.stepId);
+
+			switch (result.status) {
+				case "retried":
+					res.status(202).json(toRunSummary(result.run));
+					return;
+				case "not_found":
+					throw runNotFound();
+				case "step_not_found":
+					throw stepNotFound();
+				case "run_not_failed":
+					throw new ApiError(409, "RUN_NOT_FAILED", `Run is ${result.runStatus}. Only a run that failed can be reopened at a step`);
+				case "step_not_failed":
+					throw new ApiError(409, "STEP_NOT_FAILED", `Step is ${result.stepStatus}. Only a step that failed for good can be retried`);
 			}
 		}),
 	);
