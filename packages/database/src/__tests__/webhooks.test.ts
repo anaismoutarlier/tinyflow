@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
-import type { StartWebhookRunResult, WebhookStartPlan } from "../queries.js";
+import { DatabaseClient, type StartWebhookRunResult, type WebhookStartPlan } from "../queries.js";
 import { createTestDatabase, seedUser, type TestDatabase } from "../testing.js";
 
 // Integration tests: need a real PostgreSQL. Skipped unless TEST_DATABASE_URL
@@ -237,6 +237,54 @@ describe.skipIf(!url)("DatabaseClient and webhooks", () => {
 			expect(results.filter((result) => result.status === "started")).toHaveLength(1);
 			expect(new Set(results.map(runOf)).size).toBe(1);
 			expect(await runRows(id)).toHaveLength(1);
+		});
+
+		// Step 11 (decision F35): the same delivery arrives again while the first start is being stored.
+		it("gives a delivery that arrives again while the first is being stored the first one's run", async () => {
+			const id = await published();
+
+			// A client of the API's role whose connections pause on the statement that records the delivery, inside the transaction, until released.
+			let release: () => void = () => {};
+			const released = new Promise<void>((resolve) => (release = resolve));
+			let reached: () => void = () => {};
+			const reachedPromise = new Promise<void>((resolve) => (reached = resolve));
+			const pausing = {
+				async connect() {
+					const client = await t.api.pool.connect();
+					return new Proxy(client, {
+						get(target, property, receiver) {
+							if (property === "query") {
+								return async (text: string, params?: unknown[]) => {
+									const result = await target.query(text, params);
+									if (/INSERT INTO trigger_deliveries/.test(text)) {
+										reached();
+										await released;
+									}
+									return result;
+								};
+							}
+							const value = Reflect.get(target, property, receiver);
+							return typeof value === "function" ? value.bind(target) : value;
+						},
+					});
+				},
+				query: (text: string, params?: unknown[]) => t.api.pool.query(text, params),
+			} as unknown as typeof t.api.pool;
+			const slow = new DatabaseClient(pausing);
+
+			const first = slow.startWebhookRun(alice, id, { limits: LIMITS, prepare: () => accept({ n: 1 }, "d-1") });
+			await reachedPromise;
+			// The second arrives now: it waits for the first on the unique key of the delivery.
+			const second = start(id, () => accept({ n: 2 }, "d-1"));
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			expect(await runRows(id)).toHaveLength(0);
+			release();
+
+			const [a, b] = await Promise.all([first, second]);
+			expect(a.status).toBe("started");
+			expect(b).toEqual({ status: "repeated", run: { id: runOf(a), status: "queued", mode: "published" } });
+			expect(await runRows(id)).toHaveLength(1);
+			expect((await runRows(id))[0].trigger_payload_json).toEqual({ n: 1 });
 		});
 
 		it("starts a run for every request without a delivery ID", async () => {
