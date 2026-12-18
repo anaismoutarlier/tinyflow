@@ -404,6 +404,8 @@ Added on 2026-12-04, after a review of what protects the database. It comes befo
 - HTTP node, retries with backoff, delay, lease renewal, webhook trigger with its receiver endpoint, idempotency, persisted step logs.
 - Done: simulated transient failures recover; duplicates are controlled/documented.
 - Credentials for the HTTP node, moved here from Phase 6 on 2026-12-10 so that the node does not ship without authentication: encrypted storage, the worker's use of them, and the credential endpoints. API keys only ([system-design.md §12.2](system-design.md#122-credentials)).
+- Also built, decided in the plan: the Filter node (F2), "Retry step" (F3), and fault-injection tests at seams of the worker's store and the database pool (F35).
+- Status (2026-12-17): implemented and under review. A 500 answered by the target is retried and the run succeeds; a worker killed in the middle of a request and during a delay is replaced after its lease, with the same idempotency key; a webhook delivery sent twice with one delivery ID gives one run; every attempt is in a sanitized trace with its category; what is guaranteed about side effects is written in one place ([system-design.md §9](system-design.md#what-is-guaranteed-about-side-effects)). The walk-through with its output is in [PHASE_4_HANDOFF.md](PHASE_4_HANDOFF.md#the-walk-through); the suite has 4,520 tests, 4,423 of them from the tree of the phase.
 
 ### Phase 5 — Visual product (1–2 weekends)
 
