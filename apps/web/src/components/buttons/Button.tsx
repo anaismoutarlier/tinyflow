@@ -26,7 +26,7 @@ export function Button({
 	return (
 		<button
 			className={cn(
-				"h-10 px-6 min-w-30 mx-[3px] mb-[3px] rounded-[30px] outline outline-[0.50px] outline-offset-[-0.50px] inline-flex justify-center items-center gap-2 enabled:cursor-pointer overflow-hidden font-courier uppercase text-sm font-normal disabled:bg-[color-mix(in_oklab,var(--subtle-6)_40%,var(--light))] disabled:text-dark disabled:outline-transparent",
+				"h-10 px-6 min-w-30 mx-[3px] mb-[3px] rounded-[30px] outline outline-[0.50px] outline-offset-[-0.50px] inline-flex justify-center items-center gap-2 enabled:cursor-pointer overflow-hidden font-heading uppercase text-sm font-normal disabled:bg-[color-mix(in_oklab,var(--subtle-6)_40%,var(--light))] disabled:text-dark tracking-wide text-nowrap disabled:outline-transparent",
 				raised
 					? "transition-shadow duration-200 disabled:shadow-emphasis shadow-2 enabled:focus:animate-shadow-reset active:animate-none enabled:active:shadow-none enabled:hover:shadow-1"
 					: variant === "white"
