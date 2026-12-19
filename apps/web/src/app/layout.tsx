@@ -1,5 +1,16 @@
 import "./globals.css";
 import type { Metadata } from "next";
+import { Cousine, Courier_Prime } from "next/font/google";
+
+const fontSans = Cousine({
+	variable: "--font-sans",
+	weight: ["400", "700"],
+});
+
+const fontCourier = Courier_Prime({
+	variable: "--font-courier",
+	weight: ["400", "700"],
+});
 
 export const metadata: Metadata = {
 	title: "tinyflow",
@@ -7,7 +18,9 @@ export const metadata: Metadata = {
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
-	<html lang="en" className={`h-full w-screen overflow-hidden antialiased bg-surface`}>
-		<body className="min-h-screen w-full flex flex-col bg-[url('/dot-matrix.svg')] bg-repeat">{children}</body>
-	</html>;
+	return (
+		<html lang="en" className={`h-full w-screen ${fontCourier.variable} ${fontSans.variable} overflow-hidden antialiased`}>
+			<body className="min-h-screen w-full flex flex-col">{children}</body>
+		</html>
+	);
 }
