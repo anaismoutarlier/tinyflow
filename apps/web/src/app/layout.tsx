@@ -2,7 +2,7 @@ import "./globals.css";
 import type { Metadata } from "next";
 import { Cousine, Courier_Prime } from "next/font/google";
 import { cn } from "@/lib/utils";
-import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
+import { SidebarProvider } from "@/components/ui/sidebar";
 import { AppSidebar } from "@/components/sidebar";
 
 const fontSans = Cousine({ weight: ["400", "700"], variable: "--font-sans" });
@@ -26,10 +26,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
 			<body className="min-h-screen w-full flex flex-col">
 				<SidebarProvider>
 					<AppSidebar />
-					<main>
-						<SidebarTrigger />
-						{children}
-					</main>
+					<main className="relative">{children}</main>
 				</SidebarProvider>
 			</body>
 		</html>
