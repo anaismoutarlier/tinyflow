@@ -160,6 +160,8 @@
 
 	--color-background: var(--background);
 
+	--radius-xs: 3px;
+
 	--radius-sm: calc(var(--radius) * 0.6);
 
 	--radius-md: calc(var(--radius) * 0.8);
