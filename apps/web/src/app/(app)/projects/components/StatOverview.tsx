@@ -1,5 +1,3 @@
-import { Fragment } from "react/jsx-runtime";
-
 export function StatOverview({
 	nbProjects,
 	nbWorkflows,
@@ -17,7 +15,7 @@ export function StatOverview({
 		{ title: "Success Rate", value: `${percentSuccess}%`, subtitle: `Across ${nbRuns} runs this month` },
 	];
 	return (
-		<div className="w-full relative px-5 sm:px-10 md:px-14 lg:px-20 py-6 bg-surface rounded-tl-xs rounded-tr-xl rounded-bl-xl rounded-br-xs shadow-3 outline outline-1 outline-offset-[-1px] outline-subtle-6 flex justify-center">
+		<div className="w-full relative px-5 sm:px-10 md:px-14 lg:px-20 py-6 bg-surface rounded-tl-xs rounded-tr-xl rounded-bl-xl rounded-br-xs shadow-1 sm:shadow-3 outline outline-1 outline-offset-[-1px] outline-subtle-6 flex justify-center">
 			<div className="flex justify-between gap-4 sm:max-w-4xl w-full flex-col sm:flex-row">
 				{items.map((el, i) => (
 					<div key={el.title} className="flex flex-col sm:flex-row gap-8">

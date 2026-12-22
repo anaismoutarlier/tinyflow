@@ -3,7 +3,7 @@ import { Logomark } from "../../logomark";
 
 export function Header() {
 	return (
-		<div className="flex md:hidden h-auto w-full fixed top-0 left-0 items-center justify-between bg-panel-surface p-4">
+		<div className="z-1 flex md:hidden h-auto w-full fixed top-0 left-0 items-center justify-between bg-panel-surface p-4">
 			<Logomark size="small" />
 			<div className="flex items-center gap-2">
 				<div className="size-6 shrink-0 rounded-full border border-accent flex items-center justify-center">

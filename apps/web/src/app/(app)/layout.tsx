@@ -6,7 +6,7 @@ export default function AppLayout({ children }: LayoutProps<"/">) {
 		<SidebarProvider>
 			<AppSidebar />
 			<Header />
-			<main className="w-full relative py-6 px-8 gap-2 pt-20 md:pt-6">{children}</main>
+			<main className="isolate z-0 w-full max-w-full relative px-8 gap-2 py-20 md:py-6">{children}</main>
 			<BottomNav />
 		</SidebarProvider>
 	);

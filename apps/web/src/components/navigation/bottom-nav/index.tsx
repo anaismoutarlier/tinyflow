@@ -7,7 +7,7 @@ import { useState } from "react";
 export function BottomNav() {
 	const [value, setValue] = useState(menuItems[0].name);
 	return (
-		<div className="flex md:hidden fixed bottom-0 left-0 bg-panel-surface w-full p-2">
+		<footer className="z-1 flex md:hidden fixed bottom-0 left-0 bg-panel-surface w-full p-2">
 			<Tabs className="w-full" selectedKey={value}>
 				<TabsList className="w-full">
 					{menuItems.map((el) => (
@@ -24,6 +24,6 @@ export function BottomNav() {
 					))}
 				</TabsList>
 			</Tabs>
-		</div>
+		</footer>
 	);
 }
