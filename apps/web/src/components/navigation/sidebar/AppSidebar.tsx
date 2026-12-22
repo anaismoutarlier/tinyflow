@@ -10,9 +10,10 @@ import {
 	SidebarHeader,
 	useSidebar,
 } from "@/components/ui/sidebar";
-import Image from "next/image";
-import { Folder, Clock1, Key, User, ChevronRight, ChevronLeft } from "lucide-react";
+import { User, ChevronRight, ChevronLeft } from "lucide-react";
 import { usePathname } from "next/navigation";
+import { Logomark } from "@/components/logomark";
+import { menuItems } from "../root-nav";
 
 export function CustomTrigger() {
 	const { toggleSidebar, open } = useSidebar();
@@ -31,31 +32,10 @@ export function CustomTrigger() {
 	);
 }
 
-const menuItems = [
-	{
-		name: "projects",
-		label: "Projects",
-		href: "/projects",
-		icon: Folder,
-	},
-	{
-		name: "run-history",
-		label: "Run History",
-		href: "/runs",
-		icon: Clock1,
-	},
-	{
-		name: "secrets",
-		label: "Secrets",
-		href: "/secrets",
-		icon: Key,
-	},
-];
-
 export function AppSidebar() {
 	const pathname = usePathname();
 	return (
-		<Sidebar collapsible="icon" className="bg-panel-surface">
+		<Sidebar collapsible="icon" className="hidden md:flex">
 			<CustomTrigger />
 			<SidebarHeader className="mt-8">
 				<SidebarMenuItem>
@@ -63,10 +43,7 @@ export function AppSidebar() {
 						href="/"
 						className="hover:bg-sidebar! group-data-[collapsible=icon]:py-0! group-data-[collapsible=icon]:px-[3px]! group-data-[collapsible=icon]:gap-0 group-data-[collapsible=icon]:rounded-none"
 					>
-						<Image width={28} height={28} src="/logo.svg" alt="" className="shrink-0" />
-						<div className="justify-start text-dark text-2xl font-bold font-heading leading-8 tracking-widest group-data-[collapsible=icon]:hidden">
-							tinyflow
-						</div>
+						<Logomark size="small" />
 					</SidebarMenuButton>
 				</SidebarMenuItem>
 			</SidebarHeader>

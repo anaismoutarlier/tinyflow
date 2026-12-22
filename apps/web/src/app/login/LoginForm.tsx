@@ -4,6 +4,7 @@ import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Button } from "@/components/buttons";
+import { Drawer, DrawerTrigger, DrawerContent } from "@/components/ui/drawer";
 
 const fields = [
 	{
@@ -53,5 +54,18 @@ export const LoginFormSection = () => {
 				Your credentials stay encrypted and private.
 			</span>
 		</>
+	);
+};
+
+export const LoginFormDrawer = () => {
+	return (
+		<Drawer showSwipeHandle>
+			<DrawerTrigger render={<Button>Sign In</Button>}>Open</DrawerTrigger>
+			<DrawerContent>
+				<div className="px-4 sm:px-7 max-w-md mx-auto py-6 flex flex-col gap-5">
+					<LoginFormSection />
+				</div>
+			</DrawerContent>
+		</Drawer>
 	);
 };
