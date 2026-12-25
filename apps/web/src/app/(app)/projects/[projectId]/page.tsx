@@ -1,3 +1,116 @@
+import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList } from "@/components/ui/breadcrumb";
+import { Button } from "@/components/buttons";
+import { Field } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Info } from "lucide-react";
+import moment from "moment";
+import { WorkflowTable, type Workflow } from "./components/WorkflowTable";
+
+const statuses = [
+	{ label: "Published", value: "published" },
+	{ label: "Draft", value: "draft" },
+];
+
 export default function ProjectPage() {
-	return <div></div>;
+	const project = { title: "Customer operations", description: "Triage requests and keep customer data moving." };
+	const workflows: Workflow[] = [
+		{
+			id: "1",
+			name: "Webhook triage",
+			status: "published",
+			version: "v3",
+			lastRun: moment().subtract(12, "minutes").toDate(),
+			successRate: 99.2,
+			description: "Routes incoming requests by priority",
+		},
+		{
+			id: "2",
+			name: "Daily digest",
+			status: "published",
+			version: "v2",
+			lastRun: moment().subtract(38, "minutes").toDate(),
+			successRate: 100,
+		},
+		{
+			id: "3",
+			name: "Data sync",
+			status: "published",
+			version: "v5",
+			lastRun: moment().subtract(2, "hours").toDate(),
+			successRate: 96.8,
+		},
+		{
+			id: "4",
+			name: "Priority follow-up",
+			status: "draft",
+			version: null,
+		},
+		{
+			id: "5",
+			name: "Customer enrichment",
+			status: "draft",
+			version: null,
+		},
+	];
+
+	return (
+		<div className="w-full relative self-stretch max-w-full flex flex-col gap-6 sm:gap-10 md:gap-12 pt-6">
+			<Breadcrumb>
+				<BreadcrumbList>
+					<BreadcrumbItem>
+						<BreadcrumbLink href="#">Workspace</BreadcrumbLink>
+					</BreadcrumbItem>
+					<BreadcrumbItem>
+						<BreadcrumbLink href="#">Projects</BreadcrumbLink>
+					</BreadcrumbItem>
+					<BreadcrumbItem>
+						<BreadcrumbLink href="#">{project.title}</BreadcrumbLink>
+					</BreadcrumbItem>
+				</BreadcrumbList>
+			</Breadcrumb>
+			<div className="w-full flex-col sm:flex-row flex sm:justify-between gap-3">
+				<div className="flex flex-col pl-2 sm:pl-0">
+					<h1 className="text-dark text-lg sm:text-2xl md:text-3xl xl:text-5xl font-bold font-heading uppercase leading-tight tracking-widest">
+						{project.title}
+					</h1>
+					<p className="text-subtle-1 text-xs md:text-sm xl:text-base font-normal font-sans">{project.description}</p>
+				</div>
+				<Button>+ New Workflow</Button>
+			</div>
+			<div className="w-full flex flex-col gap-3">
+				<div className="w-full flex justify-between items-center">
+					<h2 className="font-sans font-bold font-xl">Workflows</h2>
+					<div className="flex gap-2">
+						<Field>
+							<Input placeholder="Search workflows. . ." className="rounded-3xl bg-surface h-9!" />
+						</Field>
+						<Field>
+							<Select placeholder="All statuses">
+								<SelectTrigger className="rounded-3xl bg-surface h-9!">
+									<SelectValue />
+								</SelectTrigger>
+								<SelectContent>
+									<SelectGroup>
+										{statuses.map((item) => (
+											<SelectItem key={item.value} id={item.value}>
+												{item.label}
+											</SelectItem>
+										))}
+									</SelectGroup>
+								</SelectContent>
+							</Select>
+						</Field>
+					</div>
+				</div>
+				<div className="inline-flex justify-start items-center gap-2.5 relative">
+					<Info className="text-subtle-1 relative -top-0.5" size={14} strokeWidth={1.5} />
+					<div className="justify-start text-subtle-1 text-xs font-normal font-sans leading-tight">
+						Published versions are immutable. Editing a workflow creates a new draft.
+					</div>
+				</div>
+				<WorkflowTable workflows={workflows} />
+			</div>
+		</div>
+	);
 }

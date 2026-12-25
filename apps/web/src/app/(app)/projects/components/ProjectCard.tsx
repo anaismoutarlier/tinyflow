@@ -12,12 +12,12 @@ export function ProjectCard({ title, nbWorkflows, lastUpdated }: { title: string
 					<div className="size-8 bg-accent rounded-full flex items-center justify-center shrink-0">
 						<Folder className="text-surface" size={12} />
 					</div>
-					<div className="text-dark text-base font-bold font-heading uppercase leading-6">{title}</div>
+					<div className="text-dark text-base font-bold font-heading uppercase leading-none">{title}</div>
 				</div>
 				<ArrowUpRight className="text-subtle-1" size={14} />
 			</header>
 			<div className="w-full h-px bg-subtle-6" />
-			<footer className="flex justify-between items-center">
+			<footer className="flex justify-between items-center gap-3">
 				<div className="text-dark text-xs font-medium font-sans leading-none">{nbWorkflows} workflows</div>
 				<div className="text-right justify-start text-subtle-1 text-xs font-normal font-sans leading-none text-balance">
 					Updated {fromNow}
