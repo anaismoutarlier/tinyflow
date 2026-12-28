@@ -73,7 +73,7 @@ export default function ProjectPage() {
 	];
 
 	return (
-		<main className="isolate z-0 w-full max-w-full relative px-8 gap-2 pb-20 pt-26 md:pb-6 md:pt-12 flex flex-col gap-6 sm:gap-10 md:gap-12">
+		<main className="isolate z-0 w-full max-w-full relative px-8 gap-2 pb-20 pt-20 md:pb-6 md:pt-12 flex flex-col gap-6 sm:gap-10 md:gap-12">
 			<WorkspaceBreadcrumb
 				items={[
 					{ label: "Workspace", href: "/workspace" },
@@ -87,29 +87,37 @@ export default function ProjectPage() {
 						{project.title}
 					</h1>
 					<p className="text-subtle-1 text-xs md:text-sm xl:text-base font-normal font-sans">{project.description}</p>
+					<div className="flex gap-2 items-center mt-3">
+						<div className="px-3 py-2 bg-accent rounded-2xl outline outline-1 outline-offset-[-1px] outline-light inline-flex text-xxs justify-center items-center gap-2.5 text-light leading-none">
+							5 workflows
+						</div>
+						<div className="justify-start text-subtle-1 text-xxs font-normal font-sans leading-none text-balance">
+							Last updated 12 minutes ago
+						</div>
+					</div>
 				</div>
 				<Button>+ New Workflow</Button>
 			</div>
 			<div className="w-full flex flex-col gap-3">
-				<div className="w-full flex justify-between items-center">
-					<h2 className="font-sans font-bold font-xl">Workflows</h2>
-					<div className="flex gap-2">
+				<div className="w-full flex justify-between sm:items-center flex-col sm:flex-row">
+					<h2 className="font-sans font-bold font-xl pl-1.5 sm:pl-0">Workflows</h2>
+					<div className="flex gap-2 flex-col sm:flex-row">
 						<Field>
 							<Input
 								placeholder="Search workflows. . ."
-								className="rounded-3xl bg-surface h-9!"
+								className="rounded-3xl bg-surface h-9! text-xxs"
 								aria-label="Search workflows"
 							/>
 						</Field>
 						<Field>
 							<Select placeholder="All statuses" aria-label="Select workflows by status">
-								<SelectTrigger className="rounded-3xl bg-surface h-9!">
+								<SelectTrigger className="rounded-3xl bg-surface h-9! text-xxs">
 									<SelectValue />
 								</SelectTrigger>
 								<SelectContent>
 									<SelectGroup>
 										{statuses.map((item) => (
-											<SelectItem key={item.value} id={item.value}>
+											<SelectItem key={item.value} id={item.value} className="text-xxs">
 												{item.label}
 											</SelectItem>
 										))}

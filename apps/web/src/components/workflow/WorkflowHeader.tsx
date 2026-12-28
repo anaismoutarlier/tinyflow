@@ -28,21 +28,21 @@ const menuItems = [
 export function WorkflowTabs() {
 	const [value, setValue] = useState("editor");
 	return (
-		<div className="rounded-3xl bg-white border border-subtle-6">
+		<div className="w-fit rounded-3xl bg-white border border-subtle-6">
 			<Tabs selectedKey={value}>
 				<TabsList className="bg-transparent h-10!">
 					{menuItems.map((el) => (
 						<TabsTrigger
 							id={el.name}
 							key={el.name}
-							className="pl-5 data-selected:bg-subtle-4 self-stretch rounded-2xl before:size-1.5 before:bg-transparent data-selected:before:bg-dark before:rounded-full before:absolute before:left-3 before:top-3"
+							className="pl-4 sm:pl-5 data-selected:bg-subtle-4 self-stretch rounded-2xl before:size-1.5 before:bg-transparent data-selected:before:bg-dark before:rounded-full before:absolute before:left-3 before:top-3"
 						>
 							<Link
 								href={el.href}
-								className="w-full h-full self-stretch px-3 flex items-center justify-center gap-2"
+								className="flex-1 sm:flex-0 w-full h-full self-stretch px-3 flex items-center justify-center gap-2"
 								onClick={() => setValue(el.name)}
 							>
-								<span className="text-nowrap text-xxs sm:text-sm">{el.label}</span>
+								<span className="text-nowrap text-xxs sm:text-xs">{el.label}</span>
 							</Link>
 						</TabsTrigger>
 					))}
@@ -71,7 +71,7 @@ export function WorkflowHeader({
 }) {
 	const lastUpdatedAt = moment(updatedAt).fromNow();
 	return (
-		<div className="w-full px-3 sm:px-6 md:px-8 py-5 sm:py-8 md:py-10 mt-14 md:mt-0 flex flex-col justify-start items-start gap-3">
+		<div className="w-full px-3 sm:px-6 md:px-8 py-5 sm:py-8 md:py-10 mt-14 md:mt-0 flex flex-col justify-start items-start gap-6">
 			<WorkspaceBreadcrumb
 				items={[
 					{ label: "Projects", href: "/workspace" },
@@ -80,8 +80,8 @@ export function WorkflowHeader({
 				]}
 			/>
 			<div className="self-stretch w-full inline-flex flex-col sm:flex-row gap-3 sm:justify-between sm:items-center">
-				<div className="flex flex-col md:flex-row items-start justify-start md:items-center gap-2">
-					<h1 className="text-dark text-xl sm:text-2xl md:text-3xl font-bold font-heading uppercase leading-none tracking-widest text-balance sm:max-w-[150px]">
+				<div className="px-2 sm:px-0 flex flex-col lg:flex-row items-start justify-start lg:items-center gap-2">
+					<h1 className="text-dark text-2xl md:text-3xl font-bold font-heading uppercase leading-none tracking-widest text-balance sm:max-w-[150px] lg:max-w-sm">
 						{name}
 					</h1>
 					<div className="flex gap-2 items-center">
@@ -99,7 +99,7 @@ export function WorkflowHeader({
 
 				<div className="self-stretch flex flex-col sm:hidden justify-start items-center gap-3">
 					<Button className="w-full">Publish</Button>
-					<div className="flex items-center gap-2 self-stretch items-stretch">
+					<div className="flex items-center gap-1 self-stretch items-stretch">
 						<Button variant="white" className="self-stretch flex-1">
 							Test Run
 						</Button>
