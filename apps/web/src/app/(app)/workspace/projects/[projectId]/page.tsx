@@ -1,11 +1,11 @@
-import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList } from "@/components/ui/breadcrumb";
+import { WorkspaceBreadcrumb } from "@/components/breadcrumb";
 import { Button } from "@/components/buttons";
 import { Field } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Info } from "lucide-react";
 import moment from "moment";
-import { WorkflowTable, type Workflow } from "./components/WorkflowTable";
+import { WorkflowTable, type Workflow } from "../../../../../components/workspace/WorkflowTable";
 
 const statuses = [
 	{ label: "Published", value: "published" },
@@ -23,6 +23,10 @@ export default function ProjectPage() {
 			lastRun: moment().subtract(12, "minutes").toDate(),
 			successRate: 99.2,
 			description: "Routes incoming requests by priority",
+			project: {
+				id: "1",
+			},
+			active: false,
 		},
 		{
 			id: "2",
@@ -31,6 +35,10 @@ export default function ProjectPage() {
 			version: "v2",
 			lastRun: moment().subtract(38, "minutes").toDate(),
 			successRate: 100,
+			project: {
+				id: "1",
+			},
+			active: true,
 		},
 		{
 			id: "3",
@@ -39,36 +47,40 @@ export default function ProjectPage() {
 			version: "v5",
 			lastRun: moment().subtract(2, "hours").toDate(),
 			successRate: 96.8,
+			project: {
+				id: "1",
+			},
+			active: true,
 		},
 		{
 			id: "4",
 			name: "Priority follow-up",
 			status: "draft",
 			version: null,
+			project: {
+				id: "1",
+			},
 		},
 		{
 			id: "5",
 			name: "Customer enrichment",
 			status: "draft",
 			version: null,
+			project: {
+				id: "1",
+			},
 		},
 	];
 
 	return (
-		<div className="w-full relative self-stretch max-w-full flex flex-col gap-6 sm:gap-10 md:gap-12 pt-6">
-			<Breadcrumb>
-				<BreadcrumbList>
-					<BreadcrumbItem>
-						<BreadcrumbLink href="#">Workspace</BreadcrumbLink>
-					</BreadcrumbItem>
-					<BreadcrumbItem>
-						<BreadcrumbLink href="#">Projects</BreadcrumbLink>
-					</BreadcrumbItem>
-					<BreadcrumbItem>
-						<BreadcrumbLink href="#">{project.title}</BreadcrumbLink>
-					</BreadcrumbItem>
-				</BreadcrumbList>
-			</Breadcrumb>
+		<main className="isolate z-0 w-full max-w-full relative px-8 gap-2 pb-20 pt-26 md:pb-6 md:pt-12 flex flex-col gap-6 sm:gap-10 md:gap-12">
+			<WorkspaceBreadcrumb
+				items={[
+					{ label: "Workspace", href: "/workspace" },
+					{ label: "Projects", href: "/workspace#projects" },
+					{ label: project.title, href: "#" },
+				]}
+			/>
 			<div className="w-full flex-col sm:flex-row flex sm:justify-between gap-3">
 				<div className="flex flex-col pl-2 sm:pl-0">
 					<h1 className="text-dark text-lg sm:text-2xl md:text-3xl xl:text-5xl font-bold font-heading uppercase leading-tight tracking-widest">
@@ -83,10 +95,14 @@ export default function ProjectPage() {
 					<h2 className="font-sans font-bold font-xl">Workflows</h2>
 					<div className="flex gap-2">
 						<Field>
-							<Input placeholder="Search workflows. . ." className="rounded-3xl bg-surface h-9!" />
+							<Input
+								placeholder="Search workflows. . ."
+								className="rounded-3xl bg-surface h-9!"
+								aria-label="Search workflows"
+							/>
 						</Field>
 						<Field>
-							<Select placeholder="All statuses">
+							<Select placeholder="All statuses" aria-label="Select workflows by status">
 								<SelectTrigger className="rounded-3xl bg-surface h-9!">
 									<SelectValue />
 								</SelectTrigger>
@@ -111,6 +127,6 @@ export default function ProjectPage() {
 				</div>
 				<WorkflowTable workflows={workflows} />
 			</div>
-		</div>
+		</main>
 	);
 }

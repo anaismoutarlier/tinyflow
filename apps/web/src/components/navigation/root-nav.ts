@@ -4,7 +4,7 @@ export const menuItems = [
 	{
 		name: "projects",
 		label: "Projects",
-		href: "/projects",
+		href: "/workspace",
 		icon: Folder,
 	},
 	{

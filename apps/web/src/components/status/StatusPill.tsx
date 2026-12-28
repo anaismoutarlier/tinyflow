@@ -10,7 +10,7 @@ export function StatusPill({ status }: { status: "published" | "draft" }) {
 					isDraft ? "bg-surface border border-subtle-1" : "bg-status-success",
 				)}
 			/>
-			<span className="text-dark text-xs font-medium font-sans leading-none">{isDraft ? "Draft" : "Published"}</span>
+			<span className="text-dark text-xxs font-medium font-sans leading-none">{isDraft ? "Draft" : "Published"}</span>
 		</div>
 	);
 }

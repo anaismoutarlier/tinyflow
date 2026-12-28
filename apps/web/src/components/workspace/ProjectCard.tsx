@@ -2,11 +2,24 @@
 
 import { Folder, ArrowUpRight } from "lucide-react";
 import moment from "moment";
-
-export function ProjectCard({ title, nbWorkflows, lastUpdated }: { title: string; nbWorkflows: number | string; lastUpdated: Date }) {
+import Link from "next/link";
+export function ProjectCard({
+	title,
+	nbWorkflows,
+	lastUpdated,
+	id,
+}: {
+	id: string;
+	title: string;
+	nbWorkflows: number | string;
+	lastUpdated: Date;
+}) {
 	const fromNow = moment(lastUpdated).fromNow();
 	return (
-		<article className="self-stretch p-6 relative bg-surface rounded-tl-xl rounded-tr-xs rounded-bl-xl rounded-br-xs shadow-1 md:shadow-3 outline outline-1 outline-offset-[-1px] outline-subtle-6 flex flex-col gap-5">
+		<Link
+			href={`/workspace/projects/${id}`}
+			className="self-stretch p-6 relative bg-surface rounded-tl-xl rounded-tr-xs rounded-bl-xl rounded-br-xs shadow-1 md:shadow-3 outline outline-1 outline-offset-[-1px] outline-subtle-6 flex flex-col gap-5"
+		>
 			<header className="flex gap-3 items-center justify-between gap-8">
 				<div className="flex gap-2 items-center">
 					<div className="size-8 bg-accent rounded-full flex items-center justify-center shrink-0">
@@ -23,6 +36,6 @@ export function ProjectCard({ title, nbWorkflows, lastUpdated }: { title: string
 					Updated {fromNow}
 				</div>
 			</footer>
-		</article>
+		</Link>
 	);
 }
