@@ -10,12 +10,19 @@ import {
 	Controls,
 	MiniMap,
 	Background,
+	GetMiniMapNodeAttribute,
 } from "@xyflow/react";
-import type { WorkflowDefinition } from "@tinyflow/schemas";
+import type { NodeKind, WorkflowDefinition } from "@tinyflow/schemas";
 import { Node } from "./Node";
+import { NODE_TYPE_CONFIG } from "./node-config";
 
 const nodeTypes = {
 	workflowNode: Node,
+};
+
+const getNodeColor: GetMiniMapNodeAttribute = (node) => {
+	const nodeConfig = NODE_TYPE_CONFIG[node.data.kind as NodeKind];
+	return nodeConfig.nodeColor;
 };
 
 export function Canvas({ workflow }: { workflow: WorkflowDefinition }) {
@@ -44,7 +51,7 @@ export function Canvas({ workflow }: { workflow: WorkflowDefinition }) {
 			nodeTypes={nodeTypes}
 		>
 			<Controls orientation="horizontal" style={{ borderRadius: 20, overflow: "hidden" }} />
-			<MiniMap />
+			<MiniMap nodeColor={getNodeColor} nodeStrokeWidth={2} />
 			<Background variant={BackgroundVariant.Dots} gap={12} size={1} color="rgba(160, 163, 154, 0.38)" bgColor="#F2F2ED" />
 		</ReactFlow>
 	);
