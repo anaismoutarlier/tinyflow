@@ -2,6 +2,7 @@ import "./globals.css";
 import type { Metadata } from "next";
 import { Cousine, Courier_Prime } from "next/font/google";
 import { cn } from "@/lib/utils";
+import "@xyflow/react/style.css";
 
 const fontSans = Cousine({ weight: ["400", "700"], variable: "--font-sans" });
 

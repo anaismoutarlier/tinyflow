@@ -15,21 +15,24 @@ export function Button({
 	iconPosition = "after",
 	children,
 	className,
+	size = "regular",
 	...props
 }: {
 	variant?: "red" | "black" | "white";
 	raised?: boolean;
 	icon?: LucideIcon;
 	iconPosition?: "before" | "after";
+	size?: "compact" | "regular";
 } & ComponentProps<"button">) {
 	const Icon = icon;
 	return (
 		<button
 			className={cn(
-				"h-10 px-6 min-w-30 mx-[3px] mb-[3px] rounded-[30px] outline outline-[0.50px] outline-offset-[-0.50px] inline-flex justify-center items-center gap-2 enabled:cursor-pointer overflow-hidden font-heading uppercase text-sm font-normal disabled:bg-[color-mix(in_oklab,var(--subtle-6)_40%,var(--light))] disabled:text-dark tracking-wide text-nowrap disabled:outline-transparent",
+				"mx-[3px] mb-[3px] rounded-[30px] outline outline-[0.50px] outline-offset-[-0.50px] inline-flex justify-center items-center gap-2 enabled:cursor-pointer overflow-hidden font-heading uppercase font-normal disabled:bg-[color-mix(in_oklab,var(--subtle-6)_40%,var(--light))] disabled:text-dark tracking-wide text-nowrap disabled:outline-transparent",
 				raised
 					? "transition-shadow duration-200 disabled:shadow-emphasis shadow-2 enabled:focus:animate-shadow-reset active:animate-none enabled:active:shadow-none enabled:hover:shadow-1"
 					: "enabled:hover:shadow-emphasis enabled:hover:bg-[color-mix(in_oklab,var(--button-bg)_90%,var(--light))]",
+				size === "compact" ? "h-8 px-4 text-xs" : "h-10 px-6 min-w-30 text-sm",
 				VARIANT_STYLES[variant],
 				className,
 			)}

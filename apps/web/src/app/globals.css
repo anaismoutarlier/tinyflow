@@ -22,6 +22,13 @@
 	--status-success: #187454;
 	--status-warning: #945b12;
 
+	--trigger-node-background: #ffe50d;
+	--transform-node-background: #66ffca;
+	--condition-node-background: #f5d6f2;
+	--log-node-background: #a2d6f9;
+	--request-node-background: #fd89e2;
+	--end-node-background: #ff6700;
+
 	--shadow-emphasis: 0.5px 0.5px 0 0 var(--dark);
 	--shadow-1: 2px 2px 0 0 var(--dark);
 	--shadow-2: 3px 3px 0 0 var(--dark);
@@ -85,6 +92,13 @@
 	--shadow-2: var(--shadow-2);
 	--shadow-3: var(--shadow-3);
 	--shadow-4: var(--shadow-4);
+
+	--color-trigger-node-background: var(--trigger-node-background);
+	--color-transform-node-background: var(--transform-node-background);
+	--color-condition-node-background: var(--condition-node-background);
+	--color-log-node-background: var(--log-node-background);
+	--color-request-node-background: var(--request-node-background);
+	--color-end-node-background: var(--end-node-background);
 
 	--font-sans: var(--font-sans);
 	--font-heading: var(--font-heading);
