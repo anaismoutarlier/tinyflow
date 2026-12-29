@@ -3,7 +3,7 @@ import { Button } from "@/components/buttons";
 import { Field } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Info } from "lucide-react";
+import { Info, Search } from "lucide-react";
 import moment from "moment";
 import { WorkflowTable, type Workflow } from "../../../../../components/workspace/WorkflowTable";
 
@@ -96,19 +96,23 @@ export default function ProjectPage() {
 						</div>
 					</div>
 				</div>
-				<Button>+ New Workflow</Button>
+				<Button size="compact">+ New Workflow</Button>
 			</div>
 			<div className="w-full flex flex-col gap-3">
 				<div className="w-full flex justify-between sm:items-center flex-col sm:flex-row">
 					<h2 className="font-sans font-bold font-xl pl-1.5 sm:pl-0">Workflows</h2>
-					<div className="flex gap-2 flex-col sm:flex-row">
-						<Field>
-							<Input
-								placeholder="Search workflows. . ."
-								className="rounded-3xl bg-surface h-9! text-xxs"
-								aria-label="Search workflows"
-							/>
-						</Field>
+					<form className="flex gap-2 flex-col sm:flex-row">
+						<div className="relative w-full">
+							<Field>
+								<Input
+									placeholder="Search"
+									className="rounded-3xl pl-7 bg-surface h-9! text-xxs!"
+									aria-label="Search workflows"
+									name="search-workflows"
+								/>
+							</Field>
+							<Search className="text-subtle-2 absolute left-2 top-3" size={12} strokeWidth={1.5} />
+						</div>
 						<Field>
 							<Select placeholder="All statuses" aria-label="Select workflows by status">
 								<SelectTrigger className="rounded-3xl bg-surface h-9! text-xxs">
@@ -125,10 +129,10 @@ export default function ProjectPage() {
 								</SelectContent>
 							</Select>
 						</Field>
-					</div>
+					</form>
 				</div>
-				<div className="inline-flex justify-start items-center gap-2.5 relative">
-					<Info className="text-subtle-1 relative -top-0.5" size={14} strokeWidth={1.5} />
+				<div className="inline-flex justify-start items-center gap-1 relative">
+					<Info className="text-subtle-1" size={14} strokeWidth={1.5} />
 					<div className="justify-start text-subtle-1 text-xs font-normal font-sans leading-tight">
 						Published versions are immutable. Editing a workflow creates a new draft.
 					</div>

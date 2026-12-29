@@ -1,19 +1,19 @@
-import { Zap, Play, Move3D, DiagramFlowHorizontal, Globe, Logs, Check, type LucideIcon, Timer, ListFilter } from "lucide-react";
+import { Zap, Play, Move3D, Globe, Logs, Check, type LucideIcon, Timer, ListFilter, createLucideIcon } from "lucide-react";
 import type { NodeKind } from "@tinyflow/schemas";
 import { type HandleProps, Position } from "@xyflow/react";
 
 const TRIGGER_NODE_BG = "bg-trigger-node-background";
-const TRIGGER_NODE_COLOR = "#ffe50d";
+const TRIGGER_NODE_COLOR = "var(--trigger-node-background)";
 const TRANSFORM_NODE_BG = "bg-transform-node-background";
-const TRANSFORM_NODE_COLOR = "#66ffca";
+const TRANSFORM_NODE_COLOR = "var(--transform-node-background)";
 const CONDITION_NODE_BG = "bg-condition-node-background";
-const CONDITION_NODE_COLOR = "#f5d6f2";
+const CONDITION_NODE_COLOR = "var(--condition-node-background)";
 const REQUEST_NODE_BG = "bg-request-node-background";
-const REQUEST_NODE_COLOR = "#fd89e2";
+const REQUEST_NODE_COLOR = "var(--request-node-background)";
 const LOG_NODE_BG = "bg-log-node-background";
-const LOG_NODE_COLOR = "#a2d6f9";
+const LOG_NODE_COLOR = "var(--log-node-background)";
 const END_NODE_BG = "bg-end-node-background";
-const END_NODE_COLOR = "#ff6700";
+const END_NODE_COLOR = "var(--end-node-background)";
 
 const DARK_NODE_FG = "text-dark";
 const LIGHT_NODE_FG = "text-light";
@@ -66,7 +66,20 @@ export const NODE_TYPE_CONFIG: Record<
 	ifElse: {
 		bg: CONDITION_NODE_BG,
 		text: DARK_NODE_FG,
-		icon: DiagramFlowHorizontal,
+		icon: createLucideIcon("CustomMergeUpIcon", [
+			[
+				"path",
+				{
+					d: "M6 3V11M9 6L6 3L3 6M6 11V16C6 17.3261 6.5268 18.5979 7.4645 19.5356C8.4021 20.4732 9.6739 21 11 21M6 11H14C15.0608 11 16.0783 10.5786 16.8284 9.8284C17.5785 9.0783 18 8.0609 18 7V3M21 6L18 3L15 6",
+					key: "main-path",
+				},
+			],
+		]),
+		handles: [
+			{ type: "target", position: Position.Left, id: "default" },
+			{ type: "source", position: Position.Right, id: "true" },
+			{ type: "source", position: Position.Right, id: "false" },
+		],
 		label: "If / Else",
 		radius: "rounded-tl-xl rounded-tr-xs rounded-br-xl rounded-bl-xs",
 		nodeColor: CONDITION_NODE_COLOR,

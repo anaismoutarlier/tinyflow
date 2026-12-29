@@ -19,7 +19,7 @@ export default function WorkspacePage() {
 							Create a project. Connect a few nodes. Let the work flow.
 						</p>
 					</div>
-					<Button>+ New Project</Button>
+					<Button size="compact">+ New Project</Button>
 				</div>
 				<StatOverview nbProjects={3} nbWorkflows={50} percentSuccess={98.6} nbRuns={248} />
 				<div className="flex flex-col max-w-full" id="projects">

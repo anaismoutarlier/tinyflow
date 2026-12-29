@@ -51,7 +51,7 @@ export function Canvas({ workflow }: { workflow: WorkflowDefinition }) {
 			nodeTypes={nodeTypes}
 		>
 			<Controls orientation="horizontal" style={{ borderRadius: 20, overflow: "hidden" }} />
-			<MiniMap nodeColor={getNodeColor} nodeStrokeWidth={2} />
+			<MiniMap nodeColor={getNodeColor} nodeStrokeWidth={2} pannable zoomable />
 			<Background variant={BackgroundVariant.Dots} gap={12} size={1} color="rgba(160, 163, 154, 0.38)" bgColor="#F2F2ED" />
 		</ReactFlow>
 	);

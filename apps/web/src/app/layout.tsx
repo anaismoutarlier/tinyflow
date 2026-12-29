@@ -1,10 +1,10 @@
 import "./globals.css";
 import type { Metadata } from "next";
-import { Cousine, Courier_Prime } from "next/font/google";
+import { Courier_Prime, Poppins } from "next/font/google";
 import { cn } from "@/lib/utils";
 import "@xyflow/react/style.css";
 
-const fontSans = Cousine({ weight: ["400", "700"], variable: "--font-sans" });
+const fontSans = Poppins({ weight: ["100", "200", "300", "400", "500", "600", "700", "800", "900"], variable: "--font-sans" });
 
 const fontCourier = Courier_Prime({
 	variable: "--font-heading",

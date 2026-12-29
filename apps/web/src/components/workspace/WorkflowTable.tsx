@@ -40,7 +40,7 @@ const renderTableCell = (header: keyof Workflow | "options", item: Workflow) => 
 			return (
 				<Link className="flex flex-col" href={`/workspace/projects/${item.project.id}/workflows/${item.id}`}>
 					<div className="text-dark text-xs font-semibold font-sans leading-tight">{item.name}</div>
-					<span className="text-dark text-xs font-normal font-sans leading-tight">{item.description}</span>
+					<span className="text-subtle-1 text-xs font-normal font-sans leading-tight">{item.description}</span>
 				</Link>
 			);
 		case "status":

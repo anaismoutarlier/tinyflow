@@ -71,7 +71,7 @@ export function WorkflowHeader({
 }) {
 	const lastUpdatedAt = moment(updatedAt).fromNow();
 	return (
-		<div className="w-full px-3 sm:px-6 md:px-8 py-5 mt-14 md:mt-0 flex flex-col justify-start items-start gap-4 bg-surface">
+		<div className="w-full px-3 sm:px-6 md:px-8 py-5 mt-14 md:mt-0 flex flex-col justify-start items-start gap-2 bg-subtle-5 shadow-[0_4px_6px_-2px_rgba(0,0,0,0.1)] border-b-1 border-b-subtle-6">
 			<WorkspaceBreadcrumb
 				items={[
 					{ label: "Projects", href: "/workspace" },
@@ -79,17 +79,17 @@ export function WorkflowHeader({
 					{ label: name, href: "#" },
 				]}
 			/>
-			<div className="mt-2 self-stretch w-full inline-flex flex-col sm:flex-row gap-3 sm:justify-between sm:items-center">
-				<div className="px-2 sm:px-0 flex flex-col lg:flex-row items-start justify-start lg:items-center gap-2">
-					<h1 className="text-dark text-2xl md:text-3xl font-bold font-heading uppercase leading-none tracking-widest text-balance sm:max-w-[150px] ms:max-w-sm">
-						{name}
-					</h1>
+			<div className="mt-4 self-stretch w-full inline-flex flex-col sm:flex-row gap-3 sm:justify-between sm:items-center">
+				<div className="px-2 sm:px-0 flex flex-col items-start justify-start gap-2">
 					<div className="flex gap-2 min-[300px]:items-center max-[300px]:flex-col">
 						<StatusPill status={status} />
 						<div className="text-subtle-1 text-xxs font-normal font-sans leading-none text-balance">
 							{status === "published" ? version : `Draft from ${version}`} · {nbNodes} nodes · Saved {lastUpdatedAt}
 						</div>
 					</div>
+					<h1 className="text-dark text-3xl md:text-4xl font-bold font-heading uppercase leading-none tracking-widest text-balance">
+						{name}
+					</h1>
 				</div>
 				<div className="hidden sm:flex self-stretch justify-start items-center gap-1">
 					<Button variant="white" size="compact">
@@ -115,7 +115,7 @@ export function WorkflowHeader({
 					</div>
 				</div>
 			</div>
-			<WorkflowTabs />
+			{/* <WorkflowTabs /> */}
 		</div>
 	);
 }

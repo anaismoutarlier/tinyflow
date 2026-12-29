@@ -30,7 +30,7 @@ export function LoginForm() {
 			))}
 			<Field orientation="horizontal" className="py-3 gap-2">
 				<Checkbox id="remember-me" name="remember-me" />
-				<FieldLabel htmlFor="remember-me" className="font-normal normal-case">
+				<FieldLabel htmlFor="remember-me" className="font-normal font-sans text-xxs normal-case">
 					Remember me
 				</FieldLabel>
 			</Field>
@@ -48,7 +48,7 @@ export const LoginFormSection = () => {
 			</div>
 			<LoginForm />
 			<span className="w-full h-px bg-subtle-6" />
-			<span className="text-subtle-1 text-xs font-normal font-['Cousine'] leading-tight">
+			<span className="text-subtle-1 text-xs font-normal font-sans leading-tight">
 				A quiet place to build dependable automations.
 				<br />
 				Your credentials stay encrypted and private.
