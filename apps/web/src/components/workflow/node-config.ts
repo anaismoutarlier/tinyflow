@@ -79,8 +79,8 @@ export const NODE_TYPE_CONFIG: Record<NodeKind, NodeConfig> = {
 		name: "set",
 		type: "action",
 		handles: [
-			{ type: "source", position: Position.Right, id: "default" },
-			{ type: "target", position: Position.Left, id: "default" },
+			{ type: "source", position: Position.Right },
+			{ type: "target", position: Position.Left },
 		],
 	},
 	filter: {
@@ -93,6 +93,10 @@ export const NODE_TYPE_CONFIG: Record<NodeKind, NodeConfig> = {
 		description: "Keep matching items",
 		name: "filter",
 		type: "action",
+		handles: [
+			{ type: "source", position: Position.Right },
+			{ type: "target", position: Position.Left },
+		],
 	},
 	ifElse: {
 		bg: CONDITION_NODE_BG,
@@ -128,6 +132,10 @@ export const NODE_TYPE_CONFIG: Record<NodeKind, NodeConfig> = {
 		nodeColor: REQUEST_NODE_COLOR,
 		description: "Call an external API",
 		type: "action",
+		handles: [
+			{ type: "source", position: Position.Right },
+			{ type: "target", position: Position.Left },
+		],
 	},
 	delay: {
 		bg: TRANSFORM_NODE_BG,
@@ -139,6 +147,10 @@ export const NODE_TYPE_CONFIG: Record<NodeKind, NodeConfig> = {
 		description: "Pause, then resume",
 		name: "delay",
 		type: "action",
+		handles: [
+			{ type: "source", position: Position.Right },
+			{ type: "target", position: Position.Left },
+		],
 	},
 	log: {
 		bg: LOG_NODE_BG,
@@ -150,6 +162,10 @@ export const NODE_TYPE_CONFIG: Record<NodeKind, NodeConfig> = {
 		description: "Inspect useful data",
 		name: "log",
 		type: "debug",
+		handles: [
+			{ type: "source", position: Position.Right },
+			{ type: "target", position: Position.Left },
+		],
 	},
 	end: {
 		bg: END_NODE_BG,

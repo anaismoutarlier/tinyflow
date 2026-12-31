@@ -64,8 +64,8 @@ export function Node({ data }: NodeProps<XYFlowWorkflowNode>) {
 					<div className="self-stretch justify-start text-subtle-1 text-xs font-medium font-sans leading-tight">{data.name}</div>
 				)}
 			</div>
-			{resolvedHandles.map((h, i) => (
-				<Handle key={h.id ?? `${data.id}-handle-${i}`} id={data.id} {...h} style={{ [h.offsetDirection]: h.offset }} />
+			{resolvedHandles.map(({ offsetDirection, ...h }, i) => (
+				<Handle key={h.id ?? `${data.id}-handle-${i}`} id={data.id} {...h} style={{ [offsetDirection]: h.offset }} />
 			))}
 			{/* <div className="self-stretch justify-start text-subtle-1 text-[9.52px] font-normal font-sans leading-3">
 				POST /hooks/triage
