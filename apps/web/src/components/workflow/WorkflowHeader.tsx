@@ -79,7 +79,7 @@ export function WorkflowHeader({
 					{ label: name, href: "#" },
 				]}
 			/>
-			<div className="mt-4 self-stretch w-full inline-flex flex-col sm:flex-row gap-3 sm:justify-between sm:items-center">
+			<div className="mt-4 self-stretch w-full inline-flex flex-col sm:flex-row gap-3 sm:justify-between sm:items-end">
 				<div className="px-2 sm:px-0 flex flex-col items-start justify-start gap-2">
 					<div className="flex gap-2 min-[300px]:items-center max-[300px]:flex-col">
 						<StatusPill status={status} />
@@ -91,7 +91,7 @@ export function WorkflowHeader({
 						{name}
 					</h1>
 				</div>
-				<div className="hidden sm:flex self-stretch justify-start items-center gap-1">
+				<div className="hidden sm:flex justify-start items-center gap-1">
 					<Button variant="white" size="compact">
 						Test Run
 					</Button>
@@ -101,7 +101,7 @@ export function WorkflowHeader({
 					<Button size="compact">Publish</Button>
 				</div>
 
-				<div className="self-stretch flex flex-col sm:hidden justify-start items-center gap-2">
+				<div className="flex flex-col sm:hidden justify-start items-center gap-2">
 					<Button className="w-full" size="compact">
 						Publish
 					</Button>

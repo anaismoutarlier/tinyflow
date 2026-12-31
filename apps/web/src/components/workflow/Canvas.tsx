@@ -49,7 +49,7 @@ export function InnerCanvas({ workflow }: { workflow: WorkflowDefinition }) {
 
 	useEffect(() => {
 		function handleResize() {
-			setDrawerDirection(window.innerWidth < 768 ? "vertical" : "horizontal");
+			setDrawerDirection(window.innerWidth < 480 ? "vertical" : "horizontal");
 		}
 
 		window.addEventListener("resize", handleResize);
