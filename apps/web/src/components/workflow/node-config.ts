@@ -18,18 +18,31 @@ const END_NODE_COLOR = "var(--end-node-background)";
 const DARK_NODE_FG = "text-dark";
 const LIGHT_NODE_FG = "text-light";
 
-export const NODE_TYPE_CONFIG: Record<
-	NodeKind,
-	{ bg: string; text: string; label: string; icon: LucideIcon; radius?: string; handles?: HandleProps[]; nodeColor: string }
-> = {
+export type NodeConfig = {
+	bg: string;
+	text: string;
+	label: string;
+	icon: LucideIcon;
+	radius?: string;
+	handles?: HandleProps[];
+	nodeColor: string;
+	description: string;
+	name: NodeKind;
+	type: "trigger" | "action" | "end" | "debug";
+};
+
+export const NODE_TYPE_CONFIG: Record<NodeKind, NodeConfig> = {
 	manualTrigger: {
 		bg: TRIGGER_NODE_BG,
 		text: DARK_NODE_FG,
 		icon: Play,
+		name: "manualTrigger",
 		label: "Manual Trigger",
 		radius: "rounded-tl-xs rounded-tr-xs rounded-br-xs rounded-bl-xl",
 		handles: [{ type: "source", position: Position.Right, id: "default" }],
 		nodeColor: TRIGGER_NODE_COLOR,
+		description: "Start with a click",
+		type: "trigger",
 	},
 	webhookTrigger: {
 		bg: TRIGGER_NODE_BG,
@@ -38,6 +51,10 @@ export const NODE_TYPE_CONFIG: Record<
 		label: "Webhook Trigger",
 		radius: "rounded-tl-xs rounded-tr-xs rounded-br-xl rounded-bl-xs",
 		nodeColor: TRIGGER_NODE_COLOR,
+		name: "webhookTrigger",
+		description: "Receive an HTTP Request",
+		handles: [{ type: "source", position: Position.Right, id: "default" }],
+		type: "trigger",
 	},
 	scheduleTrigger: {
 		bg: TRIGGER_NODE_BG,
@@ -46,6 +63,10 @@ export const NODE_TYPE_CONFIG: Record<
 		label: "Schedule Trigger",
 		radius: "rounded-tl-xs rounded-tr-xs rounded-br-xl rounded-bl-xs",
 		nodeColor: TRIGGER_NODE_COLOR,
+		description: "Run tasks on a schedule",
+		name: "scheduleTrigger",
+		handles: [{ type: "source", position: Position.Right, id: "default" }],
+		type: "trigger",
 	},
 	set: {
 		bg: TRANSFORM_NODE_BG,
@@ -54,6 +75,13 @@ export const NODE_TYPE_CONFIG: Record<
 		label: "Set",
 		radius: "rounded-tl-xl rounded-tr-xs rounded-br-xl rounded-bl-xs",
 		nodeColor: TRANSFORM_NODE_COLOR,
+		description: "Shape your data",
+		name: "set",
+		type: "action",
+		handles: [
+			{ type: "source", position: Position.Right, id: "default" },
+			{ type: "target", position: Position.Left, id: "default" },
+		],
 	},
 	filter: {
 		bg: CONDITION_NODE_BG,
@@ -62,10 +90,14 @@ export const NODE_TYPE_CONFIG: Record<
 		label: "Filter",
 		radius: "rounded-tl-xl rounded-tr-xs rounded-br-xl rounded-bl-xs",
 		nodeColor: CONDITION_NODE_COLOR,
+		description: "Keep matching items",
+		name: "filter",
+		type: "action",
 	},
 	ifElse: {
 		bg: CONDITION_NODE_BG,
 		text: DARK_NODE_FG,
+		name: "ifElse",
 		icon: createLucideIcon("CustomMergeUpIcon", [
 			[
 				"path",
@@ -83,14 +115,19 @@ export const NODE_TYPE_CONFIG: Record<
 		label: "If / Else",
 		radius: "rounded-tl-xl rounded-tr-xs rounded-br-xl rounded-bl-xs",
 		nodeColor: CONDITION_NODE_COLOR,
+		description: "Choose a branch",
+		type: "action",
 	},
 	httpRequest: {
 		bg: REQUEST_NODE_BG,
 		text: LIGHT_NODE_FG,
 		icon: Globe,
+		name: "httpRequest",
 		label: "HTTP Request",
 		radius: "rounded-tl-xl rounded-tr-xs rounded-br-xl rounded-bl-xs",
 		nodeColor: REQUEST_NODE_COLOR,
+		description: "Call an external API",
+		type: "action",
 	},
 	delay: {
 		bg: TRANSFORM_NODE_BG,
@@ -99,6 +136,9 @@ export const NODE_TYPE_CONFIG: Record<
 		label: "Delay",
 		radius: "rounded-tl-xl rounded-tr-xs rounded-br-xl rounded-bl-xs",
 		nodeColor: TRANSFORM_NODE_COLOR,
+		description: "Pause, then resume",
+		name: "delay",
+		type: "action",
 	},
 	log: {
 		bg: LOG_NODE_BG,
@@ -107,6 +147,9 @@ export const NODE_TYPE_CONFIG: Record<
 		label: "Log / Debug",
 		radius: "rounded-tl-xl rounded-tr-xs rounded-br-xl rounded-bl-xs",
 		nodeColor: LOG_NODE_COLOR,
+		description: "Inspect useful data",
+		name: "log",
+		type: "debug",
 	},
 	end: {
 		bg: END_NODE_BG,
@@ -116,5 +159,8 @@ export const NODE_TYPE_CONFIG: Record<
 		radius: "rounded-tl-xs rounded-tr-xs rounded-br-xl rounded-bl-xs",
 		handles: [{ type: "target", position: Position.Left, id: "default" }],
 		nodeColor: END_NODE_COLOR,
+		description: "Finish the workflow",
+		name: "end",
+		type: "end",
 	},
 };

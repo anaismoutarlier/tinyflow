@@ -21,6 +21,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
 		<html
 			lang="en"
 			className={cn("h-full", "w-screen", "overflow-hidden", "antialiased", fontCourier.variable, "font-sans", fontSans.variable)}
+			data-theme="light"
 		>
 			<body className="min-h-screen w-full flex flex-col">{children}</body>
 		</html>
